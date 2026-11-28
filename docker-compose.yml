@@ -162,23 +162,22 @@ services:
       timeout: 10s
       retries: 3
 
-  # React Frontend (dev mode)
+  # React Frontend (Production Static Nginx + GZip + Immutable Asset Cache)
   frontend:
-    image: node:20-alpine
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
     container_name: stockfrontend
-    working_dir: /app
-    command: sh -c "[ -d node_modules/vite ] || npm install; npm run dev -- --host"
-    environment:
-      VITE_API_URL: http://backend:8000
-      VITE_WS_URL: ws://backend:8000
     ports:
       - "5173:5173"
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules
     depends_on:
       - backend
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:5173/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:

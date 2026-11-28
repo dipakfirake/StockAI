@@ -63,10 +63,11 @@ celery_app.conf.beat_schedule = {
         "schedule": 30.0,
         "options": {"expires": 25},
     },
-    # Bulk Market Analysis: every 15 minutes during market hours
+    # Bulk Market Analysis: every 30 minutes during market hours (off-hours skipped in task when warm)
     "bulk-market-analysis": {
         "task": "backend.tasks.market_tasks.analyze_market_bulk",
-        "schedule": 900.0, # 15 minutes
+        "schedule": 1800.0,  # 30 minutes
+        "options": {"expires": 1700},
     },
     # Periodic Sector Screener Pre-Warming: ensures Redis always has fresh high-conviction ML setups
     "prewarm-nifty50-screener": {

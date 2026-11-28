@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { swrFetch, invalidateSwrCache } from '../utils/swrCache'
 
 const BASE_URL = '/api'
 
@@ -148,11 +149,23 @@ export const stocksApi = {
     api.get(`/stocks/${encodeSymbol(symbol)}/ai-score`, { params: { timeframe, mode, segment } }),
   getInfo: (symbol: string) => api.get(`/stocks/${encodeSymbol(symbol)}/info`),
   getPatterns: (symbol: string, timeframe = '1d', limit = 250) =>
-    api.get(`/stocks/${encodeSymbol(symbol)}/patterns`, { params: { timeframe, limit } }),
-  getInsight: (symbol: string, timeframe = '1d', anchorDate?: string | null) =>
-    api.get(`/stocks/${encodeSymbol(symbol)}/insight`, { params: { timeframe, ...(anchorDate && { anchor_date: anchorDate }) } }),
+    swrFetch(
+      `stocks:patterns:${encodeSymbol(symbol)}:${timeframe}:${limit}`,
+      () => api.get(`/stocks/${encodeSymbol(symbol)}/patterns`, { params: { timeframe, limit } }),
+      { ttlMs: 15000 },
+    ),
+  getInsight: (symbol: string, timeframe = '1d', anchorDate?: string | null, forceRefresh = false) =>
+    swrFetch(
+      `stocks:insight:${encodeSymbol(symbol)}:${timeframe}:${anchorDate || 'none'}`,
+      () => api.get(`/stocks/${encodeSymbol(symbol)}/insight`, { params: { timeframe, ...(anchorDate && { anchor_date: anchorDate }) } }),
+      { ttlMs: 12000, forceRefresh },
+    ),
   getVolumeProfile: (symbol: string, timeframe = '1d') =>
-    api.get(`/stocks/${encodeSymbol(symbol)}/volume-profile`, { params: { timeframe } }),
+    swrFetch(
+      `stocks:vp:${encodeSymbol(symbol)}:${timeframe}`,
+      () => api.get(`/stocks/${encodeSymbol(symbol)}/volume-profile`, { params: { timeframe } }),
+      { ttlMs: 15000 },
+    ),
   getDepth: (symbol: string, simulate = false) => api.get(`/stocks/${encodeSymbol(symbol)}/depth`, { params: { simulate } }),
   scanMarket: (rule: string) => api.get(`/scanner/nifty50`, { params: { rule } }),
   customScan: (data: { universe: string; timeframe?: string; conditions: Array<{ indicator: string; operator: string; value: number | string }> }) => api.post(`/scanner/custom`, data),
@@ -160,16 +173,27 @@ export const stocksApi = {
 
 // ===== Watchlist endpoints =====
 export const watchlistApi = {
-  get: () => api.get('/watchlist'),
-  add: (symbol: string) => api.post('/watchlist', { symbol }),
-  remove: (symbol: string) => api.delete(`/watchlist/${encodeSymbol(symbol)}`),
+  get: () => swrFetch('watchlist:list', () => api.get('/watchlist'), { ttlMs: 15000 }),
+  add: (symbol: string) =>
+    api.post('/watchlist', { symbol }).then((res) => {
+      invalidateSwrCache('watchlist:')
+      return res
+    }),
+  remove: (symbol: string) =>
+    api.delete(`/watchlist/${encodeSymbol(symbol)}`).then((res) => {
+      invalidateSwrCache('watchlist:')
+      return res
+    }),
 }
 
 // ===== Alert endpoints =====
 export const alertsApi = {
-  list: () => api.get('/alerts'),
+  list: () => swrFetch('alerts:list', () => api.get('/alerts'), { ttlMs: 10000 }),
   create: (data: { symbol: string; condition_type: string; condition_value: number; message?: string; priority?: 'HIGH' | 'MEDIUM' | 'LOW'; delivery_method?: 'IN_APP' | 'EMAIL' | 'BOTH' }) =>
-    api.post('/alerts', data),
+    api.post('/alerts', data).then((res) => {
+      invalidateSwrCache('alerts:')
+      return res
+    }),
   screenerSetup: (data: {
     symbol: string;
     current_price: number;
@@ -177,9 +201,17 @@ export const alertsApi = {
     target_price?: number;
     stop_loss?: number;
     proximity_pct?: number;
-  }) => api.post('/alerts/screener-setup', data),
+  }) =>
+    api.post('/alerts/screener-setup', data).then((res) => {
+      invalidateSwrCache('alerts:')
+      return res
+    }),
   getHoldingsMonitor: () => api.get('/alerts/holdings-monitor'),
-  syncHoldings: () => api.post('/alerts/holdings-sync'),
+  syncHoldings: () =>
+    api.post('/alerts/holdings-sync').then((res) => {
+      invalidateSwrCache('alerts:')
+      return res
+    }),
   getScreenerRadar: (sector?: string, proximityPct?: number, minScore?: number, stage?: string, forceRefresh?: boolean) =>
     api.get('/alerts/screener-proximity-radar', {
       params: {
@@ -197,9 +229,21 @@ export const alertsApi = {
     target_price?: number;
     stop_loss?: number;
     proximity_pct?: number;
-  }>) => api.post('/alerts/screener-bulk-setup', { items }),
-  delete: (alertId: string) => api.delete(`/alerts/${alertId}`),
-  deactivate: (alertId: string) => api.put(`/alerts/${alertId}/deactivate`),
+  }>) =>
+    api.post('/alerts/screener-bulk-setup', { items }).then((res) => {
+      invalidateSwrCache('alerts:')
+      return res
+    }),
+  delete: (alertId: string) =>
+    api.delete(`/alerts/${alertId}`).then((res) => {
+      invalidateSwrCache('alerts:')
+      return res
+    }),
+  deactivate: (alertId: string) =>
+    api.put(`/alerts/${alertId}/deactivate`).then((res) => {
+      invalidateSwrCache('alerts:')
+      return res
+    }),
 }
 
 // ===== Persistent Notifications Inbox endpoints =====
@@ -213,7 +257,7 @@ export const notificationsApi = {
 
 // ===== Paper trading endpoints =====
 export const paperTradingApi = {
-  list: () => api.get('/paper-trades'),
+  list: () => swrFetch('paper-trades:list', () => api.get('/paper-trades'), { ttlMs: 8000 }),
   place: (data: { 
     symbol: string; 
     direction: string; 
@@ -229,13 +273,23 @@ export const paperTradingApi = {
     target_3?: number;
     trailing_enabled?: boolean;
     idempotency_key?: string;
-  }) => api.post('/paper-trades', data),
-  close: (tradeId: string) => api.put(`/paper-trades/${tradeId}/close`),
+  }) =>
+    api.post('/paper-trades', data).then((res) => {
+      invalidateSwrCache('paper-trades:')
+      invalidateSwrCache('portfolio:')
+      return res
+    }),
+  close: (tradeId: string) =>
+    api.put(`/paper-trades/${tradeId}/close`).then((res) => {
+      invalidateSwrCache('paper-trades:')
+      invalidateSwrCache('portfolio:')
+      return res
+    }),
 }
 
 // ===== Portfolio endpoints =====
 export const portfolioApi = {
-  get: () => api.get('/portfolio'),
+  get: () => swrFetch('portfolio:summary', () => api.get('/portfolio'), { ttlMs: 10000 }),
 }
 
 // ===== Backtest endpoints =====
@@ -246,80 +300,49 @@ export const backtestApi = {
 }
 
 // ===== Market endpoints =====
-// Consolidated Single-Flight request cache & cloning for /market/indices
-let inFlightIndicesPromise: Promise<any> | null = null
-let cachedIndicesResponse: { data: any; timestamp: number } | null = null
 const INDICES_CLIENT_CACHE_TTL_MS = 2500
 
-const getMonotonicTime = (): number => {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now()
-  }
-  return Date.now()
-}
-
-const cloneIndicesResponse = (res: any) => {
-  if (!res) return res
-  try {
-    return {
-      ...res,
-      data: res.data ? JSON.parse(JSON.stringify(res.data)) : res.data,
-    }
-  } catch {
-    let clonedData = res.data
-    if (Array.isArray(res.data)) {
-      clonedData = [...res.data]
-    } else if (res.data && typeof res.data === 'object') {
-      clonedData = { ...res.data }
-    }
-    return {
-      ...res,
-      data: clonedData,
-    }
-  }
-}
-
 export const _resetIndicesCache = () => {
-  cachedIndicesResponse = null
-  inFlightIndicesPromise = null
+  invalidateSwrCache('market:indices')
 }
 
 export const marketApi = {
-  getRegime: () => api.get('/market/regime'),
-  getIndices: async (forceRefresh = false) => {
-    const now = getMonotonicTime()
-    if (!forceRefresh && cachedIndicesResponse && now - cachedIndicesResponse.timestamp < INDICES_CLIENT_CACHE_TTL_MS) {
-      // Return deep clone of cached response payload to guarantee complete reference isolation across consumers
-      return cloneIndicesResponse(cachedIndicesResponse.data)
-    }
-    if (!forceRefresh && inFlightIndicesPromise) {
-      const res = await inFlightIndicesPromise
-      return cloneIndicesResponse(res)
-    }
-    inFlightIndicesPromise = api.get('/market/indices')
-      .then((res) => {
-        cachedIndicesResponse = { data: res, timestamp: getMonotonicTime() }
-        inFlightIndicesPromise = null
-        return res
-      })
-      .catch((err) => {
-        inFlightIndicesPromise = null
-        throw err
-      })
-    const res = await inFlightIndicesPromise
-    return cloneIndicesResponse(res)
-  },
-  getVix: () => api.get('/market/vix'),
-  getEvents: () => api.get('/market/events'),
-  getSectors: () => api.get('/market/sectors'),
-  getHeatmap: () => api.get('/market/heatmap'),
-  getOptions: (symbol: string) => api.get(`/market/options/${encodeSymbol(symbol)}`),
+  getDashboardBundle: (forceRefresh = false) =>
+    swrFetch(
+      'market:dashboard-bundle',
+      () =>
+        api.get('/market/dashboard-bundle', {
+          ...(forceRefresh ? { params: { force_refresh: true } } : {}),
+        }),
+      { ttlMs: 8000, forceRefresh },
+    ),
+  getRegime: () => swrFetch('market:regime', () => api.get('/market/regime'), { ttlMs: 15000 }),
+  getIndices: (forceRefresh = false) =>
+    swrFetch('market:indices', () => api.get('/market/indices'), {
+      ttlMs: INDICES_CLIENT_CACHE_TTL_MS,
+      forceRefresh,
+    }),
+  getVix: () => swrFetch('market:vix', () => api.get('/market/vix'), { ttlMs: 8000 }),
+  getEvents: () => swrFetch('market:events', () => api.get('/market/events'), { ttlMs: 30000 }),
+  getSectors: () => swrFetch('market:sectors', () => api.get('/market/sectors'), { ttlMs: 15000 }),
+  getHeatmap: () => swrFetch('market:heatmap', () => api.get('/market/heatmap'), { ttlMs: 20000 }),
+  getOptions: (symbol: string) =>
+    swrFetch(
+      `market:options:${encodeSymbol(symbol)}`,
+      () => api.get(`/market/options/${encodeSymbol(symbol)}`),
+      { ttlMs: 15000 },
+    ),
   getScreener: (sector?: string, forceRefresh = false) =>
-    api.get('/market/screener', {
-      params: { ...(sector && { sector }), force_refresh: forceRefresh },
-      timeout: 90000,
-      skipRetry: true,
-    } as any),
+    swrFetch(
+      `market:screener:${sector || 'DEFAULT'}`,
+      () =>
+        api.get('/market/screener', {
+          params: { ...(sector && { sector }), force_refresh: forceRefresh },
+          timeout: 90000,
+          skipRetry: true,
+        } as any),
+      { ttlMs: 20000, forceRefresh },
+    ),
   startScreenerScan: (sector?: string, forceRefresh = true) =>
     api.post('/market/screener/scan', null, {
       params: { ...(sector && { sector }), force_refresh: forceRefresh },

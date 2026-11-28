@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Query, HTTPException
 from backend.core.logging_config import get_logger
 from backend.core.config import settings
 from backend.core.cache import cache_get, cache_set
+from backend.core.cache_manager import cache_manager
 from backend.core.auth import get_current_user, get_current_user_fast, get_current_user_optional
 from backend.core.param_validator import sanitize_symbol, validate_timeframe
 from backend.services.market_data import market_data_service
@@ -118,6 +119,10 @@ async def get_india_intelligence(current_user=Depends(get_current_user)):
 @router.get("/vix")
 async def get_india_vix(current_user=Depends(get_current_user)):
     """Get India VIX fear gauge directly via Fyers API."""
+    cache_key = "market:vix:v1"
+    cached = await cache_get(cache_key)
+    if cached and isinstance(cached, dict) and cached.get("vix", 0) > 0:
+        return cached
     try:
         quote = await market_data_service.fetch_quote("^INDIAVIX")
         if quote and quote.get("price", 0) > 0:
@@ -129,7 +134,7 @@ async def get_india_vix(current_user=Depends(get_current_user)):
                 if vix_val > 20 else
                 f"India VIX at {vix_val:.2f} indicates stable, low-volatility conditions."
             )
-            return {
+            payload = {
                 "vix": vix_val,
                 "change": quote.get("change", 0.0),
                 "change_pct": quote.get("change_pct", 0.0),
@@ -138,6 +143,9 @@ async def get_india_vix(current_user=Depends(get_current_user)):
                 "interpretation": interpretation,
                 "timestamp": quote.get("timestamp"),
             }
+            live_vix_ttl = getattr(settings, "effective_live_index_ttl", max(1, min(int(settings.CACHE_TTL_INDEX_QUOTE), 5)))
+            await cache_set(cache_key, payload, ttl=live_vix_ttl)
+            return payload
     except Exception as e:
         logger.error(f"Error fetching VIX via Fyers: {e}")
     return {
@@ -325,6 +333,87 @@ async def get_market_indices(current_user=Depends(get_current_user_optional)):
         live_index_ttl = getattr(settings, "effective_live_index_ttl", max(1, min(int(settings.CACHE_TTL_INDEX_QUOTE), 3)))
         await cache_set(cache_key, result, ttl=live_index_ttl)
     return result
+
+
+@router.get("/dashboard-bundle")
+async def get_dashboard_bundle(
+    force_refresh: bool = Query(False, description="Bypass short dashboard bundle cache"),
+    current_user=Depends(get_current_user),
+):
+    """
+    Consolidated single-flight Dashboard bootstrap endpoint.
+    Combines indices, market regime, India VIX, market events, and sector rotation
+    into one GZip-compressed response assembled concurrently on the backend.
+    """
+    cache_key = "market:dashboard_bundle:v1"
+    if not force_refresh:
+        cached = await cache_manager.get(cache_key)
+        if isinstance(cached, dict) and cached.get("indices"):
+            return cached
+
+    async def _assemble():
+        results = await asyncio.gather(
+            get_market_indices(current_user),
+            get_market_regime(current_user),
+            get_india_vix(current_user),
+            get_market_events(current_user),
+            get_sector_performance(current_user),
+            return_exceptions=True,
+        )
+
+        indices_res, regime_res, vix_res, events_res, sectors_res = results
+
+        indices_payload = (
+            indices_res
+            if (isinstance(indices_res, dict) and isinstance(indices_res.get("indices"), list))
+            else {"indices": []}
+        )
+        regime_payload = (
+            regime_res
+            if (isinstance(regime_res, dict) and "regime" in regime_res)
+            else {"regime": "UNKNOWN", "confidence": 0.0, "signals": []}
+        )
+        vix_payload = (
+            vix_res
+            if (isinstance(vix_res, dict) and "vix" in vix_res)
+            else {
+                "vix": 14.5,
+                "change": 0.0,
+                "change_pct": 0.0,
+                "sentiment": "NORMAL",
+                "regime_signal": "neutral",
+                "interpretation": "India VIX is within normal ranges.",
+                "timestamp": None,
+            }
+        )
+        events_payload = (
+            events_res
+            if (isinstance(events_res, dict) and "events" in events_res)
+            else {"events": [], "is_market_open": False, "is_trading_day": False}
+        )
+        sectors_payload = (
+            sectors_res
+            if (isinstance(sectors_res, dict) and isinstance(sectors_res.get("sectors"), list))
+            else {"sectors": []}
+        )
+
+        bundle = {
+            "indices": indices_payload.get("indices", []),
+            "regime": regime_payload,
+            "vix": vix_payload,
+            "events": events_payload.get("events", []),
+            "is_market_open": bool(events_payload.get("is_market_open", False)),
+            "is_trading_day": bool(events_payload.get("is_trading_day", False)),
+            "sectors": sectors_payload.get("sectors", []),
+        }
+        ttl = 3 if bundle["is_market_open"] else 20
+        if any(i.get("price", 0) > 0 for i in bundle["indices"]):
+            await cache_manager.set(cache_key, bundle, ttl=ttl)
+        return bundle
+
+    if force_refresh:
+        return await _assemble()
+    return await cache_manager.single_flight.execute(cache_key, _assemble)
 
 
 @router.get("/advanced-indicators/{symbol}")

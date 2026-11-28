@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import math
 import logging
+import numpy as np
 try:
     import torch
     import torch.nn as nn
@@ -167,6 +168,8 @@ class TransformerPredictor:
             self.model = StockTransformer()
             self.model.load_state_dict(state_dict)
             self.model.eval()
+            for param in self.model.parameters():
+                param.requires_grad_(False)
             logger.info("Transformer model loaded from %s", MODEL_PATH)
         except Exception as e:
             logger.warning("Transformer model weights mismatch or incompatible at %s (%s). Will reinitialize during training.", MODEL_PATH, e)
@@ -188,8 +191,9 @@ class TransformerPredictor:
             return np.array([1 / 3, 1 / 3, 1 / 3], dtype=np.float32)
 
         try:
-            x = torch.tensor(sequence, dtype=torch.float32).unsqueeze(0)  # (1, T, F)
-            with torch.no_grad():
+            arr = np.ascontiguousarray(sequence, dtype=np.float32)
+            x = torch.from_numpy(arr).unsqueeze(0)  # (1, T, F)
+            with torch.inference_mode():
                 logits = self.model(x)
                 probs = F.softmax(logits, dim=-1).squeeze(0).numpy()
             return probs

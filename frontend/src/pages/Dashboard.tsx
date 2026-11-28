@@ -123,8 +123,25 @@ export default function Dashboard() {
       return
     }
     loadDashboard()
-    const interval = setInterval(loadDashboard, 60000) // refresh every 60s
-    return () => clearInterval(interval)
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        void loadDashboard()
+      }
+    }, 60000) // refresh every 60s when visible
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void loadDashboard()
+      }
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    return () => {
+      clearInterval(interval)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [navigate, user?.id])
 
   // Load AI morning brief once
@@ -145,8 +162,24 @@ export default function Dashboard() {
     if (!user) return
     if (manual) setRefreshing(true)
     try {
+      try {
+        const bundleRes = await marketApi.getDashboardBundle(manual)
+        const payload = bundleRes?.data
+        if (payload && Array.isArray(payload.indices)) {
+          setIndices(payload.indices || [])
+          if (payload.regime) setRegime(payload.regime)
+          if (payload.vix) setVix(payload.vix)
+          setEvents(payload.events || [])
+          setSectors(payload.sectors || [])
+          setLastUpdated(new Date())
+          return
+        }
+      } catch {
+        // Fallback to multi-call assembly during rolling container upgrades
+      }
+
       const [indicesRes, regimeRes, vixRes, eventsRes, sectorsRes] = await Promise.allSettled([
-        marketApi.getIndices(),
+        marketApi.getIndices(manual),
         marketApi.getRegime(),
         marketApi.getVix(),
         marketApi.getEvents(),

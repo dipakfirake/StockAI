@@ -10,6 +10,7 @@ import traceback
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 from fastapi.openapi.utils import get_openapi
@@ -78,6 +79,9 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
+
+# --- 0. GZip Response Compression (reduces JSON transfer size 70-80% over mobile/WAN) ---
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
 
 # --- 1. Security Headers & Request Body Size Guard Middleware ---
 app.add_middleware(SecurityHeadersMiddleware)

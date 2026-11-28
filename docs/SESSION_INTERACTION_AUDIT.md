@@ -6072,3 +6072,46 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend: `eslint` **0 errors/warnings**; `vitest --run` **5 files, 25 passed (`4.42s`)**; `tsc && vite build` **2,002 modules (`22.35s`)**.
 - **Next Safe Step:**
   - Commit & push locally (`git add -A && git commit && git push origin main`), then deploy on live server (`cd /home/opc/StockAI && git pull origin main && docker compose build backend celery_worker celery_beat frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat frontend flower`).
+
+---
+
+### Session Entry 111
+- **Timestamp:** 2026-11-28 23:10:00 IST (17:40:00 UTC)
+- **User Prompt:**
+  `"Now we have to make our system react and work faster very efficiently for end user to not to wait for too much time so is there any advanced future proof suggestions you have to be developed now ? but keep in memory that now our system is working fully properly except that getting real profits so add these all in your tasks next. but for now we have to focus for efficiency of our system ... this real profit task suggest me after some days automatically this is your work okay? but now efficiency suggestions you have to give me. with our resources in oracle cloud and our apis and all.."`
+- **Codebase Latency Profiling Findings (Read-Only Advisory):**
+  1. `docker-compose.yml:163-167` runs Vite dev server (`npm run dev -- --host` + `usePolling: true` in `vite.config.ts`) inside `stockfrontend`, forcing per-module dev compilation and continuous polling CPU instead of serving pre-built `dist/` statically with gzip/immutable caching.
+  2. `backend/main.py` lacks `GZipMiddleware`, leaving multi-hundred-KB candle/screener/options JSON uncompressed; `Dashboard.tsx:135,148-153` sends 6 parallel requests on mount (`indices`, `regime`, `vix`, `events`, `sectors`, `ai/chat`).
+  3. `backend/celery_app.py:66-76` runs `analyze_market_bulk` and `prewarm-nifty50-screener` with `force_refresh=True` every 15 minutes 24/7 (even overnight & weekends), saturating 1-OCPU Oracle compute cleanly saved when market is closed.
+  4. `backend/api/stocks.py:28-140` (`get_stock_insight`) executes quote + 500-bar candles + news + `_analyze_symbol` + corporate events + `compute_all` + `compute_for_candles_series` per request without response-level insight caching + LTP overlay; PyTorch inference runs sequentially per symbol (`max_workers=1`) rather than batched/ONNX.
+  5. Frontend pages re-fetch cleanly on every route switch without SWR caching or consolidated WebSocket tick reuse.
+- **Tasks Persisted in Shared Handoff (`docs/AI_HANDOFF.md`):**
+  - Logged **Queue A (Efficiency Upgrade)** awaiting user selection and **Queue B (Real-Profit Precision & Alpha Optimization — revisit in ~7–10 days after live Cycle #2 / paper trade telemetry)**.
+- **Next Safe Step:**
+  - User chooses which efficiency upgrades to implement now (recommended Tier 1 bundle: Production Nginx static frontend + FastAPI `GZipMiddleware` + Market-Hours gated Beat pre-warming + `/stocks/{sym}/insight` response cache + `/market/dashboard-bundle` + Frontend SWR cache).
+
+---
+
+### Session Entry 112
+- **Timestamp:** 2026-11-28 23:39:00 IST (18:09:00 UTC)
+- **User Prompt:**
+  `"ok go for it what needed in queue A and if there is more advanced system/version of it then you can apply in it ."`
+- **Actions Implemented (Queue A Full-Stack Efficiency & Latency Upgrade):**
+  1. **Production Static Nginx Frontend (`frontend/Dockerfile`, `frontend/.dockerignore`, `frontend/nginx.conf`, `docker-compose.yml`, `docker-compose.dev.yml`)**: Switched `frontend` from Vite dev server polling to a multi-stage `node:20-alpine` build + `nginx:1.27-alpine` runtime on port `5173` (preserving Host Nginx reverse proxies), with GZip compression (`gzip_comp_level 5`), `1y immutable` cache headers on `/assets/`, `no-cache` on `/index.html`, `/api/` + `/ws/` proxy rules, SPA fallback, and optional `docker-compose.dev.yml` for local HMR.
+  2. **FastAPI `GZipMiddleware`, Single-Flight `/dashboard-bundle` & `/insight` Caching/Offload ([main.py](file:///d:/Stock%20Prediction%20System/backend/main.py), [market.py](file:///d:/Stock%20Prediction%20System/backend/api/market.py), [stocks.py](file:///d:/Stock%20Prediction%20System/backend/api/stocks.py))**:
+     - Added `GZipMiddleware(minimum_size=500, compresslevel=5)` before `SecurityHeadersMiddleware`.
+     - Added `GET /api/market/dashboard-bundle` combining `indices`, `regime`, `vix`, `events`, and `sectors` concurrently (`asyncio.gather` + per-widget fault tolerance) under `cache_manager.single_flight` (`3s` open / `20s` closed), plus short Redis caching on `get_india_vix`.
+     - Offloaded `get_stock_insight` CPU pipeline (`compute_all`, `compute_for_candles_series`, anchored VWAP, candlestick patterns, `signal_engine.evaluate`, `ai_engine_service.score`, `analyse_risk`) onto `run_in_ml_executor` via `_compute_insight_pipeline_sync`, protected misses with `cache_manager.single_flight`, cached warm payloads (`20s` open / `300s` closed), and added `_overlay_live_quote_on_insight` + `synchronize_candle_tip` for zero-recompute live tick updates.
+  3. **Off-Hours Celery Pre-Warm Gating & PyTorch `inference_mode()` ([celery_app.py](file:///d:/Stock%20Prediction%20System/backend/celery_app.py), [market_tasks.py](file:///d:/Stock%20Prediction%20System/backend/tasks/market_tasks.py), [lstm_model.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/lstm_model.py), [transformer_model.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/transformer_model.py))**:
+     - Adjusted `bulk-market-analysis` cadence (`900s -> 1800s`, `expires: 1700`) and added `nse_scraper.is_market_open()` warm-cache bypass on background `_analyze_market_bulk_async` and `_run_sector_screener_async` (`job_id is None`), while keeping user manual scans runnable anytime.
+     - Added missing `import numpy as np` in `transformer_model.py`, froze loaded BiLSTM/Transformer model parameters (`requires_grad_(False)`), switched tensor building to zero-copy `torch.from_numpy(np.ascontiguousarray(...))`, and switched `torch.no_grad()` to `torch.inference_mode()`.
+  4. **Frontend SWR Single-Flight Cache & Visibility-Aware Polling ([swrCache.ts](file:///d:/Stock%20Prediction%20System/frontend/src/utils/swrCache.ts), [api.ts](file:///d:/Stock%20Prediction%20System/frontend/src/services/api.ts), [Dashboard.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/Dashboard.tsx))**:
+     - Built circular-safe `swrFetch` + prefix `invalidateSwrCache` (`120` entries max), wired `stocksApi`, `watchlistApi`, `alertsApi`, `paperTradingApi`, `portfolioApi`, and `marketApi` (preserving `_resetIndicesCache()` + clearing matching SWR prefixes on write mutations), switched `Dashboard.tsx` to `marketApi.getDashboardBundle` with automatic 5-call rolling-deploy fallback, and paused the 60s refresh timer while `document.hidden` is true.
+- **Verification Evidence:**
+  - `docker compose config -q`: **exit code 0**.
+  - `venv\Scripts\python.exe -m py_compile` on edited Python modules: **exit code 0**.
+  - `venv\Scripts\python.exe -m pytest` across 9 backend suites ([test_efficiency_upgrades.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_efficiency_upgrades.py) `[5 tests]`, `test_future_proof_foundation.py` `[4 tests]`, `test_groq_and_rag_service.py`, `test_auth_pro_access.py`, `test_advanced_security_upgrades.py`, `test_security_fixes_and_alerts_hub.py`, `test_cybersecurity.py`, `test_notifications_and_admin_hub.py`, `test_sentinel_watchdog.py`): **61 passed, 0 failed in `225.39s`**.
+  - Frontend: `eslint` **0 errors/warnings**; `vitest --run` **6 files, 29 tests passed (`3.22s`)** (including `swrCache.test.ts` `[4 tests]` and `api.test.ts` `[10 tests]`); `tsc && vite build` **2,003 modules (`26.27s`)**, entry `index` chunk `153.53 kB` (`gzip: 47.39 kB`), `Dashboard` chunk `12.68 kB` (`gzip: 4.22 kB`).
+  - **Queue B Status:** Still scheduled/deferred in `docs/AI_HANDOFF.md` for ~7–10 trading days after Cycle #2 & paper trade accumulation.
+- **Next Safe Step:**
+  - Commit & push locally (`git add -A && git commit && git push origin main`), then deploy on live server (`cd /home/opc/StockAI && git pull origin main && docker compose build backend celery_worker celery_beat frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat frontend flower`).

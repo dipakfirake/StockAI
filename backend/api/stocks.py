@@ -1,6 +1,7 @@
 """Stocks API router."""
 
 import asyncio
+import copy
 import math
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,7 +11,10 @@ from backend.core.logging_config import get_logger
 from backend.core.database import get_db
 from backend.core.auth import get_current_user
 from backend.core.cache import cache_get, cache_set
+from backend.core.cache_manager import cache_manager
+from backend.core.executors import run_in_ml_executor
 from backend.core.param_validator import sanitize_symbol, validate_timeframe
+from backend.data.ingestion.nse_scraper import nse_scraper
 from backend.services.market_data import market_data_service
 from backend.services.indicators import indicator_service
 from backend.services.signals import signal_engine
@@ -25,11 +29,133 @@ router = APIRouter()
 _inflight_info_lookups: set[str] = set()
 
 
+def _compute_insight_pipeline_sync(
+    candles: list[dict],
+    quote_symbol: str,
+    safe_tf: str,
+    anchor_date: str | None,
+) -> tuple[dict, list[dict], list[dict], list[dict], object, dict]:
+    """
+    Execute all CPU-bound indicator, pattern, signal, AI ensemble, and risk calculations
+    together inside the segregated ML executor so the FastAPI event loop stays non-blocking.
+    """
+    try:
+        indicators = indicator_service.compute_all(candles) if len(candles) >= 30 else {}
+    except Exception:
+        indicators = {}
+
+    try:
+        series_candles = indicator_service.compute_for_candles_series(candles)
+    except Exception:
+        series_candles = candles
+
+    if anchor_date and len(series_candles) > 0:
+        try:
+            from backend.services.indicators import calculate_anchored_vwap, candles_to_df
+            import pandas as pd
+
+            pd.to_datetime(anchor_date, errors="coerce")
+            df = candles_to_df(series_candles)
+            avwap_series = calculate_anchored_vwap(df, anchor_date)
+            for c in series_candles:
+                ts = pd.to_datetime(c.get("timestamp"), errors="coerce")
+                if ts in avwap_series.index and not pd.isna(avwap_series[ts]):
+                    c["anchored_vwap"] = round(float(avwap_series[ts]), 4)
+                else:
+                    c["anchored_vwap"] = None
+        except Exception:
+            pass
+
+    patterns = []
+    if len(series_candles) >= 10:
+        from backend.services.indicators import candles_to_df, detect_candlestick_patterns
+        try:
+            patterns = [
+                {"timestamp": timestamp.isoformat(), "pattern": pattern}
+                for timestamp, pattern in detect_candlestick_patterns(candles_to_df(series_candles)).dropna().items()
+            ]
+        except Exception:
+            patterns = []
+
+    signals = []
+    if indicators:
+        try:
+            signals = signal_engine.evaluate(indicators, quote_symbol, safe_tf)
+        except Exception:
+            signals = []
+
+    ai_score = None
+    if indicators:
+        try:
+            ai_score = ai_engine_service.score(indicators, quote_symbol, candles=candles)
+        except Exception:
+            ai_score = None
+
+    try:
+        risk = analyse_risk(series_candles)
+    except Exception as e:
+        risk = {"level": "UNKNOWN", "reason": str(e)}
+
+    return indicators, series_candles, patterns, signals, ai_score, risk
+
+
+def _overlay_live_quote_on_insight(
+    cached_payload: dict,
+    live_quote: dict | None,
+    safe_symbol: str,
+) -> dict:
+    """Clone a cached /insight payload and overlay a fresh live quote tip cleanly."""
+    payload = copy.deepcopy(cached_payload)
+    if not live_quote or not isinstance(live_quote, dict):
+        return payload
+
+    try:
+        live_price = float(live_quote.get("price") or 0.0)
+    except (TypeError, ValueError):
+        live_price = 0.0
+    if not math.isfinite(live_price) or live_price <= 0:
+        return payload
+
+    quote = dict(payload.get("quote") or {})
+    for key in (
+        "price",
+        "change",
+        "change_percent",
+        "change_pct",
+        "volume",
+        "high",
+        "low",
+        "open",
+        "prev_close",
+        "timestamp",
+        "source",
+        "exchange",
+    ):
+        if live_quote.get(key) is not None:
+            quote[key] = live_quote[key]
+
+    hi = float(quote.get("52w_high") or 0.0)
+    lo = float(quote.get("52w_low") or 0.0)
+    if hi > 0:
+        quote["52w_high"] = round(max(hi, live_price), 2)
+    if lo > 0:
+        quote["52w_low"] = round(min(lo, live_price), 2)
+
+    quote["symbol"] = str(quote.get("symbol") or safe_symbol)
+    quote["timestamp"] = str(quote.get("timestamp") or datetime.now(timezone.utc).isoformat())
+    payload["quote"] = quote
+    payload["as_of"] = quote["timestamp"]
+    if isinstance(payload.get("candles"), list) and payload["candles"]:
+        payload["candles"] = market_data_service.synchronize_candle_tip(payload["candles"], quote)
+    return payload
+
+
 @router.get("/{symbol}/insight")
 async def get_stock_insight(
     symbol: str,
     timeframe: str = Query("1d"),
     anchor_date: str | None = Query(None, description="ISO date to anchor VWAP calculation"),
+    force_refresh: bool = Query(False, description="Bypass cached insight payload"),
     current_user=Depends(get_current_user),
 ):
     """One live, UI-ready view of price action, risk, technicals and recent news."""
@@ -38,168 +164,150 @@ async def get_stock_insight(
 
     safe_symbol = sanitize_symbol(symbol)
     safe_tf = validate_timeframe(timeframe)
+    insight_cache_key = f"stock:insight:v2:{safe_symbol}:{safe_tf}:{anchor_date or 'none'}"
 
     try:
-        # Fetch optimal 500 candles (~2 years of daily data), enough for SMA200 and all indicators in 1 fast call
-        fetch_limit = 500
-
-        results = await asyncio.gather(
-            market_data_service.fetch_quote(safe_symbol),
-            market_data_service.fetch_candles(safe_symbol, safe_tf, limit=fetch_limit),
-            fetch_stock_news(safe_symbol),
-            screener_service._analyze_symbol(safe_symbol),
-            market_data_service.fetch_corporate_events(safe_symbol),
-            return_exceptions=True
-        )
-        quote = results[0] if not isinstance(results[0], Exception) else None
-        candles = results[1] if (not isinstance(results[1], Exception) and isinstance(results[1], list)) else []
-        news = results[2] if (not isinstance(results[2], Exception) and isinstance(results[2], list)) else []
-        swing_trade = results[3] if (not isinstance(results[3], Exception) and isinstance(results[3], dict)) else {}
-        events = results[4] if (not isinstance(results[4], Exception) and isinstance(results[4], dict)) else {}
-
-        if not quote or not isinstance(quote, dict):
-            if candles and len(candles) > 0:
-                last_c = candles[-1]
-                quote = {
-                    "symbol": safe_symbol,
-                    "name": safe_symbol,
-                    "price": float(last_c.get("close", 0.0)),
-                    "change": 0.0,
-                    "change_percent": 0.0,
-                    "timestamp": str(last_c.get("timestamp") or datetime.now(timezone.utc).isoformat()),
-                }
-            else:
-                raise HTTPException(status_code=404, detail=f"No quote data found for {safe_symbol}")
-
-        # Synchronize candle tip with live quote to ensure latest bar and indicators reflect CMP
-        candles = market_data_service.synchronize_candle_tip(candles, quote)
-
-        price = float(quote.get("price", 0.0))
-
-        # Compute dynamic 52W High & Low from historical candles or preserved metadata
-        existing_52w_high = float(quote.get("52w_high") or 0.0)
-        existing_52w_low = float(quote.get("52w_low") or 0.0)
-
-        if candles and len(candles) >= 20 and price > 0:
-            year_candles = candles[-252:]
-            highs = []
-            lows = []
-            for c in year_candles:
+        if not force_refresh:
+            cached_insight = await cache_manager.get(insight_cache_key)
+            if isinstance(cached_insight, dict) and cached_insight.get("candles"):
                 try:
-                    h = float(c.get("high", price))
-                    l = float(c.get("low", price))
-                    if math.isfinite(h) and h > 0: highs.append(h)
-                    if math.isfinite(l) and l > 0: lows.append(l)
-                except (ValueError, TypeError):
-                    continue
-            calc_high = max(highs) if highs else price
-            calc_low = min(lows) if lows else price
-            quote["52w_high"] = round(max(calc_high, existing_52w_high) if existing_52w_high > 0 else calc_high, 2)
-            quote["52w_low"] = round(min(calc_low, existing_52w_low) if existing_52w_low > 0 else calc_low, 2)
-        elif existing_52w_high > 0 and existing_52w_low > 0:
-            quote["52w_high"] = round(existing_52w_high, 2)
-            quote["52w_low"] = round(existing_52w_low, 2)
-        else:
-            try:
-                info = await market_data_service.get_stock_info(safe_symbol)
-                if info:
-                    h = float(info.get("fiftyTwoWeekHigh") or info.get("52w_high") or 0.0)
-                    l = float(info.get("fiftyTwoWeekLow") or info.get("52w_low") or 0.0)
-                    if h > 0: existing_52w_high = h
-                    if l > 0: existing_52w_low = l
-            except Exception:
-                pass
-            quote["52w_high"] = round(existing_52w_high if existing_52w_high > 0 else price, 2)
-            quote["52w_low"] = round(existing_52w_low if existing_52w_low > 0 else price, 2)
+                    live_quote = await market_data_service.fetch_quote(safe_symbol)
+                except Exception:
+                    live_quote = None
+                return _overlay_live_quote_on_insight(cached_insight, live_quote, safe_symbol)
 
-        # Populate Market Cap from swing_trade or stock info
-        if swing_trade and swing_trade.get("market_cap"):
-            quote["market_cap"] = swing_trade["market_cap"]
-        elif not quote.get("market_cap"):
-            try:
-                info = await market_data_service.get_stock_info(safe_symbol)
-                if info and info.get("market_cap"):
-                    quote["market_cap"] = info["market_cap"]
-            except Exception:
-                pass
+        async def _compute_full_insight() -> dict:
+            if not force_refresh:
+                rechecked = await cache_manager.get(insight_cache_key)
+                if isinstance(rechecked, dict) and rechecked.get("candles"):
+                    return rechecked
 
-        quote_symbol = str(quote.get("symbol") or safe_symbol)
-        quote_timestamp = str(quote.get("timestamp") or datetime.now(timezone.utc).isoformat())
-        quote["symbol"] = quote_symbol
-        quote["timestamp"] = quote_timestamp
+            # Fetch optimal 500 candles (~2 years of daily data), enough for SMA200 and all indicators in 1 fast call
+            fetch_limit = 500
 
-        try:
-            indicators = await asyncio.to_thread(indicator_service.compute_all, candles) if len(candles) >= 30 else {}
-        except Exception:
-            indicators = {}
+            results = await asyncio.gather(
+                market_data_service.fetch_quote(safe_symbol),
+                market_data_service.fetch_candles(safe_symbol, safe_tf, limit=fetch_limit),
+                fetch_stock_news(safe_symbol),
+                screener_service._analyze_symbol(safe_symbol),
+                market_data_service.fetch_corporate_events(safe_symbol),
+                return_exceptions=True,
+            )
+            quote = results[0] if not isinstance(results[0], Exception) else None
+            candles = results[1] if (not isinstance(results[1], Exception) and isinstance(results[1], list)) else []
+            news = results[2] if (not isinstance(results[2], Exception) and isinstance(results[2], list)) else []
+            swing_trade = results[3] if (not isinstance(results[3], Exception) and isinstance(results[3], dict)) else {}
+            events = results[4] if (not isinstance(results[4], Exception) and isinstance(results[4], dict)) else {}
 
-        try:
-            series_candles = await asyncio.to_thread(indicator_service.compute_for_candles_series, candles)
-        except Exception:
-            series_candles = candles
-        
-        if anchor_date and len(series_candles) > 0:
-            try:
-                from backend.services.indicators import calculate_anchored_vwap, candles_to_df
-                import pandas as pd
-                pd.to_datetime(anchor_date, errors="coerce")
-                df = candles_to_df(series_candles)
-                avwap_series = calculate_anchored_vwap(df, anchor_date)
-                for i, c in enumerate(series_candles):
-                    ts = pd.to_datetime(c.get("timestamp"), errors="coerce")
-                    if ts in avwap_series.index and not pd.isna(avwap_series[ts]):
-                        c["anchored_vwap"] = round(float(avwap_series[ts]), 4)
-                    else:
-                        c["anchored_vwap"] = None
-            except Exception:
-                pass
+            if not quote or not isinstance(quote, dict):
+                if candles and len(candles) > 0:
+                    last_c = candles[-1]
+                    quote = {
+                        "symbol": safe_symbol,
+                        "name": safe_symbol,
+                        "price": float(last_c.get("close", 0.0)),
+                        "change": 0.0,
+                        "change_percent": 0.0,
+                        "timestamp": str(last_c.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+                    }
+                else:
+                    raise HTTPException(status_code=404, detail=f"No quote data found for {safe_symbol}")
 
-        patterns = []
-        if len(series_candles) >= 10:
-            from backend.services.indicators import candles_to_df, detect_candlestick_patterns
-            try:
-                patterns = [
-                    {"timestamp": timestamp.isoformat(), "pattern": pattern}
-                    for timestamp, pattern in detect_candlestick_patterns(candles_to_df(series_candles)).dropna().items()
-                ]
-            except Exception:
-                patterns = []
+            # Synchronize candle tip with live quote to ensure latest bar and indicators reflect CMP
+            candles = market_data_service.synchronize_candle_tip(candles, quote)
 
-        signals = []
-        if indicators:
-            try:
-                signals = signal_engine.evaluate(indicators, quote_symbol, safe_tf)
-            except Exception:
-                signals = []
+            price = float(quote.get("price", 0.0))
 
-        ai_score = None
-        if indicators:
-            try:
-                ai_score = ai_engine_service.score(indicators, quote_symbol, candles=candles)
-            except Exception:
-                ai_score = None
+            # Compute dynamic 52W High & Low from historical candles or preserved metadata
+            existing_52w_high = float(quote.get("52w_high") or 0.0)
+            existing_52w_low = float(quote.get("52w_low") or 0.0)
 
-        try:
-            risk = analyse_risk(series_candles)
-        except Exception as e:
-            risk = {"level": "UNKNOWN", "reason": str(e)}
+            if candles and len(candles) >= 20 and price > 0:
+                year_candles = candles[-252:]
+                highs = []
+                lows = []
+                for c in year_candles:
+                    try:
+                        h = float(c.get("high", price))
+                        l = float(c.get("low", price))
+                        if math.isfinite(h) and h > 0:
+                            highs.append(h)
+                        if math.isfinite(l) and l > 0:
+                            lows.append(l)
+                    except (ValueError, TypeError):
+                        continue
+                calc_high = max(highs) if highs else price
+                calc_low = min(lows) if lows else price
+                quote["52w_high"] = round(max(calc_high, existing_52w_high) if existing_52w_high > 0 else calc_high, 2)
+                quote["52w_low"] = round(min(calc_low, existing_52w_low) if existing_52w_low > 0 else calc_low, 2)
+            elif existing_52w_high > 0 and existing_52w_low > 0:
+                quote["52w_high"] = round(existing_52w_high, 2)
+                quote["52w_low"] = round(existing_52w_low, 2)
+            else:
+                try:
+                    info = await market_data_service.get_stock_info(safe_symbol)
+                    if info:
+                        h = float(info.get("fiftyTwoWeekHigh") or info.get("52w_high") or 0.0)
+                        l = float(info.get("fiftyTwoWeekLow") or info.get("52w_low") or 0.0)
+                        if h > 0:
+                            existing_52w_high = h
+                        if l > 0:
+                            existing_52w_low = l
+                except Exception:
+                    pass
+                quote["52w_high"] = round(existing_52w_high if existing_52w_high > 0 else price, 2)
+                quote["52w_low"] = round(existing_52w_low if existing_52w_low > 0 else price, 2)
 
-        return {
-            "symbol": quote_symbol,
-            "timeframe": safe_tf,
-            "as_of": quote_timestamp,
-            "quote": quote,
-            "swing_trade": swing_trade if isinstance(swing_trade, dict) else {},
-            "candles": series_candles if isinstance(series_candles, list) else [],
-            "risk": risk,
-            "indicators": indicators if isinstance(indicators, dict) else {},
-            "signals": signals if isinstance(signals, list) else [],
-            "ai_score": ai_score,
-            "patterns": patterns if isinstance(patterns, list) else [],
-            "events": events if isinstance(events, dict) else {},
-            "news": news if isinstance(news, list) else [],
-            "data_note": "Prices are provider-delayed when the exchange or upstream source does not supply a live tick.",
-        }
+            # Populate Market Cap from swing_trade or stock info
+            if swing_trade and swing_trade.get("market_cap"):
+                quote["market_cap"] = swing_trade["market_cap"]
+            elif not quote.get("market_cap"):
+                try:
+                    info = await market_data_service.get_stock_info(safe_symbol)
+                    if info and info.get("market_cap"):
+                        quote["market_cap"] = info["market_cap"]
+                except Exception:
+                    pass
+
+            quote_symbol = str(quote.get("symbol") or safe_symbol)
+            quote_timestamp = str(quote.get("timestamp") or datetime.now(timezone.utc).isoformat())
+            quote["symbol"] = quote_symbol
+            quote["timestamp"] = quote_timestamp
+
+            indicators, series_candles, patterns, signals, ai_score, risk = await run_in_ml_executor(
+                _compute_insight_pipeline_sync,
+                candles,
+                quote_symbol,
+                safe_tf,
+                anchor_date,
+            )
+
+            payload = {
+                "symbol": quote_symbol,
+                "timeframe": safe_tf,
+                "as_of": quote_timestamp,
+                "quote": quote,
+                "swing_trade": swing_trade if isinstance(swing_trade, dict) else {},
+                "candles": series_candles if isinstance(series_candles, list) else [],
+                "risk": risk,
+                "indicators": indicators if isinstance(indicators, dict) else {},
+                "signals": signals if isinstance(signals, list) else [],
+                "ai_score": ai_score,
+                "patterns": patterns if isinstance(patterns, list) else [],
+                "events": events if isinstance(events, dict) else {},
+                "news": news if isinstance(news, list) else [],
+                "data_note": "Prices are provider-delayed when the exchange or upstream source does not supply a live tick.",
+            }
+
+            if payload["candles"] and price > 0:
+                insight_ttl = 20 if nse_scraper.is_market_open() else 300
+                await cache_manager.set(insight_cache_key, copy.deepcopy(payload), ttl=insight_ttl)
+
+            return payload
+
+        if force_refresh:
+            return await _compute_full_insight()
+        return await cache_manager.single_flight.execute(insight_cache_key, _compute_full_insight)
 
     except HTTPException:
         raise

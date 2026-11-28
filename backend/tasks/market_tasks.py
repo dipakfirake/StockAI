@@ -96,8 +96,16 @@ def analyze_market_bulk():
 
 async def _analyze_market_bulk_async():
     from backend.services.screener import ScreenerService
-    from backend.core.cache import cache_set
+    from backend.core.cache import cache_get, cache_set
     from backend.data.ingestion.candle_ingestion import NSE_NIFTY50_SYMBOLS
+    from backend.data.ingestion.nse_scraper import nse_scraper
+
+    # Skip redundant bulk full-basket refreshes outside live market hours if Redis already holds a snapshot
+    if not nse_scraper.is_market_open():
+        existing_bulk = await cache_get("screener:bulk:latest")
+        if existing_bulk and isinstance(existing_bulk, list) and len(existing_bulk) > 0:
+            logger.info("Market closed and bulk screener snapshot already warm in Redis; skipping heavy recompute.")
+            return existing_bulk
     
     # Run the screener on a large subset (using NIFTY 50 for stability, can be expanded to 500)
     screener_results = await ScreenerService.run_screener(NSE_NIFTY50_SYMBOLS, force_refresh=True, pace_seconds=0.30)
@@ -140,11 +148,19 @@ def run_sector_screener_task(self, sector: str = "NIFTY_50", force_refresh: bool
 
 async def _run_sector_screener_async(sector: str, force_refresh: bool, job_id: str = None):
     from backend.services.screener import ScreenerService, SECTOR_UNIVERSES, NIFTY_UNIVERSE
-    from backend.core.cache import cache_set
+    from backend.core.cache import cache_get, cache_set
+    from backend.data.ingestion.nse_scraper import nse_scraper
     from datetime import datetime, timezone
 
     norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
     symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
+
+    # Background beat pre-warming (job_id is None) skips redundant recomputation off-hours when cache is warm
+    if not job_id and not nse_scraper.is_market_open():
+        warm_snapshot = await cache_get(f"screener_results_{norm_sector}")
+        if isinstance(warm_snapshot, dict) and warm_snapshot.get("all_results"):
+            logger.info(f"Market closed and sector cache warm for {norm_sector}; skipping beat pre-warm.")
+            return warm_snapshot
 
     async def _progress_cb(completed: int, total: int):
         if job_id:
