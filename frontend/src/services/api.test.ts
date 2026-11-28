@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { marketApi, _resetIndicesCache } from './api'
-import { cleanSymbol, isNifty50, isBankNifty, isIndexMatch } from '../components/LiveTicker'
+import { cleanSymbol, isNifty50, isBankNifty, isIndexMatch, formatIndexTickerDelta } from '../components/LiveTicker'
 import axios from 'axios'
 
 vi.mock('axios', () => {
@@ -268,5 +268,57 @@ describe('LiveTicker symbol normalization and matching across Indian broker feed
     expect(isIndexMatch(null, null, 'BANKNIFTY')).toBe(false)
     expect(isIndexMatch('^NSEI', 'Nifty 50', null)).toBe(false)
     expect(isIndexMatch(undefined, undefined, undefined)).toBe(false)
+  })
+
+  it('formats signed index points and percentages without currency symbols', () => {
+    const niftyDrop = formatIndexTickerDelta({
+      price: 25607.2,
+      change: -276.95,
+      change_pct: -1.07,
+    })
+    expect(niftyDrop.isPositive).toBe(false)
+    expect(niftyDrop.arrow).toBe('▼')
+    expect(niftyDrop.pointsText).toBe('-276.95')
+    expect(niftyDrop.pctText).toBe('-1.07%')
+    expect(niftyDrop.combinedText).toBe('▼ -276.95 (-1.07%)')
+    expect(niftyDrop.combinedText).not.toContain('₹')
+
+    const bankNiftyDrop = formatIndexTickerDelta({
+      price: 63040.9,
+      change: -1245.6,
+      change_pct: -1.94,
+    })
+    expect(bankNiftyDrop.pointsText).toBe('-1,245.60')
+    expect(bankNiftyDrop.combinedText).toBe('▼ -1,245.60 (-1.94%)')
+
+    const gain = formatIndexTickerDelta({
+      price: 25800.0,
+      change: 185.4,
+      change_percent: 0.72,
+    })
+    expect(gain.isPositive).toBe(true)
+    expect(gain.arrow).toBe('▲')
+    expect(gain.combinedText).toBe('▲ +185.40 (+0.72%)')
+  })
+
+  it('recovers point delta mathematically when feed omits change and suppresses negative zero', () => {
+    const derived = formatIndexTickerDelta({
+      price: 25607.2,
+      change: 0,
+      change_pct: -1.07,
+    })
+    expect(derived.isPositive).toBe(false)
+    expect(derived.arrow).toBe('▼')
+    expect(derived.change).toBeLessThan(-270)
+    expect(derived.pointsText).toMatch(/^-\d+\.\d{2}$/)
+    expect(derived.pctText).toBe('-1.07%')
+
+    const negZero = formatIndexTickerDelta({
+      price: 25607.2,
+      change: -0.001,
+      change_pct: -0.001,
+    })
+    expect(negZero.isPositive).toBe(true)
+    expect(negZero.combinedText).toBe('▲ 0.00 (0.00%)')
   })
 })

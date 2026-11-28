@@ -55,6 +55,60 @@ export const isIndexMatch = (
   return sSym === targetClean || sName === targetClean
 }
 
+export interface FormattedIndexDelta {
+  change: number
+  changePercent: number
+  isPositive: boolean
+  arrow: '▲' | '▼'
+  pointsText: string
+  pctText: string
+  combinedText: string
+}
+
+/**
+ * Formats index point change + percentage change cleanly without currency symbols,
+ * mathematically deriving point change from % if a feed supplies only one metric.
+ */
+export function formatIndexTickerDelta(data: Pick<IndexData, 'price' | 'change' | 'change_pct' | 'change_percent'>): FormattedIndexDelta {
+  const price = Number(data.price ?? 0)
+  const rawChange = Number(data.change)
+  const rawPct = Number(data.change_percent ?? data.change_pct)
+
+  let change = Number.isFinite(rawChange) ? rawChange : 0
+  let changePercent = Number.isFinite(rawPct) ? rawPct : 0
+
+  if (Math.abs(change) < 0.005 && Math.abs(changePercent) >= 0.005 && Number.isFinite(price) && price > 0) {
+    const prevClose = price / (1 + changePercent / 100)
+    if (Number.isFinite(prevClose) && prevClose > 0) {
+      change = price - prevClose
+    }
+  } else if (Math.abs(changePercent) < 0.005 && Math.abs(change) >= 0.005 && Number.isFinite(price) && price > change) {
+    const prevClose = price - change
+    if (prevClose > 0) {
+      changePercent = (change / prevClose) * 100
+    }
+  }
+
+  const roundedChange = Math.abs(change) < 0.005 ? 0 : change
+  const roundedPct = Math.abs(changePercent) < 0.005 ? 0 : changePercent
+  const isPositive = roundedChange !== 0 ? roundedChange > 0 : roundedPct >= 0
+  const arrow: '▲' | '▼' = isPositive ? '▲' : '▼'
+  const sign = roundedChange > 0 ? '+' : roundedChange < 0 ? '-' : ''
+  const pointsText = `${sign}${formatNumber2Dec(Math.abs(roundedChange))}`
+  const pctSign = roundedPct > 0 ? '+' : ''
+  const pctText = `${pctSign}${roundedPct.toFixed(2)}%`
+
+  return {
+    change: roundedChange,
+    changePercent: roundedPct,
+    isPositive,
+    arrow,
+    pointsText,
+    pctText,
+    combinedText: `${arrow} ${pointsText} (${pctText})`,
+  }
+}
+
 export default function LiveTicker() {
   const { user } = useAuth()
   const [nifty, setNifty] = useState<IndexData | null>(null)
@@ -334,28 +388,29 @@ export default function LiveTicker() {
         </NavLink>
       )
     }
-    const change = Number(data.change ?? 0)
-    const changePercent = Number(data.change_percent ?? data.change_pct ?? 0)
-    const isPositive = change >= 0
-    const color = isPositive ? 'var(--color-buy)' : 'var(--color-sell)'
-    const arrow = isPositive ? '▲' : '▼'
+    const delta = formatIndexTickerDelta(data)
+    const color = delta.isPositive ? 'var(--color-buy)' : 'var(--color-sell)'
 
     return (
-      <NavLink {...linkProps} style={{ 
-        textDecoration: 'none', 
-        display: 'flex', 
-        flexDirection: 'column',
-        alignItems: 'flex-start',
-        gap: '1px',
-        lineHeight: 1.2,
-        whiteSpace: 'nowrap',
-        flexShrink: 0,
-      }}>
+      <NavLink
+        {...linkProps}
+        title={`${data.name}: ${formatNumber2Dec(data.price)} (${delta.combinedText})`}
+        style={{
+          textDecoration: 'none',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'flex-start',
+          gap: '1px',
+          lineHeight: 1.2,
+          whiteSpace: 'nowrap',
+          flexShrink: 0,
+        }}
+      >
         <span style={{ fontSize: '0.65rem', color: 'var(--color-text-muted)', fontWeight: 700, letterSpacing: '0.4px' }}>{data.name.toUpperCase()}</span>
         <span className="mono" style={{ fontSize: '0.82rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6, fontVariantNumeric: 'tabular-nums' }}>
           <span style={{ color: 'var(--color-text-primary)' }}>{formatNumber2Dec(data.price)}</span>
           <span style={{ color: color, fontSize: '0.72rem' }}>
-            {arrow} {change > 0 ? '+' : ''}{changePercent.toFixed(2)}%
+            {delta.arrow} {delta.pointsText} ({delta.pctText})
           </span>
         </span>
       </NavLink>
@@ -363,7 +418,7 @@ export default function LiveTicker() {
   }
 
   return (
-    <div style={{ display: 'flex', gap: 18, marginRight: 16, alignItems: 'center', flexShrink: 0 }} className="hide-on-mobile">
+    <div style={{ display: 'flex', gap: 14, marginRight: 10, alignItems: 'center', flexShrink: 0 }} className="hide-on-mobile">
       {renderTicker(nifty, 'NIFTY 50', '^NSEI')}
       {renderTicker(bankNifty, 'NIFTY BANK', '^NSEBANK')}
     </div>

@@ -18,6 +18,19 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
   - **Queue A (COMPLETE & VERIFIED - 2026-11-28): Oracle Cloud / API / Frontend Speed & Efficiency Upgrade**: Implemented in full (static Nginx production frontend on port `5173`, FastAPI `GZipMiddleware`, consolidated single-flight `/api/market/dashboard-bundle`, `/api/stocks/{symbol}/insight` ML executor offload + single-flight cache + live quote tip overlay, off-hours Celery pre-warm gating, frozen PyTorch `torch.inference_mode()` + zero-copy `torch.from_numpy`, and frontend SWR deduplication cache).
   - **Queue B (Deferred ~7–10 Trading Days — Auto-Remind After Cycle #2 / Real Trade Accumulation): Real-Profit Optimization & Alpha Precision**: Once Paper Trading orders & 11-Day Audit Cycle #2 accumulate real trade outcomes (~7–10 trading days after 2026-11-28), proactively suggest & execute win/loss attribution, entry/Best-Buy timing, ATR stop-loss width vs whipsaws, coupled ratchet T1/T2/T3 thresholds, and sector expectancy tuning to maximize net profit after charges/slippage.
 
+- **NAVBAR INDEX POINT CHANGE DISPLAY FIX (`LiveTicker.tsx`) (COMPLETE & VERIFIED - 2026-11-29):**
+  - **1. Root Cause Diagnosed (`frontend/src/components/LiveTicker.tsx`, `backend/services/market_data.py`, `backend/services/fyers_stream.py`)**:
+    - Backend `/api/market/indices` and `/ws` `market_update` broadcasts already computed and returned both signed point changes (`change`, e.g. `-276.95`) and percentage changes (`change_pct`, e.g. `-1.07%`), and `LiveTicker.tsx` stored `data.change` in component state.
+    - However, `LiveTicker.tsx`'s `renderTicker()` previously omitted `data.change` from JSX, rendering only `{arrow} {changePercent.toFixed(2)}%` (plus checking `change >= 0` for direction/sign, which could misclassify flat `0` change with negative `%`).
+  - **2. Implemented Fix (`frontend/src/components/LiveTicker.tsx`, `frontend/src/services/api.test.ts`)**:
+    - Exported `formatIndexTickerDelta(...)`: formats signed points (`formatNumber2Dec` with no `₹` prefix per UI rules) alongside percentage (`▼ -276.95 (-1.07%)` / `▲ +185.40 (+0.72%)`), mathematically derives missing points from `price` & `change_pct` if an upstream tick sends only one metric, derives direction from non-zero points or fallback `%`, and suppresses `-0.00` float artifacts.
+    - Rendered `{delta.arrow} {delta.pointsText} ({delta.pctText})` cleanly inside `LiveTicker.tsx` for both `NIFTY 50` and `NIFTY BANK` with accessible hover `title`.
+  - **3. Verification**:
+    - `npm --prefix frontend run lint`: **exit code 0 (`0` errors/warnings)**.
+    - `npm --prefix frontend run test -- --run`: **6 test files, 31 tests passed, 0 failed (`9.72s`)** — including 2 new point-delta & recovery tests in `frontend/src/services/api.test.ts` (`12/12`).
+    - `npm --prefix frontend run build` (`tsc && vite build`): **2,003 modules transformed (`1m 13s`), 0 TypeScript errors (`index` chunk `154.17 kB`, `gzip: 47.69 kB`)**.
+  - **Exact Next Safe Step**: Commit & push locally, then rebuild/recreate `frontend` (alongside Queue A `backend`, `celery_worker`, `celery_beat`, `flower`) on live server.
+
 - **QUEUE A: ORACLE CLOUD / API / FRONTEND EFFICIENCY UPGRADE (COMPLETE & VERIFIED - 2026-11-28):**
   - **1. Production Static Nginx Frontend Container + Optional Dev HMR Override (`frontend/Dockerfile`, `frontend/.dockerignore`, `frontend/nginx.conf`, `docker-compose.yml`, `docker-compose.dev.yml`)**:
     - Replaced `node:20-alpine` Vite dev server (`npm run dev` + `usePolling`) in `docker-compose.yml` with a multi-stage build (`node:20-alpine` -> `nginx:1.27-alpine`) listening on port `5173` (preserving host Nginx proxy compatibility).

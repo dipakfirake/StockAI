@@ -6115,3 +6115,20 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - **Queue B Status:** Still scheduled/deferred in `docs/AI_HANDOFF.md` for ~7–10 trading days after Cycle #2 & paper trade accumulation.
 - **Next Safe Step:**
   - Commit & push locally (`git add -A && git commit && git push origin main`), then deploy on live server (`cd /home/opc/StockAI && git pull origin main && docker compose build backend celery_worker celery_beat frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat frontend flower`).
+
+---
+
+### Session Entry 113
+- **Timestamp:** 2026-11-29 00:18:30 IST (2026-11-28 18:48:30 UTC)
+- **User Prompt:**
+  `"NIFTY 50 25,607.20 ▼ -1.07%  NIFTY BANK 63,040.90 ▼ -0.78% and in navbar why the values are not showing like how much nifty falls by how much points for nifty bank also?"`
+- **Root Cause & Fix Implemented:**
+  - Verified in [market_data.py](file:///d:/Stock%20Prediction%20System/backend/services/market_data.py) and [fyers_stream.py](file:///d:/Stock%20Prediction%20System/backend/services/fyers_stream.py) that backend `/api/market/indices` and WebSocket `market_update` events already send both signed points (`change`) and percentage (`change_pct`), and [LiveTicker.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/components/LiveTicker.tsx) stored `data.change` in React state, but `renderTicker()` only rendered `{arrow} {changePercent.toFixed(2)}%`.
+  - Added and exported `formatIndexTickerDelta(...)` in [LiveTicker.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/components/LiveTicker.tsx) and updated `renderTicker()` to display `{delta.arrow} {delta.pointsText} ({delta.pctText})` cleanly without currency prefixes (e.g. `▼ -276.95 (-1.07%)`), mathematically recovering points when a tick omits `change` and suppressing `-0.00` rounding artifacts.
+  - Added unit tests in [api.test.ts](file:///d:/Stock%20Prediction%20System/frontend/src/services/api.test.ts).
+- **Verification Evidence:**
+  - `npm --prefix frontend run lint`: **exit code 0 (`0` errors/warnings)**.
+  - `npm --prefix frontend run test -- --run`: **6 files, 31 tests passed (`9.72s`)** (including 12 tests in [api.test.ts](file:///d:/Stock%20Prediction%20System/frontend/src/services/api.test.ts)).
+  - `npm --prefix frontend run build` (`tsc && vite build`): **2,003 modules (`1m 13s`)**, `index-BeuzAAeI.js` `154.17 kB` (`gzip: 47.69 kB`).
+- **Next Safe Step:**
+  - Commit & push locally (`git add -A && git commit && git push origin main`), then deploy on live server (`cd /home/opc/StockAI && git pull origin main && docker compose build backend celery_worker celery_beat frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat frontend flower`).
