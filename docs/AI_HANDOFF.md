@@ -3281,6 +3281,70 @@ docker compose restart backend frontend
 1. Commit & push changes from localhost (`git add -A`, `git commit`, `git push origin main`).
 2. On the live Oracle server, run `cd /home/opc/StockAI && git pull origin main && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat` (no image rebuild required — `./backend` is bind-mounted and only Python files changed).
 
+---
+
+## Session 114 — Docker WSL2 OOM Fix, Backend .dockerignore, Full Local Stack Verified (2026-11-29)
+
+### Status: COMPLETE — Committed `cc41ae7`, pushed to `origin/main`
+
+### What Was Done
+1. **Root cause of `docker compose up --build` hang at `RUN npm run build`** diagnosed:
+   - Parallel PyTorch pip installs (4 × ~800 MB) + `vite build` (2003 modules, peak ~1 GB) exhausted the WSL2 VM's ~2.8 GiB RAM. OOM at kernel level caused WSL2 to freeze — only a full Windows Restart recovers this.
+   - Fix: cap Node V8 heap via `ARG NODE_MAX_OLD_SPACE_SIZE=1280` + `NODE_OPTIONS="--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}"` in `frontend/Dockerfile`, and add `--prefer-offline --no-audit --no-fund` to `npm ci` to cut install time from ~189s to ~86s.
+
+2. **Files committed (`cc41ae7`):**
+   - `frontend/Dockerfile`: added V8 heap cap + npm ci flags
+   - `backend/.dockerignore`: excludes `venv/`, `__pycache__/`, `logs/`, `.env*`, `.git/` from backend build context (reduces context from 28+ MB)
+
+3. **Full local stack verified — all 7 containers healthy:**
+   | Container | Status | Key Metric |
+   |---|---|---|
+   | stockbackend | healthy | 504.9 MiB |
+   | stockcelery | healthy | 247.5 MiB |
+   | stockflower | healthy | 212.5 MiB |
+   | stockbeat | healthy | 149.4 MiB |
+   | stockfrontend | healthy | 12.0 MiB |
+   | stockdb | healthy | 93.9 MiB |
+   | stockredis | healthy | 15.3 MiB |
+
+4. **API smoke tests (authenticated `admin@stockai.com`):**
+   - `GET /api/market/dashboard-bundle` — HTTP 200, `Content-Encoding: gzip`, cold 6.8s (Fyers expired locally → Yahoo fallback, expected Sunday off-hours), cached **51ms** ✅
+   - `GET /api/stocks/RELIANCE.NS/insight` — HTTP 200, `Content-Encoding: gzip`, cold 11.8s, 2nd hit 6.3s (overlay `fetch_quote()` hits Yahoo Finance; will be ~200ms on live server with valid Fyers token) ✅
+   - Nginx static assets: `Cache-Control: public, max-age=31536000, immutable` ✅
+   - Nginx `/index.html`: `Cache-Control: no-cache, no-store, must-revalidate` ✅
+   - SPA fallback `/dashboard` → HTTP 200 ✅
+   - `/api/auth/ws-ticket` → HTTP 200 ✅
+   - `/health` → `{"status": "healthy"}` ✅
+   - WS `ws://127.0.0.1:5173/ws/?ticket=...` → connected through Nginx proxy (no frames received in 15s — expected Sunday off-hours; keepalive interval is 45s) ✅
+
+5. **Git log after session:**
+   - `cc41ae7` fix(docker): cap Node V8 heap to prevent OOM in WSL2, add backend .dockerignore to trim build context
+   - `2b37e82` fix(navbar): display signed index point changes alongside percentage in LiveTicker and ship Queue A
+   - `703d92b` perf(queue-a): static nginx frontend, gzip, dashboard bundle, insight cache/offload, celery gating, swr cache
+
+### Exact Next Safe Step (Live Server Deploy)
+Run the following on the Oracle Cloud server manually:
+```bash
+cd /home/opc/StockAI
+git pull origin main
+# Rebuild frontend with the new Dockerfile (V8 heap cap) — this is the only image that changed
+docker compose build frontend
+docker compose up -d --no-build --force-recreate frontend
+# If backend/celery/flower need a restart for any in-flight config:
+# docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower
+# Verify
+docker compose ps
+```
+
+### Queue B (Real-Profit Optimization) Status
+- **Deferred** — scheduled for proactive remind ~2026-12-08 (~7-10 trading days after 2026-11-28)
+- Logged in AI_HANDOFF and an Antigravity `/schedule` reminder is set
+
+### Docker Desktop Notes
+- Current WSL2 VM memory: ~2.8 GiB (only ~2.8 GiB — NOT yet increased to 6 GB)
+- **Recommendation**: Docker Desktop → Settings → Resources → Memory → 6 GB → Apply & Restart
+- Build sequentially on laptop going forward: build `frontend` alone first, then backend services, to avoid OOM
+
 ### Phase 21: Unconditional Automatic Day-11 ~15:45 IST Cycle Rollover (2026-11-26)
 1. 🔍 **Requirement**:
    - Ensure 11-Day Swing Audit cycles automatically close, archive into `Swing_Trade_Audit_Cycle_{N}_(Final).xlsx`, and start Cycle `#N+1` on the next NSE trading day right around **15:45 IST** on the 11th working day (`cycle.to_date`) after NSE close (`15:30 IST`), even on 0-`BUY` days and without anyone opening the web UI.

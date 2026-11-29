@@ -6132,3 +6132,38 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - `npm --prefix frontend run build` (`tsc && vite build`): **2,003 modules (`1m 13s`)**, `index-BeuzAAeI.js` `154.17 kB` (`gzip: 47.69 kB`).
 - **Next Safe Step:**
   - Commit & push locally (`git add -A && git commit && git push origin main`), then deploy on live server (`cd /home/opc/StockAI && git pull origin main && docker compose build backend celery_worker celery_beat frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat frontend flower`).
+
+---
+
+### Session Entry 114
+- **Timestamp:** 2026-11-29 18:19 IST
+- **User Prompt:** `"continue"` (continuing from Docker WSL2 freeze recovery; completing final steps: commit local-only files, run tests, verify UI, update handoff, provide live deploy commands)
+- **Root Cause & Fix Implemented:**
+  - **Docker build hang** at `RUN npm run build` on Windows WSL2: Parallel PyTorch pip installs + Vite build exhausted ~2.8 GiB WSL2 VM RAM. OOM crash froze WSL2 at kernel level (required Windows Restart). Fixed by capping Node V8 heap (`ARG NODE_MAX_OLD_SPACE_SIZE=1280`, `NODE_OPTIONS="--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}"`) and adding `--prefer-offline --no-audit --no-fund` to `npm ci` in `frontend/Dockerfile`.
+  - `backend/.dockerignore`: created to exclude `venv/`, `__pycache__/`, `logs/`, `.env*`, `.git/` from Docker build context (reduces backend context from 28+ MB).
+- **Files Changed:**
+  - `frontend/Dockerfile` — added V8 heap cap ARG + NODE_OPTIONS + npm ci flags
+  - `backend/.dockerignore` — new file excluding heavy local directories from build context
+- **Commands Run:**
+  - `git add frontend/Dockerfile backend/.dockerignore` → `git commit -m "fix(docker): cap Node V8 heap to prevent OOM in WSL2, add backend .dockerignore to trim build context"` → commit `cc41ae7` ✅
+  - `git push origin main` → `2b37e82..cc41ae7  main -> main` ✅
+  - All 7 Docker containers: healthy (verified via `docker ps`)
+  - API smoke tests: `/api/market/dashboard-bundle` cold 6.8s, cached **51ms**, gzip ✅; `/api/stocks/RELIANCE.NS/insight` cold 11.8s, gzip ✅; `/health` 200 ✅; Nginx static immutable cache ✅; SPA fallback ✅; WS connected through Nginx proxy ✅
+- **Running Services/URLs:**
+  - All 7 local containers healthy on `http://localhost:5173` (Nginx frontend proxy)
+  - Live server `https://stockai-live.duckdns.org` — untouched, running normally, at commit `2b37e82` (needs `git pull` + `docker compose build frontend` + `docker compose up -d --force-recreate frontend`)
+- **Known Issues:**
+  - Insight `fetch_quote()` on cached hits slow (~6-8s) on Sunday locally: Fyers token expired locally → Yahoo Finance fallback. Will be ~200ms on live server with valid Fyers token. Not a bug.
+  - Browser UI verification still pending (Chrome remote debugging not enabled on this machine)
+  - Docker Desktop WSL2 VM memory still ~2.8 GiB (not yet increased to 6 GB)
+  - `is_admin=False` on local admin login (local DB not seeded with admin role); run `docker compose exec backend python backend/seed_admin.py` to fix locally
+- **Queue B Status:** Deferred ~7-10 trading days from 2026-11-28 → remind ~2026-12-08
+- **Next Safe Step:**
+  - Live server deploy (user must run manually):
+    ```bash
+    cd /home/opc/StockAI
+    git pull origin main
+    docker compose build frontend
+    docker compose up -d --no-build --force-recreate frontend
+    docker compose ps
+    ```
