@@ -1,0 +1,20 @@
+# Exclude host virtual environments, caches, logs, and secrets from backend build context
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+.git/

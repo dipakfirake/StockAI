@@ -2,11 +2,17 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 
+# Install dependencies first (cached layer)
 COPY package.json package-lock.json* ./
-RUN npm ci
+RUN npm ci --prefer-offline --no-audit --no-fund
 
+# Copy source
 COPY . .
-RUN npm run build
+
+# Cap V8 heap to prevent silent OOM during concurrent or low-RAM container builds
+# (works on both ~2.8 GiB Docker Desktop WSL2 VMs and Oracle Cloud nodes).
+ARG NODE_MAX_OLD_SPACE_SIZE=1280
+RUN NODE_OPTIONS="--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}" npm run build
 
 # Stage 2: Serve production chunks via Nginx with GZip & immutable caching
 FROM nginx:1.27-alpine
