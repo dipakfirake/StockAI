@@ -6167,3 +6167,23 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
     docker compose up -d --no-build --force-recreate frontend
     docker compose ps
     ```
+
+---
+
+### Session Entry 115
+- **Timestamp:** 2026-12-01 14:33 IST
+- **User Prompt:** `"continue..."` (continuing from prior backend pytest triage and server restart)
+- **Root Causes & Fixes Implemented:**
+  - **Live-market mixed timezone sorting crash (`backend/services/indicators.py`, `backend/tests/test_indicators.py`):** During NSE open hours (`09:15–15:30 IST`), `synchronize_candle_tip()` appends an IST-aware candle tip to naive history, causing `candles_to_df()` to fail `.sort_index()` with `TypeError`. Added `utc=True` normalization fallback for mixed tz-naive/tz-aware timestamp series in `candles_to_df()`, aligned tz handling in `calculate_anchored_vwap()`, and added `test_candles_to_df_handles_mixed_naive_and_aware_timestamps`.
+  - **`/candles` event-loop lag & cold stampede (`backend/api/stocks.py`):** Replaced FastAPI's synchronous `jsonable_encoder` walk (~31.5ms/payload) with `JSONResponse`, coalesced cold un-filtered `/api/stocks/{symbol}/candles` misses via `cache_manager.single_flight`, offloaded series indicators onto `run_in_ml_executor`, and extracted shared `_attach_anchored_vwap()` helper. Reduced 20-request concurrency stress max loop lag from `172.10ms` to `12.50ms` (`1007.6ms -> 272.0ms`).
+  - **Rate limiter mock cookie & Redis probe stampede (`backend/core/rate_limiter.py`, `backend/tests/test_rate_limiter_load.py`):** Validated `isinstance(..., str)` on `Authorization` headers and `stockai_access_token` cookies, added `_redis_probe_inflight` coalescing guard when Redis is unreachable, and isolated unit load tests from live Redis.
+  - **Cross-loop background task drain & test isolation (`backend/api/settings.py`, `backend/tests/test_e2e_token_navigation_simulation.py`, `backend/tests/test_m3_adversarial_challenge.py`, `backend/tests/test_market_data.py`):** Updated `drain_bg_tasks()` to safely prune/cancel cross-loop tasks, set `totp_enabled = False` on `MagicMock(spec=User)` admins for `require_admin_stepup` compatibility, reset `MarketDataService._last_restart_dispatch_time = 0.0` in `clean_simulation_environment`, and mocked `httpx.AsyncClient` in `test_fetch_candles_bse_dual_fetch_fallback`.
+- **Verification Evidence:**
+  - `venv\Scripts\python.exe -m py_compile` on edited Python modules: **exit code 0**.
+  - `venv\Scripts\python.exe -m pytest backend\tests -k "not suite_execution" -q --tb=short`: **392 passed, 2 deselected, 0 failed in 395.85s (6m 35s)**.
+  - Re-scheduled Queue B reminder (`~7 days`, `2026-12-08`) after earlier server restart stopped background tasks.
+- **Running Services/State:**
+  - Local Docker Desktop daemon not running during this session (`docker ps` failed to connect to pipe).
+  - Live server `https://stockai-live.duckdns.org` untouched; user must pull latest commit, rebuild `frontend`, and recreate `frontend` + `backend`, `celery_worker`, `celery_beat`, `flower`.
+- **Next Safe Step:**
+  - Commit & push locally (`git push origin main`), then execute manual live-server deploy (`git pull origin main`, `docker compose build frontend`, `docker compose up -d --no-build --force-recreate frontend backend celery_worker celery_beat flower`).

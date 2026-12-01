@@ -3327,12 +3327,9 @@ Run the following on the Oracle Cloud server manually:
 ```bash
 cd /home/opc/StockAI
 git pull origin main
-# Rebuild frontend with the new Dockerfile (V8 heap cap) — this is the only image that changed
 docker compose build frontend
 docker compose up -d --no-build --force-recreate frontend
-# If backend/celery/flower need a restart for any in-flight config:
-# docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower
-# Verify
+docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower
 docker compose ps
 ```
 
@@ -3344,6 +3341,42 @@ docker compose ps
 - Current WSL2 VM memory: ~2.8 GiB (only ~2.8 GiB — NOT yet increased to 6 GB)
 - **Recommendation**: Docker Desktop → Settings → Resources → Memory → 6 GB → Apply & Restart
 - Build sequentially on laptop going forward: build `frontend` alone first, then backend services, to avoid OOM
+
+---
+
+## Session 115 — Backend Bug Fixes, `/candles` Event-Loop Optimization & Full Suite 392/392 Pass (2026-12-01)
+
+### Status: COMPLETE — All 392 Backend Tests Pass (`0` failed)
+
+### Root Causes Found & Fixed
+1. **Live-Market Mixed Timezone Crash (`backend/services/indicators.py`)**:
+   - During NSE market hours (`09:15–15:30 IST`), `MarketDataService.synchronize_candle_tip()` appends an IST-aware live candle tip onto historical candles; when historical series were tz-naive, `candles_to_df()` crashed inside `.sort_index()` with `TypeError: can't compare offset-naive and offset-aware datetimes`.
+   - Normalized mixed series via `utc=True` in `candles_to_df()`, aligned timezone awareness in `calculate_anchored_vwap()`, and added `test_candles_to_df_handles_mixed_naive_and_aware_timestamps` in `backend/tests/test_indicators.py`.
+2. **Chart `/candles` Synchronous `jsonable_encoder` Lag & Cold Stampede (`backend/api/stocks.py`)**:
+   - `GET /api/stocks/{symbol}/candles` previously ran FastAPI `jsonable_encoder` (~31.5ms per 250-candle payload) on every concurrent response and spawned uncoalesced `asyncio.to_thread` indicator runs, causing `146–172ms` event-loop lag spikes in `test_regime_and_candles_concurrency_event_loop_lag`.
+   - Switched `/candles` to `JSONResponse` (skipping `jsonable_encoder`), coalesced cold un-filtered requests via `cache_manager.single_flight`, offloaded series indicator work to `run_in_ml_executor`, and extracted shared tz-safe `_attach_anchored_vwap()`. Max loop lag dropped from `172.10ms` to **`12.50ms`** (`1007.6ms` -> **`272.0ms`** batch completion).
+3. **Rate Limiter Non-String Cookie Guard & Redis Probe Coalescing (`backend/core/rate_limiter.py`, `backend/tests/test_rate_limiter_load.py`)**:
+   - Hardened `TokenBucketRateLimiter.check_rate_limit()` to ignore non-string `Authorization` headers and `stockai_access_token` cookies (fixing per-mock-instance key fragmentation), added `_redis_probe_inflight` to prevent concurrent Redis probe stampedes when Redis is down, and isolated `test_rate_limiter_load.py` from live Redis keys.
+4. **Cross-Loop Task Drain & Test Harness Isolation (`backend/api/settings.py`, `backend/tests/test_e2e_token_navigation_simulation.py`, `backend/tests/test_m3_adversarial_challenge.py`, `backend/tests/test_market_data.py`)**:
+   - Fixed `drain_bg_tasks()` in `backend/api/settings.py` to skip/prune `_bg_tasks` entries bound to closed earlier event loops instead of raising `ValueError: The future belongs to a different loop`.
+   - Set explicit `totp_enabled = False` on `MagicMock(spec=User)` admins in E2E & M3 step-up tests, reset `MarketDataService._last_restart_dispatch_time = 0.0` in `clean_simulation_environment`, and mocked `httpx.AsyncClient` in `test_fetch_candles_bse_dual_fetch_fallback` so offline fallback tests do not hit Yahoo live over the internet.
+
+### Verification Evidence (2026-12-01)
+- `venv\Scripts\python.exe -m py_compile` on all edited backend files: **exit code 0**.
+- `venv\Scripts\python.exe -m pytest backend\tests -k "not suite_execution" -q --tb=short`: **392 passed, 2 deselected, 0 failed in `395.85s` (`6m 35s`)**.
+- Queue B reminder re-scheduled (`~7 days`, `2026-12-08`) after earlier server restart cleared the previous schedule.
+- Note: Local Docker Desktop daemon was not running during today's session; live browser UI check against `http://localhost:5173` remains pending starting Docker Desktop + approving Chrome remote debugging (`chrome://inspect`).
+
+### Exact Next Safe Step
+1. On live Oracle server, pull latest commit and update both frontend image and bind-mounted backend containers:
+   ```bash
+   cd /home/opc/StockAI
+   git pull origin main
+   docker compose build frontend
+   docker compose up -d --no-build --force-recreate frontend
+   docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower
+   docker compose ps
+   ```
 
 ### Phase 21: Unconditional Automatic Day-11 ~15:45 IST Cycle Rollover (2026-11-26)
 1. 🔍 **Requirement**:

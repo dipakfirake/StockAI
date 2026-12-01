@@ -71,8 +71,13 @@ async def test_fetch_candles_bse_dual_fetch_fallback(mock_cache_set, mock_cache_
     with patch("backend.services.market_data.MarketDataService._get_fyers_client") as mock_fyers:
         # Mock Fyers to raise an exception, forcing fallback
         mock_fyers.side_effect = Exception("Fyers failed")
-        
-        with patch("backend.services.market_data.yf.Ticker") as mock_ticker:
+
+        mock_httpx_client = AsyncMock()
+        mock_httpx_client.__aenter__.return_value = mock_httpx_client
+        mock_httpx_client.get.side_effect = Exception("Direct Yahoo Chart offline in unit test")
+
+        with patch("httpx.AsyncClient", return_value=mock_httpx_client), \
+             patch("backend.services.market_data.yf.Ticker") as mock_ticker:
             mock_instance = MagicMock()
             mock_instance.history.return_value = mock_df_valid
             mock_ticker.return_value = mock_instance

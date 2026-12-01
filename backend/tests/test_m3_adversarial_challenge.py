@@ -266,6 +266,7 @@ async def test_token_update_preserves_active_websocket_connections():
     mock_admin_user.id = uuid.uuid4()
     mock_admin_user.email = "admin@example.com"
     mock_admin_user.is_admin = True
+    mock_admin_user.totp_enabled = False
 
     # Register 10 active frontend WebSocket connections
     for i in range(10):

@@ -34,7 +34,12 @@ def candles_to_df(candles: list[dict]) -> pd.DataFrame:
         return pd.DataFrame()
     df = pd.DataFrame(candles)
     if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], format="mixed", errors="coerce")
+        ts_series = pd.to_datetime(df["timestamp"], format="mixed", errors="coerce")
+        if ts_series.dtype == object:
+            # Mixed naive + tz-aware timestamps occur when a live market tip (IST/UTC aware)
+            # is merged with naive historical candles; normalize via UTC before sorting.
+            ts_series = pd.to_datetime(df["timestamp"], format="mixed", utc=True, errors="coerce")
+        df["timestamp"] = ts_series
         df = df.dropna(subset=["timestamp"])
         df = df.set_index("timestamp").sort_index()
     df = df.rename(columns={
@@ -100,7 +105,14 @@ def calculate_anchored_vwap(df: pd.DataFrame, anchor_date: str | pd.Timestamp) -
     """Computes Anchored VWAP starting exclusively from anchor_date onward."""
     if isinstance(anchor_date, str):
         anchor_date = pd.to_datetime(anchor_date)
-        
+    if getattr(df.index, "tz", None) is not None:
+        if getattr(anchor_date, "tzinfo", None) is None:
+            anchor_date = anchor_date.tz_localize(df.index.tz)
+        else:
+            anchor_date = anchor_date.tz_convert(df.index.tz)
+    elif getattr(anchor_date, "tzinfo", None) is not None:
+        anchor_date = anchor_date.tz_localize(None)
+
     mask = df.index >= anchor_date
     avwap = pd.Series(np.nan, index=df.index)
     

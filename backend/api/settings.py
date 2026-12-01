@@ -33,14 +33,37 @@ _bg_tasks: set[asyncio.Task] = set()
 
 async def drain_bg_tasks(timeout: float = 2.0) -> None:
     """Drain and await pending background tasks in settings (useful for clean teardown)."""
-    if _bg_tasks:
-        tasks = list(_bg_tasks)
+    if not _bg_tasks:
+        return
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    same_loop_tasks = []
+    for t in list(_bg_tasks):
         try:
-            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+            task_loop = t.get_loop()
         except Exception:
-            for t in tasks:
+            task_loop = None
+        if current_loop is not None and task_loop is not None and task_loop is not current_loop:
+            _bg_tasks.discard(t)
+            if not t.done() and not task_loop.is_closed():
+                t.cancel()
+        else:
+            same_loop_tasks.append(t)
+
+    if same_loop_tasks:
+        try:
+            await asyncio.wait_for(asyncio.gather(*same_loop_tasks, return_exceptions=True), timeout=timeout)
+        except Exception:
+            for t in same_loop_tasks:
                 if not t.done():
-                    t.cancel()
+                    try:
+                        if not t.get_loop().is_closed():
+                            t.cancel()
+                    except Exception:
+                        pass
 
 # Sensitive settings that regular users must NEVER inspect in cleartext
 SENSITIVE_SETTING_KEYS = {"fyers_access_token", "fyers_client_id"}

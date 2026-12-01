@@ -5,6 +5,7 @@ import copy
 import math
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.logging_config import get_logger
@@ -29,6 +30,27 @@ router = APIRouter()
 _inflight_info_lookups: set[str] = set()
 
 
+def _attach_anchored_vwap(series_candles: list[dict], anchor_date: str) -> None:
+    """Attach anchored VWAP values onto candle dicts in place with timezone-safe index lookup."""
+    from backend.services.indicators import calculate_anchored_vwap, candles_to_df
+    import pandas as pd
+
+    df = candles_to_df(series_candles)
+    avwap_series = calculate_anchored_vwap(df, anchor_date)
+    index_tz = getattr(avwap_series.index, "tz", None)
+    for c in series_candles:
+        ts = pd.to_datetime(c.get("timestamp"), errors="coerce")
+        if pd.notna(ts):
+            if index_tz is not None:
+                ts = ts.tz_localize(index_tz) if getattr(ts, "tzinfo", None) is None else ts.tz_convert(index_tz)
+            elif getattr(ts, "tzinfo", None) is not None:
+                ts = ts.tz_localize(None)
+        if ts in avwap_series.index and not pd.isna(avwap_series[ts]):
+            c["anchored_vwap"] = round(float(avwap_series[ts]), 4)
+        else:
+            c["anchored_vwap"] = None
+
+
 def _compute_insight_pipeline_sync(
     candles: list[dict],
     quote_symbol: str,
@@ -51,18 +73,7 @@ def _compute_insight_pipeline_sync(
 
     if anchor_date and len(series_candles) > 0:
         try:
-            from backend.services.indicators import calculate_anchored_vwap, candles_to_df
-            import pandas as pd
-
-            pd.to_datetime(anchor_date, errors="coerce")
-            df = candles_to_df(series_candles)
-            avwap_series = calculate_anchored_vwap(df, anchor_date)
-            for c in series_candles:
-                ts = pd.to_datetime(c.get("timestamp"), errors="coerce")
-                if ts in avwap_series.index and not pd.isna(avwap_series[ts]):
-                    c["anchored_vwap"] = round(float(avwap_series[ts]), 4)
-                else:
-                    c["anchored_vwap"] = None
+            _attach_anchored_vwap(series_candles, anchor_date)
         except Exception:
             pass
 
@@ -397,32 +408,32 @@ async def get_candles(
     effective_limit = 750 if (safe_tf in ("1d", "1w", "1mo") and limit <= 300) else limit
 
     cache_key = f"candles_series:{safe_symbol}:{safe_tf}:{effective_limit}"
-    if not anchor_date and not start_date and not end_date:
+    use_cache = not anchor_date and not start_date and not end_date
+    if use_cache:
         cached = await cache_get(cache_key)
         if cached:
-            return cached
+            return JSONResponse(content=cached)
+
+        async def _load_and_cache_candles():
+            inner_cached = await cache_get(cache_key)
+            if inner_cached:
+                return inner_cached
+            candles = await market_data_service.fetch_candles(safe_symbol, safe_tf, effective_limit, start_date, end_date)
+            series_candles = await run_in_ml_executor(indicator_service.compute_for_candles_series, candles)
+            payload = {"symbol": safe_symbol, "timeframe": safe_tf, "candles": series_candles}
+            await cache_set(cache_key, payload, ttl=15)
+            return payload
+
+        payload = await cache_manager.single_flight.execute(f"sf:{cache_key}", _load_and_cache_candles)
+        return JSONResponse(content=payload)
 
     candles = await market_data_service.fetch_candles(safe_symbol, safe_tf, effective_limit, start_date, end_date)
-    series_candles = await asyncio.to_thread(indicator_service.compute_for_candles_series, candles)
-    
-    if anchor_date and len(series_candles) > 0:
-        from backend.services.indicators import calculate_anchored_vwap, candles_to_df
-        import pandas as pd
-        df = candles_to_df(series_candles)
-        avwap_series = calculate_anchored_vwap(df, anchor_date)
-        
-        # Inject anchored VWAP back into the result
-        for i, c in enumerate(series_candles):
-            ts = pd.to_datetime(c.get("timestamp"), errors="coerce")
-            if ts in avwap_series.index and not pd.isna(avwap_series[ts]):
-                c["anchored_vwap"] = round(float(avwap_series[ts]), 4)
-            else:
-                c["anchored_vwap"] = None
+    series_candles = await run_in_ml_executor(indicator_service.compute_for_candles_series, candles)
 
-    result = {"symbol": safe_symbol, "timeframe": safe_tf, "candles": series_candles}
-    if not anchor_date and not start_date and not end_date:
-        await cache_set(cache_key, result, ttl=15)
-    return result
+    if anchor_date and len(series_candles) > 0:
+        _attach_anchored_vwap(series_candles, anchor_date)
+
+    return JSONResponse(content={"symbol": safe_symbol, "timeframe": safe_tf, "candles": series_candles})
 
 
 @router.get("/{symbol}/indicators")

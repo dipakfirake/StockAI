@@ -122,6 +122,7 @@ class TokenBucketRateLimiter:
         self.bucket_ttl = 900        # Expire buckets unused for 15 min
         self._redis_down_until = 0.0
         self._last_get_redis_ref = None
+        self._redis_probe_inflight = False
 
     def _get_client_ip(self, request: Request) -> str:
         """Extract trusted client IP address."""
@@ -165,9 +166,14 @@ class TokenBucketRateLimiter:
         client_ip = self._get_client_ip(request)
 
         # Check for Authorization Bearer token or HttpOnly session cookie (deterministic SHA-256 key)
-        auth_header = request.headers.get("Authorization", "")
-        cookies = getattr(request, "cookies", None) or {}
-        cookie_tok = cookies.get("stockai_access_token") if isinstance(cookies, dict) or hasattr(cookies, "get") else None
+        headers_obj = getattr(request, "headers", None)
+        auth_header = headers_obj.get("Authorization", "") if hasattr(headers_obj, "get") else ""
+        if not isinstance(auth_header, str):
+            auth_header = ""
+        cookies = getattr(request, "cookies", None)
+        cookie_tok = cookies.get("stockai_access_token") if (isinstance(cookies, dict) or (cookies is not None and hasattr(cookies, "get"))) else None
+        if not isinstance(cookie_tok, str) or not cookie_tok.strip():
+            cookie_tok = None
         client_key = f"{tier_key}:{client_ip}"
         identity_secret = auth_header if auth_header.startswith("Bearer ") else (f"cookie:{cookie_tok}" if cookie_tok else "")
         if identity_secret:
@@ -183,7 +189,10 @@ class TokenBucketRateLimiter:
             from backend.core.cache import get_redis
 
             now_mono = time.monotonic()
-            if not (now_mono < self._redis_down_until and self._last_get_redis_ref is get_redis):
+            if not (
+                self._redis_probe_inflight
+                or (now_mono < self._redis_down_until and self._last_get_redis_ref is get_redis)
+            ):
                 async def _redis_consume():
                     r = await get_redis()
                     return await r.eval(
@@ -197,6 +206,7 @@ class TokenBucketRateLimiter:
                         str(self.bucket_ttl),
                     )
 
+                self._redis_probe_inflight = True
                 try:
                     res = await asyncio.wait_for(_redis_consume(), timeout=0.05)
                     if res and len(res) >= 3:
@@ -210,6 +220,8 @@ class TokenBucketRateLimiter:
                     self._last_get_redis_ref = get_redis
                     self._redis_down_until = time.monotonic() + 5.0
                     used_redis = False
+                finally:
+                    self._redis_probe_inflight = False
         except Exception:
             used_redis = False
 

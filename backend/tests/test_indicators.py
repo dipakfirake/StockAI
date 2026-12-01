@@ -156,3 +156,21 @@ def test_calculate_anchored_vwap():
     
     typical_price = (df['High'].iloc[midpoint_idx] + df['Low'].iloc[midpoint_idx] + df['Close'].iloc[midpoint_idx]) / 3
     assert abs(avwap_mid.iloc[midpoint_idx] - typical_price) < 1e-4
+
+
+def test_candles_to_df_handles_mixed_naive_and_aware_timestamps():
+    """Mixed naive history + tz-aware live tip timestamps must normalize and sort cleanly without TypeError."""
+    from backend.services.indicators import calculate_anchored_vwap
+
+    mixed_candles = [
+        {"timestamp": "2026-01-01T09:15:00", "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000},
+        {"timestamp": "2026-01-02T09:15:00", "open": 101.0, "high": 103.0, "low": 100.0, "close": 102.0, "volume": 1200},
+        {"timestamp": "2026-12-01T14:15:00+05:30", "open": 102.0, "high": 104.0, "low": 101.0, "close": 103.0, "volume": 1500},
+    ]
+    df = candles_to_df(mixed_candles)
+    assert len(df) == 3
+    assert df.index.is_monotonic_increasing
+
+    # Anchored VWAP with naive anchor against tz-aware index must also align cleanly
+    avwap = calculate_anchored_vwap(df, "2026-01-02T09:15:00")
+    assert avwap.notna().any()

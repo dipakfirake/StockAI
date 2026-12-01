@@ -98,6 +98,7 @@ def clean_simulation_environment():
     MarketDataService._active_engine = "PRIMARY_FYERS"
     MarketDataService._circuit_state = "CLOSED"
     MarketDataService._canary_in_progress = False
+    MarketDataService._last_restart_dispatch_time = 0.0
     _market_connections.clear()
     _symbol_subscribers.clear()
 
@@ -126,6 +127,7 @@ def clean_simulation_environment():
     MarketDataService._active_engine = "PRIMARY_FYERS"
     MarketDataService._circuit_state = "CLOSED"
     MarketDataService._canary_in_progress = False
+    MarketDataService._last_restart_dispatch_time = 0.0
     _market_connections.clear()
     _symbol_subscribers.clear()
 
@@ -138,6 +140,7 @@ def mock_admin_user():
     admin.email = "lead_admin@stockai.com"
     admin.is_admin = True
     admin.subscription_tier = "PRO"
+    admin.totp_enabled = False
     return admin
 
 

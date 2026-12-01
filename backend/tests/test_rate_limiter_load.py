@@ -12,12 +12,23 @@ Verifies:
 
 import pytest
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, AsyncMock, patch
 from fastapi import FastAPI, Request
 from starlette.testclient import TestClient
 from starlette.responses import JSONResponse
 
-from backend.core.rate_limiter import TokenBucketRateLimiter, RateLimitMiddleware, TIERS
+from backend.core.rate_limiter import TokenBucketRateLimiter, RateLimitMiddleware, TIERS, rate_limiter
+
+
+@pytest.fixture(autouse=True)
+def _isolate_rate_limiter_in_memory():
+    """Keep load tests deterministic regardless of whether local Docker Redis is running or holds prior keys."""
+    rate_limiter._buckets.clear()
+    rate_limiter._redis_down_until = 0.0
+    with patch("backend.core.cache.get_redis", new=AsyncMock(side_effect=ConnectionError("isolated unit test"))):
+        yield
+    rate_limiter._buckets.clear()
+    rate_limiter._redis_down_until = 0.0
 
 
 def test_auth_tier_burst_and_rate_limit_429():
