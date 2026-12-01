@@ -6208,3 +6208,31 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Local Docker Desktop daemon not running during this session; browser UI check pending local Docker start. Live Oracle server untouched.
 - **Next Safe Step:**
   - Commit & push locally, then execute on Oracle Cloud: `cd /home/opc/StockAI && git pull origin main && docker compose build frontend && docker compose up -d --no-build --force-recreate frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower && docker compose ps`.
+
+
+---
+
+### Session Entry 117
+- **Timestamp:** 2026-12-01 19:35 IST
+- **User Prompts:**
+  - `"is our system can handle all stocks means all from nse and bse for swing analysys due to rate limitations and can we can make advanced stratedy to do it without exceeding our system in api rate limits for fyers and all ?"`
+  - `"i want all this in our systems but i want future proof plan ... verify that all prices are same in them or not and also ... api provider not want to know that what work we are doing ... and you dont do git push automatically at last from now you will give me commands and i will executes those from my terminal ."`
+  - `"okay so you can go for it  but  i want some efficiency in our system also."`
+- **Root Fixes & Upgrades Implemented:**
+  - **Live Parity & Feasibility Verification (`scratch/verify_bhavcopy.py`):** Verified exact `0.01 INR` price parity between official NSE UDiFF (`3,457` equities in `0.90s`), NSE `sec_bhavdata_full`, BSE UDiFF (`5,177 STK`, `2,447` BSE-exclusive ISINs), NSE Indices, and Yahoo Chart API.
+  - **Permanent Rules ([AGENTS.md](file:///d:/Stock%20Prediction%20System/AGENTS.md), [GEMINI.md](file:///d:/Stock%20Prediction%20System/GEMINI.md), [.agents/rules/universal-agent-rules.md](file:///d:/Stock%20Prediction%20System/.agents/rules/universal-agent-rules.md), [.agents/rules/api-and-infra-limits.md](file:///d:/Stock%20Prediction%20System/.agents/rules/api-and-infra-limits.md)):** Added `STRICT NO-AUTO-PUSH GIT RULE`, `STRICT OUTBOUND API PRIVACY RULE`, and Bhavcopy/database egress optimization rules.
+  - **Schema & Database Efficiency ([backend/models/stock.py](file:///d:/Stock%20Prediction%20System/backend/models/stock.py), [backend/alembic/versions/20261201_0002_bhavcopy_equity_metrics.py](file:///d:/Stock%20Prediction%20System/backend/alembic/versions/20261201_0002_bhavcopy_equity_metrics.py), [backend/core/database.py](file:///d:/Stock%20Prediction%20System/backend/core/database.py)):** Added `bse_scrip_code`, `series`, `last_close`, `delivery_pct`, `avg_turnover_cr`, `last_bhavcopy_date`, stock lookup indexes, and composite `ix_candles_tf_ts_symbol` index on `candles(timeframe, timestamp, symbol)`.
+  - **4-Stage Full-Market NSE + BSE Funnel ([backend/data/ingestion/bhavcopy_service.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/bhavcopy_service.py), [backend/services/screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py), [backend/celery_app.py](file:///d:/Stock%20Prediction%20System/backend/celery_app.py), [backend/tasks/market_tasks.py](file:///d:/Stock%20Prediction%20System/backend/tasks/market_tasks.py), [frontend/src/pages/SwingScreenerPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/SwingScreenerPage.tsx)):**
+    - Stage 0 ingests 3 daily archive files (NSE UDiFF zip, NSE delivery CSV, BSE UDiFF CSV), filters `A/B/X/T/XT` equities, deduplicates ISINs (`NSE .NS` primary, BSE-exclusive `.BO`), rescales historical bars on splits/bonuses via `PrvsClsgPric`, and upserts in 500-row chunks (`daily-bhavcopy-sync` scheduled at `18:15 IST`, `priority=9`).
+    - Stages 1–2 filter via narrow SQL columns (`last_close >= 20`, `avg_turnover_cr >= 2.0`), batch-load `1d` bars via composite index, and score in NumPy on bounded `ml_compute` executor.
+    - Stage 3 (`ALL_LIQUID_INDIA` / `All NSE & BSE Liquid (Funnel)`) runs 1 `fetch_quotes_bulk(top_45)` call, 0 per-stock candle fetches via `prefetched_candles`, and 0 Groq calls. Fixed `ALL_LIQUID_INDIA` job sizing/summary handling in `_execute_claimed_scan_job`, `start_scan_job`, and `run_screener`.
+  - **Outbound API Confidentiality ([backend/data/ingestion/news_scraper.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/news_scraper.py), [backend/services/rag_service.py](file:///d:/Stock%20Prediction%20System/backend/services/rag_service.py)):** Removed `StockAI` User-Agent branding from RSS fetches and stripped internal conviction scores, `StockAI` name, `is_fast_growth`, `cap_segment`, and `entry_type` from Groq prompts via `_sanitize_context_for_external_llm()`.
+- **Verification Evidence:**
+  - `venv\Scripts\python.exe -m py_compile` on all 10 edited/added Python files: **exit code 0**.
+  - `venv\Scripts\python.exe -m pytest backend\tests\test_bhavcopy_funnel_and_privacy.py backend\tests\test_screener_storm_and_starvation.py backend\tests\test_groq_and_rag_service.py backend\tests\test_future_proof_foundation.py backend\tests\test_efficiency_upgrades.py -v --tb=short`: **33 passed, 0 failed in `64.96s`**. Updated `test_future_proof_foundation.py` baseline assertion to `get_head_revision()` (`20261201_0002`).
+  - Alembic revision verification: `Heads: ['20261201_0002']`, `Revs: ['20261201_0002', '20261128_0001']`.
+  - Frontend: `npm --prefix frontend run lint` **0 errors/warnings**, `vitest --run` **6 files, 31 passed (`2.63s`)**, `tsc && vite build` **2,003 modules (`17.12s`)**.
+- **Running Services/State:**
+  - Local Docker Desktop daemon not running during this session; local commit staged/committed without `git push` per permanent `STRICT NO-AUTO-PUSH GIT RULE`. Live Oracle server untouched.
+- **Next Safe Step:**
+  - User executes `git push origin main` manually, then on live server runs `cd /home/opc/StockAI && git pull origin main && docker compose build frontend && docker compose up -d --no-build --force-recreate frontend backend celery_worker celery_beat flower && docker compose ps`.

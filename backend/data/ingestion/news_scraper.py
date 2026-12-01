@@ -61,7 +61,10 @@ async def fetch_stock_news(symbol: str) -> list[dict]:
 
         try:
             headers = {
-                "User-Agent": "Mozilla/5.0 (compatible; StockAI/1.0)",
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
                 "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
             }
             async with httpx.AsyncClient(headers=headers, timeout=2.5, follow_redirects=True) as client:

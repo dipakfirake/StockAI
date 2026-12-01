@@ -26,8 +26,8 @@ from backend.core.backup_dr import (
 )
 from backend.core.database import Base, get_db
 from backend.core.migrations import (
-    BASELINE_REVISION,
     ensure_baseline_stamped_or_upgraded_sync,
+    get_head_revision,
     get_schema_migration_status,
 )
 from backend.main import app
@@ -76,7 +76,7 @@ async def test_alembic_baseline_stamp_and_backup_restore_drill(tmp_path: Path):
 
         mig = await get_schema_migration_status(target_engine=eng)
         assert mig["in_sync"] is True
-        assert mig["current_revision"] == BASELINE_REVISION
+        assert mig["current_revision"] == get_head_revision()
 
         with Session(eng) as db:
             db.add(

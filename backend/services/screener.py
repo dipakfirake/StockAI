@@ -89,6 +89,7 @@ SECTOR_DISPLAY_NAMES: dict[str, str] = {
     "METAL": "Metals & Mining",
     "MID_CAP": "Midcap Growth",
     "SMALL_CAP": "Smallcap Momentum",
+    "ALL_LIQUID_INDIA": "All NSE & BSE Liquid Funnel",
 }
 
 
@@ -208,14 +209,14 @@ class ScreenerService:
     @staticmethod
     async def _execute_claimed_scan_job(
         job_id: str,
-        symbols: list[str],
+        symbols: Optional[list[str]],
         norm_sector: str,
         force_refresh: bool,
         worker_label: str,
         pace_seconds: float = 0.05,
     ) -> dict:
         """Execute a claimed screener job with throttled monotonic Redis progress updates."""
-        total_syms = len(symbols)
+        total_syms = len(symbols) if symbols else (45 if norm_sector == "ALL_LIQUID_INDIA" else len(NIFTY_UNIVERSE))
         started_iso = ScreenerService._now_iso()
         job_state: dict[str, Any] = {
             "job_id": job_id,
@@ -285,12 +286,13 @@ class ScreenerService:
                 pace_seconds=pace_seconds,
                 progress_cb=_on_progress,
             )
+            resolved_total = int(res.get("total_scanned") or total_syms) if isinstance(res, dict) else total_syms
             job_state["status"] = "completed"
             job_state["progress"] = 100
             job_state["stage"] = "Completed"
             job_state["current_symbol"] = None
-            job_state["completed"] = total_syms
-            job_state["total"] = total_syms
+            job_state["completed"] = resolved_total
+            job_state["total"] = resolved_total
             job_state["result"] = res
             done_iso = ScreenerService._now_iso()
             job_state["updated_at"] = done_iso
@@ -359,21 +361,24 @@ class ScreenerService:
         snapshot so the browser never waits on stalled Celery queues or 60s proxies.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
-        symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
+        is_full_market_funnel = norm_sector == "ALL_LIQUID_INDIA"
+        symbols = None if is_full_market_funnel else SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
+        est_total = 45 if is_full_market_funnel else len(symbols or [])
 
         # Fast-path: if fresh cache already exists and caller did not ask to force refresh, return immediately
         if not force_refresh:
             try:
                 fresh = await cache_get(f"screener_results_{norm_sector}")
                 if isinstance(fresh, dict) and "buy_stocks" in fresh:
+                    cached_total = int(fresh.get("total_scanned") or est_total)
                     return {
                         "job_id": f"cached_{norm_sector}",
                         "sector": norm_sector,
                         "status": "completed",
                         "progress": 100,
                         "stage": "Loaded cached results",
-                        "completed": len(symbols),
-                        "total": len(symbols),
+                        "completed": cached_total,
+                        "total": cached_total,
                         "result": fresh,
                         "error": None,
                     }
@@ -432,7 +437,7 @@ class ScreenerService:
             "stage": "Queued for market scan",
             "current_symbol": None,
             "completed": 0,
-            "total": len(symbols),
+            "total": est_total,
             "worker": None,
             "started_at": now_iso,
             "updated_at": now_iso,
@@ -598,8 +603,13 @@ class ScreenerService:
         rate limits & event loop never choke.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
+        is_full_market_funnel = norm_sector == "ALL_LIQUID_INDIA" and not symbols
         if not symbols:
-            symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
+            if norm_sector == "ALL_LIQUID_INDIA":
+                # Keep initial placeholder estimate compact while Stage 1-2 funnel selects top 45
+                symbols = []
+            else:
+                symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
 
         cb_accepts_rich = False
         if progress_cb is not None:
@@ -648,17 +658,38 @@ class ScreenerService:
                     await _notify_progress(len(symbols), len(symbols), stage="Loaded cached results", pct=100)
                     return cached_inner
 
-            logger.info(f"Starting Swing Trade Screener for {len(symbols)} symbols ({norm_sector})...")
-            await _notify_progress(0, len(symbols), stage="Fetching live bulk quotes", pct=10)
+            prefetched_candles_map: dict[str, list[dict]] = {}
+            delivery_meta_map: dict[str, dict] = {}
+            target_symbols = list(symbols)
+
+            if is_full_market_funnel:
+                await _notify_progress(0, 45, stage="Running Stage 1-2 NSE+BSE Bhavcopy funnel", pct=8)
+                try:
+                    from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                    shortlisted, prefetched_candles_map = await asyncio.wait_for(
+                        bhavcopy_service.run_local_vectorized_funnel(limit=45),
+                        timeout=10.0,
+                    )
+                    if len(shortlisted) >= 10:
+                        target_symbols = [item["symbol"] for item in shortlisted]
+                        delivery_meta_map = {item["symbol"]: item for item in shortlisted}
+                    else:
+                        target_symbols = ScreenerService.get_all_sector_symbols()[:45]
+                except Exception as funnel_err:
+                    logger.debug(f"Bhavcopy local funnel unavailable ({funnel_err}); falling back to multi-sector universe.")
+                    target_symbols = ScreenerService.get_all_sector_symbols()[:45]
+
+            logger.info(f"Starting Swing Trade Screener for {len(target_symbols)} symbols ({norm_sector})...")
+            await _notify_progress(0, len(target_symbols), stage="Fetching live bulk quotes", pct=10)
 
             # 1. Pre-fetch real-time quotes in bulk (1 single Fyers API call instead of N separate calls)
             quotes_map = {}
             try:
-                quotes_map = await asyncio.wait_for(market_data_service.fetch_quotes_bulk(symbols), timeout=8.0)
+                quotes_map = await asyncio.wait_for(market_data_service.fetch_quotes_bulk(target_symbols), timeout=8.0)
             except Exception as e:
                 logger.debug(f"Failed to prefetch bulk quotes for {norm_sector}: {e}")
 
-            await _notify_progress(0, len(symbols), stage="Evaluating Nifty 50 regime", pct=16)
+            await _notify_progress(0, len(target_symbols), stage="Evaluating Nifty 50 regime", pct=16)
 
             # 2. Pre-fetch benchmark Nifty 50 indicators ONCE on bounded ML executor
             nifty_indicators = {}
@@ -669,7 +700,7 @@ class ScreenerService:
             except Exception as e:
                 logger.debug(f"Failed to prefetch Nifty indicators: {e}")
 
-            await _notify_progress(0, len(symbols), stage=f"Scanning {len(symbols)} symbols", pct=20)
+            await _notify_progress(0, len(target_symbols), stage=f"Scanning {len(target_symbols)} symbols", pct=20)
 
             # 3. Paced bounded concurrency (max 5 upstream workers in flight, 14s per-symbol watchdog)
             sem = asyncio.Semaphore(5)
@@ -682,35 +713,40 @@ class ScreenerService:
                         # Gentle stagger keeps Fyers/Yahoo/Screener within safe burst envelope
                         await asyncio.sleep(min(0.25, pace_seconds))
                     try:
-                        return await asyncio.wait_for(
+                        res = await asyncio.wait_for(
                             ScreenerService._analyze_symbol(
                                 sym,
                                 force_refresh=force_refresh,
                                 prefetched_quote=quotes_map.get(sym),
                                 prefetched_nifty_indicators=nifty_indicators,
+                                prefetched_candles=prefetched_candles_map.get(sym),
                             ),
                             timeout=14.0,
                         )
+                        if isinstance(res, dict) and sym in delivery_meta_map:
+                            res["delivery_pct"] = delivery_meta_map[sym].get("delivery_pct")
+                            res["avg_turnover_cr"] = delivery_meta_map[sym].get("avg_turnover_cr")
+                        return res
                     except asyncio.TimeoutError:
                         logger.warning(f"Screener symbol watchdog timeout (14s) for {sym}; skipping cleanly.")
                         return {"symbol": sym, "error": "Symbol timeout"}
                     finally:
                         completed_count += 1
                         clean_sym = sym.replace(".NS", "").replace(".BO", "")
-                        pct_now = min(95, max(20, int((completed_count / max(1, len(symbols))) * 75) + 20))
+                        pct_now = min(95, max(20, int((completed_count / max(1, len(target_symbols))) * 75) + 20))
                         await _notify_progress(
                             completed_count,
-                            len(symbols),
-                            stage=f"Scanning {clean_sym} ({completed_count}/{len(symbols)})",
+                            len(target_symbols),
+                            stage=f"Scanning {clean_sym} ({completed_count}/{len(target_symbols)})",
                             pct=pct_now,
                             current_symbol=clean_sym,
                         )
 
             results = await asyncio.gather(
-                *[_run_one(i, sym) for i, sym in enumerate(symbols)],
+                *[_run_one(i, sym) for i, sym in enumerate(target_symbols)],
                 return_exceptions=True,
             )
-            await _notify_progress(len(symbols), len(symbols), stage="Ranking BUY/SELL/HOLD setups", pct=97)
+            await _notify_progress(len(target_symbols), len(target_symbols), stage="Ranking BUY/SELL/HOLD setups", pct=97)
 
             all_results = []
             for res in results:
@@ -735,7 +771,7 @@ class ScreenerService:
             sell_drops = [r["trade_plan"]["expected_gain_pct"] for r in sell_stocks if r.get("trade_plan") and r["trade_plan"].get("expected_gain_pct")]
 
             summary = {
-                "total_scanned": len(symbols),
+                "total_scanned": len(target_symbols),
                 "valid_results": len(all_results),
                 "buy_count": len(buy_stocks),
                 "sell_count": len(sell_stocks),
@@ -751,8 +787,8 @@ class ScreenerService:
             output = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "sector": norm_sector,
-                "total_scanned": len(symbols),
-                "stocks_scanned": len(symbols),
+                "total_scanned": len(target_symbols),
+                "stocks_scanned": len(target_symbols),
                 "setups_found": len(top_setups),
                 "summary": summary,
                 "buy_stocks": buy_stocks,
@@ -971,6 +1007,7 @@ class ScreenerService:
         force_refresh: bool = False,
         prefetched_quote: Optional[dict] = None,
         prefetched_nifty_indicators: Optional[dict] = None,
+        prefetched_candles: Optional[list[dict]] = None,
     ) -> dict:
         """Analyze a single symbol across all three dimensions."""
         cache_key = f"screener_analysis:{symbol}"
@@ -981,11 +1018,16 @@ class ScreenerService:
 
         try:
             # 1. Fetch Data with strict per-source time budgets so hung scrapers cannot freeze batch scans
-            # Use limit=250 (~1 year of daily candles); reuses cached candles_daily_base:* + live tip
-            candles_task = asyncio.wait_for(
-                market_data_service.fetch_candles(symbol, "1d", limit=250),
-                timeout=10.0,
-            )
+            # Fast-path candles when Stage 2 Bhavcopy funnel already preloaded local 1D DB bars (0 external calls)
+            if prefetched_candles and isinstance(prefetched_candles, list) and len(prefetched_candles) >= 30:
+                async def _resolved_candles():
+                    return prefetched_candles
+                candles_task = _resolved_candles()
+            else:
+                candles_task = asyncio.wait_for(
+                    market_data_service.fetch_candles(symbol, "1d", limit=250),
+                    timeout=10.0,
+                )
 
             # Fast-path quote: use pre-fetched bulk quote if valid
             if prefetched_quote and prefetched_quote.get("price", 0) > 0:

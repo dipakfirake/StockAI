@@ -202,10 +202,21 @@ async def _run_sector_screener_async(sector: str, force_refresh: bool, job_id: s
 
     return await ScreenerService._execute_claimed_scan_job(
         job_id=job_id,
-        symbols=symbols,
+        symbols=None if norm_sector == "ALL_LIQUID_INDIA" else symbols,
         norm_sector=norm_sector,
         force_refresh=force_refresh,
         worker_label="celery",
         pace_seconds=0.05,
     )
+
+
+@celery_app.task(name="backend.tasks.market_tasks.sync_daily_bhavcopy_task")
+def sync_daily_bhavcopy_task(max_trading_days: int = 5):
+    """Sync official NSE & BSE EOD Bhavcopy archives into `stocks` and `candles` tables."""
+    try:
+        from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        return run_in_worker_loop(bhavcopy_service.sync_recent_bhavcopy(max_trading_days=max_trading_days))
+    except Exception as exc:
+        logger.error(f"Daily Bhavcopy sync failed: {exc}")
+        return {"error": str(exc)}
 

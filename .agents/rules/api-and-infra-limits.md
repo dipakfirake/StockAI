@@ -60,7 +60,9 @@ trigger: always_on
 
 ---
 
-## 4. Strategy Design Rule Within Limits
-When building advanced trading strategies (e.g., Queue B real-profit optimization, multi-timeframe confirmation, screener filters):
-- Prefer **1 bulk quote call + cached 1D base candles + local vectorized NumPy/Pandas/LightGBM/PyTorch** over extra per-symbol network calls.
-- Never add per-symbol intraday historical fetches, extra web scrapes, or LLM calls inside N-stock scans without explicit rate-budget math proving zero `429` / timeout risk.
+## 4. Strategy Design, Privacy & Anti-Ban Rules Within Limits
+When building advanced trading strategies (e.g., all-market NSE+BSE funnel, Queue B real-profit optimization, multi-timeframe confirmation, screener filters):
+- Prefer **daily NSE+BSE EOD Bhavcopy CDN ingestion (2–3 files/day) + local vectorized PostgreSQL/NumPy pre-filtering + Top-N (`<= 50`) bulk quote enrichment** over per-symbol REST/scrape bursts.
+- Never add per-symbol historical fetches, extra web scrapes, or LLM calls inside N-stock scans without explicit rate-budget math proving zero `429` / timeout risk.
+- **Zero Strategy/Identity Leakage to External APIs:** Use neutral browser `User-Agent` headers (never `StockAI`), avoid sending custom referers or user IDs externally, download whole-exchange Bhavcopy files anonymously so exchanges cannot infer stock watchlists, and strip proprietary score weights/strategy labels from Groq LLM prompts.
+- **Database Egress & Latency Efficiency:** Query only needed columns (never `SELECT *` across 250-day candle tables when vectorized screening only needs `(symbol, timestamp, open, high, low, close, volume)`), use bulk `ON CONFLICT` upserts, and reuse pre-warmed Redis snapshots.

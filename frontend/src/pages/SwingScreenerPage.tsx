@@ -88,6 +88,7 @@ interface ScreenerResponse {
 }
 
 const SECTOR_OPTIONS = [
+  { id: 'ALL_LIQUID_INDIA', label: 'All NSE & BSE Liquid (Funnel)' },
   { id: 'NIFTY_50', label: 'Nifty 50 (Benchmark 25)' },
   { id: 'BANKING', label: 'Banking & Financials (10)' },
   { id: 'IT', label: 'IT & Technology (8)' },

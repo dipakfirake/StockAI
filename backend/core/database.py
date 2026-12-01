@@ -177,6 +177,22 @@ async def create_db_tables():
                         ALTER TABLE notifications ADD COLUMN IF NOT EXISTS seen_at TIMESTAMPTZ;
                         ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
                     END IF;
+
+                    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'stocks') THEN
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS bse_scrip_code VARCHAR(20);
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS series VARCHAR(10);
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS last_close DOUBLE PRECISION;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS delivery_pct DOUBLE PRECISION;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS avg_turnover_cr DOUBLE PRECISION;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS last_bhavcopy_date VARCHAR(10);
+                        CREATE INDEX IF NOT EXISTS ix_stocks_isin ON stocks (isin);
+                        CREATE INDEX IF NOT EXISTS ix_stocks_bse_scrip_code ON stocks (bse_scrip_code);
+                        CREATE INDEX IF NOT EXISTS ix_stocks_last_bhavcopy_date ON stocks (last_bhavcopy_date);
+                    END IF;
+
+                    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'candles') THEN
+                        CREATE INDEX IF NOT EXISTS ix_candles_tf_ts_symbol ON candles (timeframe, timestamp, symbol);
+                    END IF;
                 END $$;
             """))
 
