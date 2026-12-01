@@ -1293,23 +1293,51 @@ class ScreenerService:
             raw_atr = indicators.get("atr_14") if indicators else 0.0
             # Enforce a minimum ATR (e.g. 1.5% of price) so target/SL are never exactly entry price
             atr = max(float(raw_atr) if raw_atr is not None else 0.0, current_price * 0.015)
-            
+            atr_pct = (atr / current_price) if current_price > 0 else 0.0
+            # Cap ATR used in setup geometry so extreme/unadjusted historical bars cannot invert SL/target bounds
+            atr_safe = min(atr, current_price * 0.06) if current_price > 0 else atr
+
             # Structural reference levels for optimal entry analysis
             ema_21 = float(indicators.get("ema_21") or 0.0) if indicators else 0.0
             ema_9 = float(indicators.get("ema_9") or 0.0) if indicators else 0.0
             ema_50 = float(indicators.get("ema_50") or 0.0) if indicators else 0.0
             bb = indicators.get("bb") or {}
             bb_mid = float(bb.get("middle") or 0.0)
-            
+
             recent_lows = [float(c["low"]) for c in candles[-10:] if isinstance(c, dict) and "low" in c] if candles else []
             recent_highs = [float(c["high"]) for c in candles[-10:] if isinstance(c, dict) and "high" in c] if candles else []
-            swing_low = min(recent_lows) if recent_lows else current_price - (1.0 * atr)
-            swing_high = max(recent_highs) if recent_highs else current_price + (1.0 * atr)
+            recent_20_lows = [float(c["low"]) for c in candles[-20:] if isinstance(c, dict) and c.get("low") is not None] if candles else []
+            recent_20_highs = [float(c["high"]) for c in candles[-20:] if isinstance(c, dict) and c.get("high") is not None] if candles else []
+            has_anomalous_spike = bool(
+                current_price > 0
+                and (
+                    (recent_20_highs and max(recent_20_highs) > current_price * 2.2)
+                    or (recent_20_lows and min(recent_20_lows) < current_price * 0.45)
+                )
+            )
+            swing_low = min(recent_lows) if recent_lows else current_price - (1.0 * atr_safe)
+            swing_high = max(recent_highs) if recent_highs else current_price + (1.0 * atr_safe)
+            swing_low_safe = max(swing_low, current_price * 0.70) if current_price > 0 else swing_low
+            swing_high_safe = min(swing_high, current_price * 1.45) if current_price > 0 else swing_high
+
+            def _clamp_risk_distance(entry_px: float, raw_dist: float) -> float:
+                """Enforce min_risk_dist <= max_risk_dist invariant across all ATR regimes."""
+                min_pct = 0.015 if cap_segment == "LARGE_CAP" else 0.020
+                max_pct = 0.065 if cap_segment == "LARGE_CAP" else 0.085
+                atr_mult_min = 1.2 if cap_segment == "LARGE_CAP" else 1.5
+                atr_mult_max = 2.5 if cap_segment == "LARGE_CAP" else 3.2
+                max_dist = max(entry_px * min_pct, min(entry_px * max_pct, atr_mult_max * atr_safe))
+                min_dist = min(max_dist * 0.85, max(entry_px * min_pct, atr_mult_min * atr_safe))
+                return max(min_dist, min(max_dist, raw_dist))
 
             # High-Precision BUY Vetoes (prevents catching falling knives or trendless whipsaws)
             buy_veto_reason: Optional[str] = None
             if total_score >= buy_threshold:
-                if ml_p_sell >= 0.58 and ml_conf >= 0.55:
+                if atr_pct > 0.14 or has_anomalous_spike:
+                    buy_veto_reason = (
+                        f"Anomalous volatility / unresolved price spike (ATR {atr_pct * 100:.1f}%/day); held for data safety."
+                    )
+                elif ml_p_sell >= 0.58 and ml_conf >= 0.55:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
                 elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -2.5:
                     buy_veto_reason = f"Intraday breakdown filter (CMP ₹{current_price:.2f} < 21-EMA ₹{ema_21:.2f}, {daily_chg_pct:+.1f}% today)."
@@ -1319,61 +1347,46 @@ class ScreenerService:
             if total_score >= buy_threshold and buy_veto_reason is None:
                 action = "BUY"
                 # Determine "Best Price to Buy" (Optimal Entry Zone) vs Current Market Price
-                ref_support = ema_21 if ema_21 > 0 else (bb_mid if bb_mid > 0 else current_price - (0.5 * atr))
+                ref_support = ema_21 if ema_21 > 0 else (bb_mid if bb_mid > 0 else current_price - (0.5 * atr_safe))
                 
-                if current_price > ref_support + (0.35 * atr):
+                if current_price > ref_support + (0.35 * atr_safe):
                     entry_type = "PULLBACK_DIP_BUY"
-                    optimal_entry_price = max(ref_support, current_price - (0.40 * atr))
+                    optimal_entry_price = max(ref_support, current_price - (0.40 * atr_safe))
                     optimal_entry_price = round(optimal_entry_price, 2)
-                    entry_zone = f"₹{optimal_entry_price - 0.15*atr:.2f} – ₹{optimal_entry_price + 0.15*atr:.2f} (Dip to 21-EMA Support)"
+                    entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Dip to 21-EMA Support)"
                     entry_advice = f"Stock is currently extended above 21-EMA (CMP: ₹{current_price:.2f}). Best entry is on a minor pullback to ₹{optimal_entry_price:.2f} for lower risk & higher profit."
-                elif swing_high - current_price <= (0.25 * atr) and current_price >= swing_high * 0.99:
+                elif swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99:
                     entry_type = "BREAKOUT_CONFIRMATION"
-                    optimal_entry_price = round(swing_high + (0.10 * atr), 2)
+                    optimal_entry_price = round(swing_high_safe + (0.10 * atr_safe), 2)
                     entry_zone = f"Above ₹{optimal_entry_price:.2f} (Confirmed Breakout)"
-                    entry_advice = f"Testing key resistance at ₹{swing_high:.2f}. Enter on confirmed volume breakout above ₹{optimal_entry_price:.2f}."
+                    entry_advice = f"Testing key resistance at ₹{swing_high_safe:.2f}. Enter on confirmed volume breakout above ₹{optimal_entry_price:.2f}."
                 else:
                     entry_type = "SUPPORT_ACCUMULATION"
                     optimal_entry_price = round(current_price, 2)
-                    entry_zone = f"₹{current_price - 0.15*atr:.2f} – ₹{current_price + 0.15*atr:.2f} (Support Base Level)"
+                    entry_zone = f"₹{current_price - 0.15*atr_safe:.2f} – ₹{current_price + 0.15*atr_safe:.2f} (Support Base Level)"
                     entry_advice = "Price is at the optimal accumulation zone near support base. Suitable for immediate entry."
 
                 # ── ML-DRIVEN & ATR-ADAPTIVE DYNAMIC SETUP (ELIMINATES THE 12.5% CONSTANT TRAP) ──
                 # 1. Structural Stop Loss: Anchored strictly below recent swing low with ATR buffer
-                structural_sl = swing_low - (0.5 * atr)
-                
-                # Adaptive risk boundaries based on stock-specific volatility (ATR%) and cap segment
-                if cap_segment == "LARGE_CAP":
-                    min_risk_dist = max(optimal_entry_price * 0.015, 1.2 * atr)
-                    max_risk_dist = min(optimal_entry_price * 0.065, 2.5 * atr)
-                else:
-                    min_risk_dist = max(optimal_entry_price * 0.020, 1.5 * atr)
-                    max_risk_dist = min(optimal_entry_price * 0.085, 3.2 * atr)
-
-                risk_distance = optimal_entry_price - structural_sl
-                if risk_distance > max_risk_dist:
-                    stop_loss = max(0.05, round(optimal_entry_price - max_risk_dist, 2))
-                elif risk_distance < min_risk_dist:
-                    stop_loss = max(0.05, round(optimal_entry_price - min_risk_dist, 2))
-                else:
-                    stop_loss = max(0.05, round(structural_sl, 2))
-
+                structural_sl = swing_low_safe - (0.5 * atr_safe)
+                risk_distance = _clamp_risk_distance(optimal_entry_price, optimal_entry_price - structural_sl)
+                stop_loss = max(0.05, round(optimal_entry_price - risk_distance, 2))
                 risk_amount = max(0.01, optimal_entry_price - stop_loss)
 
                 # 2. Structural Technical Resistance Levels (R1, R2, R3)
-                r1 = max(swing_high, optimal_entry_price + (1.2 * atr))
+                r1 = max(swing_high_safe, optimal_entry_price + (1.2 * atr_safe))
                 
                 bb_dict = indicators.get("bb") or {}
                 bb_upper = float(bb_dict.get("upper") or 0.0)
-                swing_range = max(atr, swing_high - swing_low)
-                fib_1272 = swing_high + (0.272 * swing_range)
-                r2_candidates = [fib_1272, optimal_entry_price + (2.0 * atr)]
-                if bb_upper > optimal_entry_price:
+                swing_range = max(atr_safe, swing_high_safe - swing_low_safe)
+                fib_1272 = swing_high_safe + (0.272 * swing_range)
+                r2_candidates = [fib_1272, optimal_entry_price + (2.0 * atr_safe)]
+                if optimal_entry_price < bb_upper <= optimal_entry_price * 1.45:
                     r2_candidates.append(bb_upper)
                 r2 = max(r2_candidates)
 
-                fib_1618 = swing_high + (0.618 * swing_range)
-                r3 = max(fib_1618, r2 + (1.5 * atr))
+                fib_1618 = swing_high_safe + (0.618 * swing_range)
+                r3 = max(fib_1618, r2 + (1.5 * atr_safe))
 
                 # 3. Machine Learning & NLP Sentiment Modulation (probabilities extracted above)
                 if ml_conf >= 0.70 and ml_p_buy >= 0.55 and nlp_compound >= 0.0:
@@ -1388,8 +1401,8 @@ class ScreenerService:
                 min_rr_target = optimal_entry_price + (2.0 * risk_amount)
                 raw_target = max(raw_target, min_rr_target)
 
-                max_11d_gain = max(optimal_entry_price * 0.040, min(optimal_entry_price * 0.18, 4.5 * atr))
-                min_11d_gain = max(optimal_entry_price * 0.025, 1.8 * atr)
+                max_11d_gain = max(optimal_entry_price * 0.040, min(optimal_entry_price * 0.18, 4.5 * atr_safe))
+                min_11d_gain = max(optimal_entry_price * 0.025, 1.8 * atr_safe)
 
                 target_gain_dist = raw_target - optimal_entry_price
                 if target_gain_dist > max_11d_gain:
@@ -1399,63 +1412,51 @@ class ScreenerService:
                 else:
                     target = round(raw_target, 2)
 
-                # Maintain asymmetric risk:reward threshold >= 2.0:1
+                # Maintain asymmetric risk:reward threshold >= 2.0:1 (always <= 22% given clamped risk)
                 if (target - optimal_entry_price) < (2.0 * risk_amount):
                     target = round(optimal_entry_price + (2.0 * risk_amount), 2)
 
                 t2 = target
                 t1 = round(optimal_entry_price + 0.55 * (t2 - optimal_entry_price), 2)
-                t3 = round(max(r3, t2 + (1.5 * atr)), 2)
+                max_t3 = round(optimal_entry_price + min(optimal_entry_price * 0.28, 6.0 * atr_safe), 2)
+                t3 = round(min(max_t3, max(r3, t2 + (1.5 * atr_safe))), 2)
 
             elif total_score <= 40:
                 action = "SELL"
-                ref_resistance = ema_21 if ema_21 > 0 else (bb_mid if bb_mid > 0 else current_price + (0.5 * atr))
-                if current_price < ref_resistance - (0.35 * atr):
+                ref_resistance = ema_21 if ema_21 > 0 else (bb_mid if bb_mid > 0 else current_price + (0.5 * atr_safe))
+                if current_price < ref_resistance - (0.35 * atr_safe):
                     entry_type = "RALLY_SELL"
-                    optimal_entry_price = min(ref_resistance, current_price + (0.40 * atr))
+                    optimal_entry_price = min(ref_resistance, current_price + (0.40 * atr_safe))
                     optimal_entry_price = round(optimal_entry_price, 2)
-                    entry_zone = f"₹{optimal_entry_price - 0.15*atr:.2f} – ₹{optimal_entry_price + 0.15*atr:.2f} (Rally to 21-EMA)"
+                    entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Rally to 21-EMA)"
                     entry_advice = f"Oversold bounce expected. Optimal short/exit on rally to ₹{optimal_entry_price:.2f}."
-                elif current_price - swing_low <= (0.25 * atr):
+                elif current_price - swing_low_safe <= (0.25 * atr_safe):
                     entry_type = "BREAKDOWN"
-                    optimal_entry_price = round(swing_low - (0.10 * atr), 2)
+                    optimal_entry_price = round(swing_low_safe - (0.10 * atr_safe), 2)
                     entry_zone = f"Below ₹{optimal_entry_price:.2f} (Breakdown Confirmation)"
-                    entry_advice = f"Testing floor at ₹{swing_low:.2f}. Enter short on breakdown below ₹{optimal_entry_price:.2f}."
+                    entry_advice = f"Testing floor at ₹{swing_low_safe:.2f}. Enter short on breakdown below ₹{optimal_entry_price:.2f}."
                 else:
                     entry_type = "MARKET_CMP"
                     optimal_entry_price = round(current_price, 2)
-                    entry_zone = f"₹{current_price - 0.15*atr:.2f} – ₹{current_price + 0.15*atr:.2f} (Current Market Level)"
+                    entry_zone = f"₹{current_price - 0.15*atr_safe:.2f} – ₹{current_price + 0.15*atr_safe:.2f} (Current Market Level)"
                     entry_advice = "Breakdown momentum active. Sell/Exit at current market price."
 
-                structural_sl = swing_high + (0.5 * atr)
-                if cap_segment == "LARGE_CAP":
-                    min_risk_dist = max(optimal_entry_price * 0.015, 1.2 * atr)
-                    max_risk_dist = min(optimal_entry_price * 0.065, 2.5 * atr)
-                else:
-                    min_risk_dist = max(optimal_entry_price * 0.020, 1.5 * atr)
-                    max_risk_dist = min(optimal_entry_price * 0.085, 3.2 * atr)
-
-                risk_distance = structural_sl - optimal_entry_price
-                if risk_distance > max_risk_dist:
-                    stop_loss = round(optimal_entry_price + max_risk_dist, 2)
-                elif risk_distance < min_risk_dist:
-                    stop_loss = round(optimal_entry_price + min_risk_dist, 2)
-                else:
-                    stop_loss = round(structural_sl, 2)
-
+                structural_sl = swing_high_safe + (0.5 * atr_safe)
+                risk_distance = _clamp_risk_distance(optimal_entry_price, structural_sl - optimal_entry_price)
+                stop_loss = round(optimal_entry_price + risk_distance, 2)
                 risk_amount = max(0.01, stop_loss - optimal_entry_price)
                 
-                s1 = min(swing_low, optimal_entry_price - (1.2 * atr))
+                s1 = min(swing_low_safe, optimal_entry_price - (1.2 * atr_safe))
                 bb_dict = indicators.get("bb") or {}
                 bb_lower = float(bb_dict.get("lower") or 0.0)
-                s2_candidates = [optimal_entry_price - (2.0 * atr)]
-                if bb_lower > 0 and bb_lower < optimal_entry_price:
+                s2_candidates = [optimal_entry_price - (2.0 * atr_safe)]
+                if bb_lower > 0 and optimal_entry_price * 0.55 <= bb_lower < optimal_entry_price:
                     s2_candidates.append(bb_lower)
                 s2 = min(s2_candidates)
-                s3 = s2 - (1.5 * atr)
+                s3 = s2 - (1.5 * atr_safe)
 
-                max_11d_drop = max(optimal_entry_price * 0.035, min(optimal_entry_price * 0.16, 4.2 * atr))
-                min_11d_drop = max(optimal_entry_price * 0.025, 1.4 * atr)
+                max_11d_drop = max(optimal_entry_price * 0.035, min(optimal_entry_price * 0.16, 4.2 * atr_safe))
+                min_11d_drop = max(optimal_entry_price * 0.025, 1.4 * atr_safe)
 
                 drop_dist = optimal_entry_price - s2
                 if drop_dist > max_11d_drop:
@@ -1467,35 +1468,39 @@ class ScreenerService:
 
                 # Maintain asymmetric risk:reward threshold >= 2.0:1
                 if (optimal_entry_price - target) < (2.0 * risk_amount):
-                    target = round(optimal_entry_price - (2.0 * risk_amount), 2)
+                    target = round(max(0.05, optimal_entry_price - (2.0 * risk_amount)), 2)
 
                 t2 = target
                 t1 = round(optimal_entry_price - 0.55 * (optimal_entry_price - t2), 2)
-                t3 = round(min(s3, t2 - (1.5 * atr)), 2)
+                min_t3 = round(max(0.05, optimal_entry_price - min(optimal_entry_price * 0.24, 5.5 * atr_safe)), 2)
+                t3 = round(max(min_t3, min(s3, t2 - (1.5 * atr_safe))), 2)
 
             else:
                 action = "HOLD"
                 entry_type = "CONSOLIDATION"
                 
                 # Structural support & resistance calculated from market structure & indicators
-                supp = swing_low if swing_low > 0 else (bb_mid - 0.5 * atr if bb_mid > 0 else current_price - (1.0 * atr))
-                res = swing_high if swing_high > 0 else (bb_mid + 0.5 * atr if bb_mid > 0 else current_price + (1.0 * atr))
+                supp = swing_low_safe if swing_low_safe > 0 else (bb_mid - 0.5 * atr_safe if bb_mid > 0 else current_price - (1.0 * atr_safe))
+                res = swing_high_safe if swing_high_safe > 0 else (bb_mid + 0.5 * atr_safe if bb_mid > 0 else current_price + (1.0 * atr_safe))
                 if res <= supp:
-                    res = current_price + (1.5 * atr)
-                    supp = max(0.05, current_price - (1.5 * atr))
+                    res = current_price + (1.5 * atr_safe)
+                    supp = max(0.05, current_price - (1.5 * atr_safe))
 
                 # Optimal entry is at the accumulation base (support zone) - below CMP or at support
-                optimal_entry_price = round(max(0.05, supp + (0.15 * atr)), 2)
-                # Stop loss placed below support floor
-                stop_loss = max(0.05, round(supp - (0.5 * atr), 2))
+                optimal_entry_price = round(max(0.05, supp + (0.15 * atr_safe)), 2)
+                # Stop loss placed below support floor, clamped within sensible range
+                hold_sl_dist = _clamp_risk_distance(optimal_entry_price, optimal_entry_price - (supp - (0.5 * atr_safe)))
+                stop_loss = max(0.05, round(optimal_entry_price - hold_sl_dist, 2))
                 risk_amount = max(0.01, optimal_entry_price - stop_loss)
 
-                # Targets derived strictly from calculated resistance and channel expansion
-                t2 = round(res - (0.15 * atr), 2)  # Primary ceiling target
-                if t2 <= optimal_entry_price:
-                    t2 = round(optimal_entry_price + (1.8 * risk_amount), 2)
+                # Targets derived strictly from calculated resistance and channel expansion (bounded)
+                t2_raw = round(res - (0.15 * atr_safe), 2)
+                if t2_raw <= optimal_entry_price:
+                    t2_raw = round(optimal_entry_price + (1.8 * risk_amount), 2)
+                t2 = round(min(optimal_entry_price + min(optimal_entry_price * 0.20, 4.5 * atr_safe), t2_raw), 2)
                 t1 = round(optimal_entry_price + 0.5 * (t2 - optimal_entry_price), 2)  # Midpoint of range
-                t3 = round(res + (1.0 * atr), 2)  # Channel breakout runner
+                max_hold_t3 = round(optimal_entry_price + min(optimal_entry_price * 0.28, 6.0 * atr_safe), 2)
+                t3 = round(min(max_hold_t3, max(t2 + atr_safe, res + (1.0 * atr_safe))), 2)
                 target = t2
                 entry_zone = f"Support Base: ₹{supp:.2f} | Ceiling: ₹{res:.2f}"
                 if buy_veto_reason:

@@ -12,7 +12,20 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 - API docs: `http://localhost:8000/docs`
 - Demo admin: `admin@stockai.com` / `admin` (local development only)
 
-## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01)
+## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02)
+
+- **`PRIZOR` EXTREME-ATR SL/TARGET MATH INVERSION & ALL-INDIA FUNNEL OUTLIER GUARD (`screener.py`, `bhavcopy_service.py`) (COMPLETE & VERIFIED - 2026-12-02):**
+  - **1. Root Cause Confirmed (`PRIZOR` `-83.2% SL` / `+166.4% T2` / `+894.1% T3` WAS a glitch):**
+    - On stocks with extreme ATR (`ATR > 5.67%` of CMP for Mid/Small Cap or unadjusted historical pre-split high bars inflating `ATR = 101.08` on CMP `182.20`), `min_risk_dist = max(entry * 0.020, 1.5 * atr)` exceeded `max_risk_dist = min(entry * 0.085, 3.2 * atr)` (`151.62 > 15.49`), inverting SL fallback to `entry - min_risk_dist` (`₹30.58`, `-83.2%`), which in turn blew `2.0 * risk_amount` (`T2 = ₹485.44`, `+166.4%`) and `r3` (`T3 = ₹1811.27`, `+894.1%`).
+    - Meanwhile, `BhavcopyService` `HIGH_PROFIT_NEAR_BEST_BUY` Stage-2 ranked `est_upside_pct` unboundedly without rejecting corrupted/unadjusted spike charts (`atr_est > 14%` or `max_high_20 > 2.2 * close`), pushing glitched symbols into Top 50.
+  - **2. Implemented Fixes ([screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py), [bhavcopy_service.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/bhavcopy_service.py), [test_high_profit_funnel_and_corp_actions.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_high_profit_funnel_and_corp_actions.py), [test_swing_audit.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_swing_audit.py)):**
+    - Added `_clamp_risk_distance()` inside `_analyze_symbol` guaranteeing `min_risk_dist <= max_risk_dist` across all ATR regimes (`<= 6.5%` Large Cap, `<= 8.5%` Mid/Small Cap on both `BUY` and `SELL`), capped geometry `atr_safe <= 6%` & `swing_low/high` within `[0.70*CMP, 1.45*CMP]`, bounded `T3 <= min(28%, 6.0 * atr_safe)`, bounded `HOLD` SL/T2/T3, and added a `BUY -> HOLD` safety veto when `atr_pct > 14%` or a 20-bar >`2.2x` / <`0.45x` spike anomaly exists.
+    - Updated `BhavcopyService._score_universe_sync` (`high_profit_mode`) to exclude `atr_pct_est > 14%` or 20-bar `>2.2x` / `<0.45x` spike outliers and cap `est_upside_pct <= 28.0%`.
+    - Fixed date-rollover expiry (`today = date.today()`) in `test_anti_duplication_active_trade`.
+  - **3. Verification (`2026-12-02`):**
+    - `py_compile`: **exit code 0**.
+    - `pytest` (6 suites: `test_high_profit_funnel_and_corp_actions.py` `[7]`, `test_bhavcopy_funnel_and_privacy.py` `[7]`, `test_screener_storm_and_starvation.py` `[11]`, `test_swing_screener_categorization.py` `[3]`, `test_swing_audit.py` `[17]`, `test_swing_audit_coupled_ratchet.py` `[5]`): **50 passed, 0 failed in `120.22s`**.
+  - **Exact Next Safe Step (combined uncommitted working tree from Sessions 122 + 123):** User stages & commits locally (`swing_audit_service.py`, `screener.py`, `bhavcopy_service.py`, `test_high_profit_funnel_and_corp_actions.py`, `test_swing_audit.py`, `AI_HANDOFF.md`, `SESSION_INTERACTION_AUDIT.md`), runs `git push origin main`, pulls & restarts backend/Celery on Oracle Cloud, runs `force_reingest=True` 75-day Bhavcopy replay + `update_daily_prices`, and clears old screener Redis cache (`force_refresh=True` scan).
 
 - **SWING AUDIT EX-BONUS RECOVERY (`TECHM` FIX) & `Category Wise Performance` EXCEL SHEET (`swing_audit_service.py`) (COMPLETE & VERIFIED - 2026-12-01):**
   - **1. Root Cause Diagnosed From Live Cycle #2 Excel:** `SW-02-022 TECHM.NS` had already closed as `STOPLOSS_HIT` (`-49.12%`, `₹931.65` vs `₹1831.07`) on `27-11-2026` prior to corporate-action protection, so `update_daily_prices()` skipped it (`is_closed_audit(audit) and audit.exit_price is not None`) before reaching normalization.

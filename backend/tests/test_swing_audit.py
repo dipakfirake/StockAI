@@ -867,7 +867,7 @@ async def test_chronological_state_isolation_prevents_day1_leakage(mock_db, tmp_
 @pytest.mark.asyncio
 async def test_anti_duplication_active_trade(mock_db):
     """Verifies that an active IN_PROGRESS trade cannot be duplicated in the same cycle."""
-    today = date(2026, 11, 15)
+    today = date.today()
     cycle = SwingTradeAuditCycle(
         id="c5555555-5555-5555-5555-555555555555",
         cycle_number=1,

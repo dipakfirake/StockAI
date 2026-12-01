@@ -6331,3 +6331,24 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Local commit created with descriptive multi-line message (NO `git push`). Live Oracle server awaits `git push`, `git pull`, backend/Celery recreate, and immediate `update_daily_prices` sync to fix `SW-02-022` in PostgreSQL & regenerate the Cycle #2 `.xlsx` file.
 - **Next Safe Step:**
   - User runs `git push origin main`, pulls & restarts backend/Celery on Oracle Cloud, and triggers `update_daily_prices` before downloading the updated Cycle #2 Excel workbook.
+
+
+---
+
+### Session Entry 123
+- **Timestamp:** 2026-12-02 01:12 IST
+- **User Prompt:** `"PRIZOR BUY SMALL CAP AT / BELOW BEST BUY Prizor Viztech Ltd ... Best Entry ₹182.20 LTP ₹182.20 Target ₹485.44 +166.4% Stop Loss ₹30.58 -83.2% R:R 2:1 ... T1: ₹348.98 (+91.54%) T2: ₹485.44 (+166.43%) T3: ₹1811.27 (+894.11%) ... is this a glitch in best entry & high profit(All India) category? in swig screener or real one./goal ..."`
+- **Root Cause & Fixes Implemented:**
+  - **100% Mathematical Glitch Proven:**
+    - `Entry ₹182.20 - SL ₹30.58 = ₹151.62 = 1.5 * ATR` (`ATR = ₹101.08`, `55.5%` of CMP due to an unadjusted historical spike bar ~`1,100–1,400`). Whenever `ATR > 5.67%` (Mid/Small Cap) or `5.42%` (Large Cap), `min_risk_dist = 1.5 * ATR` exceeded `max_risk_dist = min(8.5% * entry, 3.2 * ATR)`, inverting SL clamping to `entry - 1.5 * ATR` (`-83.2%`), forcing `T2 >= entry + 2 * risk` (`+166.43%`) and `T3` (`+894.11%`), while Stage-2 `HIGH_PROFIT_NEAR_BEST_BUY` sorted unbounded `est_upside_pct` to the top.
+  - **Code & Test Fixes ([backend/services/screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py), [backend/data/ingestion/bhavcopy_service.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/bhavcopy_service.py), [backend/tests/test_high_profit_funnel_and_corp_actions.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_high_profit_funnel_and_corp_actions.py), [backend/tests/test_swing_audit.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_swing_audit.py)):**
+    1. Added `_clamp_risk_distance()` in `ScreenerService._analyze_symbol` enforcing `min_risk_dist <= max_risk_dist` invariant (`<= 6.5%` Large Cap, `<= 8.5%` Mid/Small Cap on both `BUY` and `SELL`), capped `atr_safe <= 6%` & 10-bar `swing_low/high` bounds `[0.70*CMP, 1.45*CMP]` across `BUY`/`SELL`/`HOLD`, bounded `T3 <= min(28%, 6.0 * atr_safe)`, and added a `BUY -> HOLD` safety veto for `atr_pct > 14%` or 20-bar `>2.2x` / `<0.45x` spikes.
+    2. Updated `BhavcopyService._score_universe_sync` (`high_profit_mode`) to reject `atr_pct_est > 14%` or 20-bar `>2.2x` / `<0.45x` spike charts and cap `est_upside_pct <= 28.0%`.
+    3. Added 2 regression tests (`test_funnel_rejects_extreme_volatility_and_unadjusted_spike_outliers`, `test_screener_sl_target_prevents_atr_inversion_and_vetoes_anomalous_spikes`) and replaced hardcoded `date(2026, 11, 15)` in `test_anti_duplication_active_trade` with `date.today()`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest`: `test_high_profit_funnel_and_corp_actions.py` (`7`), `test_bhavcopy_funnel_and_privacy.py` (`7`), `test_screener_storm_and_starvation.py` (`11`), `test_swing_screener_categorization.py` (`3`), `test_swing_audit.py` (`17`), `test_swing_audit_coupled_ratchet.py` (`5`) -> **50 passed, 0 failed in `120.22s`**.
+- **Running Services/State:**
+  - Sandbox blocks `.git/index.lock` creation, so Session 122 (`swing_audit_service.py`, `test_high_profit_funnel_and_corp_actions.py`) and Session 123 edits (`screener.py`, `bhavcopy_service.py`, `test_swing_audit.py`, docs) sit together in the local working tree for the user's `git commit` & `git push origin main`.
+- **Next Safe Step:**
+  - User runs copy-pasteable `git add`, `git commit -m "<title>" -m "<description>"`, and `git push origin main` locally, then pulls & restarts backend/Celery on Oracle Cloud and executes clean Bhavcopy replay + screener `force_refresh=True` scan + `update_daily_prices` sync.

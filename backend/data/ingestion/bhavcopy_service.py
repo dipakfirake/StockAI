@@ -685,15 +685,22 @@ class BhavcopyService:
                     # Reject deep broken downtrends (falling knives); require primary trend or base stabilization
                     if last_c < ema200 * 0.94 or last_c < ema50 * 0.92:
                         continue
-                    best_buy_proxy = max(ema21, ema50 * 0.99) if ema21 > 0 else last_c
-                    dist_best_buy_pct = ((last_c - best_buy_proxy) / best_buy_proxy) * 100.0 if best_buy_proxy > 0 else 0.0
-                    # Estimate structural 11D target headroom from 15-bar ATR & 20-bar range
+                    # Reject corrupted / unadjusted split-drop / extreme-spike charts from polluting Top 50
                     tr_slice = highs[-15:] - lows[-15:]
                     atr_est = max(float(np.mean(tr_slice)) if len(tr_slice) > 0 else last_c * 0.02, last_c * 0.015)
+                    atr_pct_est = (atr_est / last_c) if last_c > 0 else 1.0
                     swing_hi = float(np.max(highs[-20:])) if len(highs) >= 20 else last_c * 1.05
                     swing_lo = float(np.min(lows[-20:])) if len(lows) >= 20 else last_c * 0.95
-                    proj_target = max(swing_hi + 0.35 * (swing_hi - swing_lo), best_buy_proxy + 2.8 * atr_est)
-                    est_upside_pct = ((proj_target - last_c) / last_c) * 100.0
+                    if atr_pct_est > 0.14 or swing_hi > last_c * 2.2 or swing_lo < last_c * 0.45:
+                        continue
+
+                    atr_safe = min(atr_est, last_c * 0.06)
+                    swing_hi_safe = min(swing_hi, last_c * 1.45)
+                    swing_lo_safe = max(swing_lo, last_c * 0.70)
+                    best_buy_proxy = max(ema21, ema50 * 0.99) if ema21 > 0 else last_c
+                    dist_best_buy_pct = ((last_c - best_buy_proxy) / best_buy_proxy) * 100.0 if best_buy_proxy > 0 else 0.0
+                    proj_target = max(swing_hi_safe + 0.35 * (swing_hi_safe - swing_lo_safe), best_buy_proxy + 2.8 * atr_safe)
+                    est_upside_pct = min(28.0, max(0.0, ((proj_target - last_c) / last_c) * 100.0))
 
                     score = 35.0
                     if ema50 > ema200:

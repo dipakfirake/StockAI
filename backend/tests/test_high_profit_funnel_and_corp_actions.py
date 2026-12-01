@@ -527,3 +527,133 @@ async def test_recover_previously_closed_bonus_stoploss_and_category_wise_excel_
     assert any("ALL CATEGORIES TOTAL" in t for t in cat_texts)
     assert any("TECHM" in t for t in cat_texts)
     assert any("SBIN" in t for t in cat_texts)
+
+
+@pytest.mark.asyncio
+async def test_funnel_rejects_extreme_volatility_and_unadjusted_spike_outliers():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine, tables=[Stock.__table__, Candle.__table__])
+    sync_factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    @contextlib.asynccontextmanager
+    async def _async_session_factory():
+        with sync_factory() as s:
+            yield _SyncToAsyncSessionBridge(s)
+
+    end_dt = date.today()
+    with sync_factory() as db:
+        stocks = [
+            Stock(symbol="CLEANBUY.NS", name="Clean Pullback", exchange="NSE", is_active=True, last_close=120.0, delivery_pct=54.0, avg_turnover_cr=22.0, last_bhavcopy_date=end_dt.isoformat()),
+            Stock(symbol="PRIZORGLITCH.NS", name="Glitch Spike Co", exchange="NSE", is_active=True, last_close=182.2, delivery_pct=65.0, avg_turnover_cr=18.0, last_bhavcopy_date=end_dt.isoformat()),
+        ]
+        candles = []
+        for i in range(70):
+            d = end_dt - timedelta(days=69 - i)
+            ts = datetime(d.year, d.month, d.day, 10, 0, tzinfo=timezone.utc)
+            c = 98.0 + (i * 0.40 if i < 65 else (65 * 0.40) - (i - 64) * 0.9)
+            candles.append(Candle(symbol="CLEANBUY.NS", timeframe="1d", timestamp=ts, open=Decimal(str(round(c, 2))), high=Decimal(str(round(c * 1.02, 2))), low=Decimal(str(round(c * 0.985, 2))), close=Decimal(str(round(c, 2))), volume=350_000))
+
+            # PRIZOR-like series: older high bars (~1350) followed by recent 182.20 bars -> huge ATR & spike
+            if i < 55:
+                gp = 1280.0
+                gh = 1420.0
+                gl = 1200.0
+            else:
+                gp = 182.2
+                gh = 260.0 if i < 62 else 186.0
+                gl = 178.0
+            candles.append(Candle(symbol="PRIZORGLITCH.NS", timeframe="1d", timestamp=ts, open=Decimal(str(gp)), high=Decimal(str(gh)), low=Decimal(str(gl)), close=Decimal(str(gp)), volume=280_000))
+
+        db.add_all(stocks)
+        db.add_all(candles)
+        db.commit()
+
+    with patch.object(bhav_mod, "AsyncSessionLocal", _async_session_factory):
+        shortlisted, _ = await BhavcopyService.run_high_profit_near_best_buy_funnel(limit=50)
+
+    engine.dispose()
+    syms = [item["symbol"] for item in shortlisted]
+    assert "CLEANBUY.NS" in syms
+    assert "PRIZORGLITCH.NS" not in syms
+
+
+@pytest.mark.asyncio
+async def test_screener_sl_target_prevents_atr_inversion_and_vetoes_anomalous_spikes():
+    now_dt = datetime.now(timezone.utc)
+    # Reproduce PRIZOR: CMP 182.20, raw ATR = 101.08 (55% of CMP), recent spike bar at 1400
+    prizor_candles = [
+        {
+            "timestamp": (now_dt - timedelta(days=70 - i)).isoformat(),
+            "open": 182.0 if i >= 58 else 1250.0,
+            "high": 1400.0 if i == 56 else (186.0 if i >= 58 else 1320.0),
+            "low": 176.0 if i >= 58 else 1180.0,
+            "close": 182.20,
+            "volume": 250000,
+        }
+        for i in range(70)
+    ]
+    # Also test a legitimate high-volatility small cap with ATR = 7% of CMP (> 5.67% crossover!)
+    hivol_candles = [
+        {
+            "timestamp": (now_dt - timedelta(days=70 - i)).isoformat(),
+            "open": 100.0,
+            "high": 105.0,
+            "low": 97.0,
+            "close": 100.0,
+            "volume": 400000,
+        }
+        for i in range(70)
+    ]
+
+    info_prizor = {"name": "Prizor Viztech Ltd", "roe": 0.36, "revenue_growth": 0.43, "debt_to_equity": 0.2, "pe_ratio": 18.0, "market_cap": 2_000_000_000}
+    info_hivol = {"name": "HiVol SmallCap Ltd", "roe": 0.24, "revenue_growth": 0.28, "debt_to_equity": 0.3, "pe_ratio": 20.0, "market_cap": 3_000_000_000}
+    sig_bull = [{"composite_rating": 82, "adx": 28.0}]
+    ai_bull = {"buy_probability": 0.74, "sell_probability": 0.10, "confidence": 0.78}
+
+    def _mock_scoring(candles, symbol, *_args, **_kwargs):
+        if symbol == "PRIZOR.NS":
+            ind = {"atr_14": 101.08, "ema_21": 195.0, "ema_9": 184.0, "ema_50": 210.0, "bb": {"middle": 200.0, "upper": 1200.0, "lower": 150.0}, "adx": 28.0, "rsi_14": 54.0}
+        else:
+            ind = {"atr_14": 7.0, "ema_21": 99.0, "ema_9": 99.5, "ema_50": 95.0, "bb": {"middle": 98.0, "upper": 112.0, "lower": 92.0}, "adx": 28.0, "rsi_14": 55.0}
+        return ind, sig_bull, ai_bull
+
+    with (
+        patch("backend.services.screener.cache_get", new=AsyncMock(return_value=None)),
+        patch("backend.services.screener.cache_set", new=AsyncMock(return_value=True)),
+        patch("backend.services.screener.market_data_service.get_stock_info", side_effect=[info_prizor, info_hivol]),
+        patch("backend.services.screener.market_data_service.fetch_corporate_events", new=AsyncMock(return_value={})),
+        patch("backend.data.ingestion.news_scraper.fetch_stock_news", new=AsyncMock(return_value=[])),
+        patch("backend.services.corporate_actions_service.corporate_actions_service.fetch_live_corporate_actions", new=AsyncMock(return_value={"splits": [], "restructuring_events": []})),
+        patch("backend.services.screener.ScreenerService._compute_symbol_scoring_sync", side_effect=_mock_scoring),
+    ):
+        res_prizor = await ScreenerService._analyze_symbol(
+            "PRIZOR.NS",
+            force_refresh=True,
+            prefetched_quote={"symbol": "PRIZOR.NS", "price": 182.20, "previous_close": 180.0},
+            prefetched_nifty_indicators={"rsi_14": 55.0},
+            prefetched_candles=prizor_candles,
+        )
+        res_hivol = await ScreenerService._analyze_symbol(
+            "HIVOL.NS",
+            force_refresh=True,
+            prefetched_quote={"symbol": "HIVOL.NS", "price": 100.0, "previous_close": 99.0},
+            prefetched_nifty_indicators={"rsi_14": 55.0},
+            prefetched_candles=hivol_candles,
+        )
+
+    # 1. PRIZOR with 55% ATR and 1400 spike must be vetoed from BUY and all prices bounded realistically
+    assert res_prizor["action"] != "BUY"
+    tp_p = res_prizor["trade_plan"]
+    assert tp_p["risk_pct"] <= 10.0
+    assert tp_p["expected_gain_pct"] <= 22.0
+    t3_p = next(t for t in tp_p["targets"] if "T3" in t["level"])
+    assert t3_p["gain_pct"] <= 30.0
+
+    # 2. Normal 7% ATR Small Cap must remain BUY with SL <= 8.5% (min_risk_dist <= max_risk_dist invariant)
+    assert res_hivol["action"] == "BUY"
+    tp_h = res_hivol["trade_plan"]
+    assert tp_h["risk_pct"] <= 8.55
+    assert tp_h["reward_to_risk"] >= 2.0
+    assert tp_h["expected_gain_pct"] <= 20.0
+    t3_h = next(t for t in tp_h["targets"] if "T3" in t["level"])
+    assert t3_h["gain_pct"] <= 28.05
