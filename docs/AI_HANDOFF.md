@@ -14,6 +14,19 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01)
 
+- **CELERY WORKER HEALTHCHECK & REDIS BROKER SOCKET/SEP FIX (`celery_app.py`, `docker-compose.yml`) (COMPLETE & VERIFIED - 2026-12-01):**
+  - **1. Live Server Symptoms & Root Cause:**
+    - On Oracle Cloud deploy of `3bf078f`, `stockbackend`, `stockbeat`, `stockfrontend`, `stockdb`, and `stockredis` came up healthy, and live Bhavcopy sync ingested `4,897–5,023` NSE+BSE equities per day across 5 days.
+    - `stockcelery` failed its Docker healthcheck (`Up About a minute (unhealthy)`, blocking `stockflower` at `94.2s`) because Kombu's Redis `Transport` defaults `brpop_timeout = 1`, while `broker_transport_options` set `"socket_timeout": 1.0` (racing with 1s `BRPOP` / `pidbox` `inspect ping --timeout=5` replies and forcing 1s disconnects) plus `"sep": ":"` (overriding Kombu's default `\x06\x16`). In addition, importing ML/PyTorch tasks took `6.65s` even on desktop CPU, risking `timeout: 10s` / `start_period: 25s` on a low-OCPU VM.
+  - **2. Implemented Fixes ([celery_app.py](file:///d:/Stock%20Prediction%20System/backend/celery_app.py), [docker-compose.yml](file:///d:/Stock%20Prediction%20System/docker-compose.yml), [test_bhavcopy_funnel_and_privacy.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_bhavcopy_funnel_and_privacy.py)):**
+    - Set live-mode `socket_timeout=15.0` (result backend `10.0`), `socket_connect_timeout=2.0`, `broker_connection_retry_on_startup=True`, and omitted `"sep": ":"` to preserve Kombu's `\x06\x16` separator (keeping fast `1.0s` timeouts only when `PYTEST_CURRENT_TEST` is set).
+    - Adjusted `celery_worker` healthcheck to `inspect ping ... --timeout=8`, `interval: 30s`, `timeout: 20s`, `start_period: 45s`, `retries: 5`.
+    - Added `test_celery_live_broker_transport_safe_for_brpop_and_inspect_ping`.
+  - **3. Verification:**
+    - `docker compose config -q` + `py_compile`: **exit code 0**.
+    - `pytest` (`test_bhavcopy_funnel_and_privacy.py` `[7]`, `test_screener_storm_and_starvation.py` `[11]`): **18 passed, 0 failed in `38.30s`**.
+  - **Exact Next Safe Step:** User runs `git push origin main` locally, then on Oracle Cloud pulls & recreates `celery_worker`, `celery_beat`, `flower`, `backend` (plus optional 75-day Bhavcopy backfill for `>= 60` funnel bars).
+
 - **FULL-MARKET NSE+BSE 4-STAGE BHAVCOPY FUNNEL, OUTBOUND API PRIVACY SHIELD, EFFICIENCY & PERMANENT NO-AUTO-PUSH RULE (COMPLETE & VERIFIED - 2026-12-01):**
   - **1. Live Market Parity Verified Prior to Build (`2026-12-01` post-close `scratch/verify_bhavcopy.py`):** Confirmed HTTP 200 & `0.01 INR` exact close/index parity across NSE UDiFF (`3,457` equities in `0.90s`), NSE `sec_bhavdata_full`, BSE UDiFF (`5,177 STK`, `2,447` BSE-exclusive ISINs), and NSE indices vs Yahoo Chart API.
   - **2. Schema & Efficiency Indexes ([stock.py](file:///d:/Stock%20Prediction%20System/backend/models/stock.py), [20261201_0002_bhavcopy_equity_metrics.py](file:///d:/Stock%20Prediction%20System/backend/alembic/versions/20261201_0002_bhavcopy_equity_metrics.py), [database.py](file:///d:/Stock%20Prediction%20System/backend/core/database.py)):**

@@ -6236,3 +6236,23 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Local Docker Desktop daemon not running during this session; local commit staged/committed without `git push` per permanent `STRICT NO-AUTO-PUSH GIT RULE`. Live Oracle server untouched.
 - **Next Safe Step:**
   - User executes `git push origin main` manually, then on live server runs `cd /home/opc/StockAI && git pull origin main && docker compose build frontend && docker compose up -d --no-build --force-recreate frontend backend celery_worker celery_beat flower && docker compose ps`.
+
+
+---
+
+### Session Entry 118
+- **Timestamp:** 2026-12-01 19:53 IST
+- **User Prompt:**
+  - Server deploy output showing `stockfrontend`/`stockbackend`/`stockbeat` healthy and `sync_recent_bhavcopy(max_trading_days=5)` ingesting `4,897–5,023` stocks/day cleanly, alongside `stockcelery Error dependency celery_worker failed to start 94.2s` (`Up About a minute (unhealthy)`).
+- **Root Cause & Fixes Implemented:**
+  - **Kombu `BRPOP` vs `socket_timeout` Race & Healthcheck Timeout ([backend/celery_app.py](file:///d:/Stock%20Prediction%20System/backend/celery_app.py), [docker-compose.yml](file:///d:/Stock%20Prediction%20System/docker-compose.yml), [backend/tests/test_bhavcopy_funnel_and_privacy.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_bhavcopy_funnel_and_privacy.py)):**
+    1. Inspected `kombu.transport.redis`: default `brpop_timeout = 1`s races against `"socket_timeout": 1.0`, forcing `redis.exceptions.TimeoutError` and `connection.disconnect()` on `BRPOP`/`pidbox` `inspect ping`, while `"sep": ":"` replaced Kombu's collision-free `\x06\x16`. Scoped `1.0s` timeouts strictly to `PYTEST_CURRENT_TEST` and configured live mode with `socket_timeout=15.0`, `socket_connect_timeout=2.0`, `broker_connection_retry_on_startup=True`, and default Kombu `sep`.
+    2. Measured local task import time (`6.65s`, `trading_tasks` `3.86s`); widened `celery_worker` healthcheck in `docker-compose.yml` to `--timeout=8`, `interval: 30s`, `timeout: 20s`, `start_period: 45s`, `retries: 5`.
+    3. Scoped SQLite test table creation in `test_bhavcopy_funnel_and_privacy.py` (`tables=[Stock.__table__, Candle.__table__]`) and added `test_celery_live_broker_transport_safe_for_brpop_and_inspect_ping`.
+- **Verification Evidence:**
+  - `docker compose config -q` + `py_compile`: **exit code 0**.
+  - `venv\Scripts\python.exe -m pytest backend\tests\test_bhavcopy_funnel_and_privacy.py backend\tests\test_screener_storm_and_starvation.py -v --tb=short`: **18 passed, 0 failed in `38.30s`**.
+- **Running Services/State:**
+  - Local commit created without `git push` per `STRICT NO-AUTO-PUSH GIT RULE`. Live Oracle server awaits `git pull` + `celery_worker`/`celery_beat`/`flower`/`backend` recreate (plus optional `max_trading_days=75` Bhavcopy backfill so `ALL_LIQUID_INDIA` immediately satisfies `min_bars=60`).
+- **Next Safe Step:**
+  - User executes `git push origin main`, then runs `cd /home/opc/StockAI && git pull origin main && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower && docker compose ps` on Oracle Cloud.

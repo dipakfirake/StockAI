@@ -91,11 +91,11 @@ services:
       - redis
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "celery -A backend.celery_app inspect ping -d celery@stockcelery --timeout=5 | grep -q pong"]
-      interval: 15s
-      timeout: 10s
-      start_period: 25s
-      retries: 3
+      test: ["CMD-SHELL", "celery -A backend.celery_app inspect ping -d celery@stockcelery --timeout=8 | grep -q pong"]
+      interval: 30s
+      timeout: 20s
+      start_period: 45s
+      retries: 5
 
   # Celery Beat (scheduler)
   celery_beat:

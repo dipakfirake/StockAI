@@ -11,11 +11,15 @@ Schedule:
 - Respects NSE holidays
 """
 
+import os
+
 from celery import Celery
 from celery.schedules import crontab
 from celery.signals import worker_process_shutdown, task_failure
 
 from backend.core.config import settings
+
+_IS_PYTEST = bool(os.getenv("PYTEST_CURRENT_TEST"))
 
 celery_app = Celery(
     "ai_stock_research",
@@ -43,21 +47,30 @@ celery_app.conf.update(
     task_send_sent_event=True,
     broker_heartbeat=30,
     event_queue_expires=60,
-    broker_connection_retry_on_startup=False,
-    broker_connection_max_retries=1,
+    broker_connection_retry_on_startup=not _IS_PYTEST,
+    broker_connection_max_retries=1 if _IS_PYTEST else 5,
     task_default_priority=5,
+    # Note: Kombu's Redis transport sets brpop_timeout=1s and default sep='\x06\x16'.
+    # Never set socket_timeout <= brpop_timeout in live mode (causes 1s BRPOP/pidbox Disconnects)
+    # and keep default sep so queue bindings never collide on ':'.
     broker_transport_options={
-        "max_retries": 1,
+        "max_retries": 1 if _IS_PYTEST else 3,
         "interval_start": 0,
         "interval_step": 0.2,
         "interval_max": 0.5,
-        "socket_timeout": 1.0,
-        "socket_connect_timeout": 1.0,
+        "socket_timeout": 1.0 if _IS_PYTEST else 15.0,
+        "socket_connect_timeout": 1.0 if _IS_PYTEST else 2.0,
         "priority_steps": [0, 3, 6, 9],
         "queue_order_strategy": "priority",
-        "sep": ":",
     },
-    result_backend_transport_options={"max_retries": 1, "interval_start": 0, "interval_step": 0.2, "interval_max": 0.5, "socket_timeout": 1.0, "socket_connect_timeout": 1.0},
+    result_backend_transport_options={
+        "max_retries": 1 if _IS_PYTEST else 3,
+        "interval_start": 0,
+        "interval_step": 0.2,
+        "interval_max": 0.5,
+        "socket_timeout": 1.0 if _IS_PYTEST else 10.0,
+        "socket_connect_timeout": 1.0 if _IS_PYTEST else 2.0,
+    },
 )
 
 # Beat schedule — periodic tasks (priority 9 = lowest so interactive user scans preempt beat work)

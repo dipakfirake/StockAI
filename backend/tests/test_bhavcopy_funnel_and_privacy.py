@@ -131,7 +131,7 @@ class _SyncToAsyncSessionBridge:
 @pytest.mark.asyncio
 async def test_ingest_day_corporate_split_continuity_and_funnel_speed():
     engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=engine, tables=[Stock.__table__, Candle.__table__])
     sync_factory = sessionmaker(bind=engine, expire_on_commit=False)
 
     @contextlib.asynccontextmanager
@@ -426,3 +426,20 @@ async def test_outbound_api_privacy_zero_internal_branding_or_weights():
     assert sanitized["cmp"] == 1520.0
     assert sanitized["bias"] == "bullish"
     assert sanitized["levels"]["stop_loss"] == 1465.0
+
+
+def test_celery_live_broker_transport_safe_for_brpop_and_inspect_ping(monkeypatch):
+    import importlib
+    import backend.celery_app as ca
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    try:
+        reloaded = importlib.reload(ca)
+        opts = reloaded.celery_app.conf.broker_transport_options
+        assert float(opts["socket_timeout"]) >= 10.0
+        assert "sep" not in opts
+        assert opts["priority_steps"] == [0, 3, 6, 9]
+        assert reloaded.celery_app.conf.broker_connection_retry_on_startup is True
+    finally:
+        monkeypatch.setenv("PYTEST_CURRENT_TEST", "restore")
+        importlib.reload(ca)
