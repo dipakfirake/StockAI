@@ -3378,6 +3378,37 @@ docker compose ps
    docker compose ps
    ```
 
+---
+
+## Session 116 — Always-On API & Infra Limits Rule + Swing Screener "Scanning 5%" Fix (2026-12-01)
+
+### Status: COMPLETE — 31/31 Screener/Efficiency Backend Tests & All Frontend Checks Pass
+
+### What Was Done
+1. **Permanent Free-Tier API & Infrastructure Limits Rule (`trigger: always_on`)**:
+   - Created `.agents/rules/api-and-infra-limits.md` and referenced it from `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, and `.agents/rules/universal-agent-rules.md` so every AI prompt automatically evaluates Fyers API v3 Standard/Free (`<= 4 req/s`, `<= 40/min`, `<= 3,500/day`, `<= 50` quotes/batch, `<= 80` WS symbols), Groq Free Tier (`70B: 30 RPM, 1,000 RPD, 12k TPM, 100k TPD`; `8B: 30 RPM, 14,400 RPD, 6k TPM, 500k TPD`; zero LLM calls inside batch loops), Yahoo/Screener.in/News cache & timeout ceilings, Oracle Cloud VM executor/Celery concurrency bounds, Postgres/Neon pool, Redis payload hygiene, and Nginx `120s` proxy limits.
+2. **Root Causes Fixed for Swing Screener `"Scanning 5%"` Freeze & Slowness**:
+   - **Process-split stale job deadlock (`backend/services/screener.py`):** Moved active sector job pointer (`screener_active_job:{sector}`) + job state (`screener_job:{job_id}`) into unified Redis tracking with `45s` launch staleness eviction and `90s` poll timeout recovery, preserving `_is_job_stale` compatibility for legacy test stubs without timestamps.
+   - **Celery queue starvation (`backend/celery_app.py`, `backend/tasks/market_tasks.py`):** Enabled Redis broker priority routing (`priority_steps: [0, 3, 6, 9]`, interactive user scans at `priority=0`, Beat bulk/prewarm at `priority=9` with `prewarm-nifty50-screener` widened to `1800s`), added `screener:interactive_active` Beat yield flag, and added a **4.5-second Uvicorn rescue watchdog** backed by atomic Redis `SET NX` `screener_job_claim:{job_id}` (with fast-fail Redis check & early completion guard in `_run_sector_screener_async` so late Celery wakeups never duplicate work).
+   - **Visible granular progress & per-symbol time budgets (`backend/services/screener.py`):** Emits `5% Queued` → `10% Fetching live bulk quotes` → `16% Benchmark Nifty 50` → `20%..95% Scanning <SYM> (k/N)` → `97% Ranking` → `100% Completed` with monotonic throttled Redis flushes, `Semaphore(5)`, `14s` per-symbol watchdog, and tight bounds (`candles 10s`, `info 2.5s`, `events 2.0s`, `news 1.2s`).
+   - **Frontend live progress strip (`frontend/src/pages/SwingScreenerPage.tsx`):** Displays current worker stage, `completed/total symbols`, smooth percentage bar, elapsed seconds, `1s` initial polling, and a `65s` stale-progress rescue error/fallback guard (zero emojis, theme CSS tokens).
+
+### Verification Evidence (2026-12-01)
+- `py_compile` + Celery/Kombu config verification (`celery 5.3.6`, `kombu 5.6.2`): **exit code 0**.
+- `pytest` across `test_screener_storm_and_starvation.py` (including 2 new regression tests), `test_asgi_screener_smoke.py`, `test_swing_screener_categorization.py`, `test_screener_proximity_radar.py`, `test_efficiency_upgrades.py`, and `test_best_buy_price_and_indicators.py`: **31 passed, 0 failed in `60.86s`**.
+- Frontend: `npm --prefix frontend run lint` (**0 errors/warnings**), `npm --prefix frontend run test -- --run` (**6 files, 31 passed in `7.25s`**), `npm --prefix frontend run build` (**2,003 modules built in `14.48s`**).
+- Local Docker & Browser Note: Docker Desktop daemon was not running in today's session; live browser visual verification against `localhost:5173` remains pending starting Docker Desktop. Live Oracle Cloud server remains untouched.
+
+### Exact Next Safe Step (Live Oracle Cloud Deploy)
+```bash
+cd /home/opc/StockAI
+git pull origin main
+docker compose build frontend
+docker compose up -d --no-build --force-recreate frontend
+docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower
+docker compose ps
+```
+
 ### Phase 21: Unconditional Automatic Day-11 ~15:45 IST Cycle Rollover (2026-11-26)
 1. 🔍 **Requirement**:
    - Ensure 11-Day Swing Audit cycles automatically close, archive into `Swing_Trade_Audit_Cycle_{N}_(Final).xlsx`, and start Cycle `#N+1` on the next NSE trading day right around **15:45 IST** on the 11th working day (`cycle.to_date`) after NSE close (`15:30 IST`), even on 0-`BUY` days and without anyone opening the web UI.

@@ -4,8 +4,9 @@ This file is the canonical, tool-neutral rule set for this repository. Claude, C
 
 ## Continuity across AI tools
 
-1. Read `docs/AI_HANDOFF.md`, `docs/SESSION_INTERACTION_AUDIT.md`, `docs/ENTERPRISE_MODULES_AND_ROLES_MATRIX.md`, `docs/CYBERSECURITY_AUDIT_AND_DEFENSES.md`, `docs/SYSTEM_DESIGN_ARCHITECTURE.md`, and `git status --short` at the start of every implementation, debugging, testing, or review task.
+1. Read `.agents/rules/api-and-infra-limits.md`, `docs/AI_HANDOFF.md`, `docs/SESSION_INTERACTION_AUDIT.md`, `docs/ENTERPRISE_MODULES_AND_ROLES_MATRIX.md`, `docs/CYBERSECURITY_AUDIT_AND_DEFENSES.md`, `docs/SYSTEM_DESIGN_ARCHITECTURE.md`, and `git status --short` at the start of every implementation, debugging, testing, or review task.
 2. Analyze `docs/SESSION_INTERACTION_AUDIT.md` before responding to eliminate AI hallucination, preserve exact chronological context, and ensure consistency with past prompt executions.
+3. Enforce all current free-tier API & infrastructure limits defined in `.agents/rules/api-and-infra-limits.md` (Fyers v3 REST/WebSocket, Groq Free Tier TPM/TPD/RPM/RPD, Yahoo/Screener.in/News, Oracle Cloud VM, Postgres/Neon, Redis, Nginx) before designing any strategy, background task, or API change.
 3. Treat the handoff and session audit as the shared external memory. Do not assume a previous chat, model, or IDE retained private context.
 4. Respect and adhere to all architectural patterns (Domain Event Bus, Circuit Breaker, Multi-Tier Cache with Single-Flight Mutex, Prometheus Telemetry) and cybersecurity defenses (Token Bucket Rate Limiting, Idempotency, Risk Guardrails) documented in those specifications.
 5. Before making a change, preserve relevant existing work and identify unfinished work, known failures, running services, and test results.

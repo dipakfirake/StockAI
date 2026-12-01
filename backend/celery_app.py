@@ -45,42 +45,53 @@ celery_app.conf.update(
     event_queue_expires=60,
     broker_connection_retry_on_startup=False,
     broker_connection_max_retries=1,
-    broker_transport_options={"max_retries": 1, "interval_start": 0, "interval_step": 0.2, "interval_max": 0.5, "socket_timeout": 1.0, "socket_connect_timeout": 1.0},
+    task_default_priority=5,
+    broker_transport_options={
+        "max_retries": 1,
+        "interval_start": 0,
+        "interval_step": 0.2,
+        "interval_max": 0.5,
+        "socket_timeout": 1.0,
+        "socket_connect_timeout": 1.0,
+        "priority_steps": [0, 3, 6, 9],
+        "queue_order_strategy": "priority",
+        "sep": ":",
+    },
     result_backend_transport_options={"max_retries": 1, "interval_start": 0, "interval_step": 0.2, "interval_max": 0.5, "socket_timeout": 1.0, "socket_connect_timeout": 1.0},
 )
 
-# Beat schedule — periodic tasks
+# Beat schedule — periodic tasks (priority 9 = lowest so interactive user scans preempt beat work)
 celery_app.conf.beat_schedule = {
     # Data ingestion: every 3 minutes, Mon–Fri 09:15–15:30 IST
     "ingest-market-data": {
         "task": "backend.tasks.market_tasks.ingest_watchlist_stocks",
         "schedule": 180.0,  # every 3 minutes
-        "options": {"expires": 160},
+        "options": {"expires": 160, "priority": 6},
     },
     # Alert evaluation: every 30 seconds
     "evaluate-alerts": {
         "task": "backend.tasks.alert_tasks.evaluate_all_alerts",
         "schedule": 30.0,
-        "options": {"expires": 25},
+        "options": {"expires": 25, "priority": 3},
     },
     # Bulk Market Analysis: every 30 minutes during market hours (off-hours skipped in task when warm)
     "bulk-market-analysis": {
         "task": "backend.tasks.market_tasks.analyze_market_bulk",
         "schedule": 1800.0,  # 30 minutes
-        "options": {"expires": 1700},
+        "options": {"expires": 1700, "priority": 9},
     },
-    # Periodic Sector Screener Pre-Warming: ensures Redis always has fresh high-conviction ML setups
+    # Periodic Sector Screener Pre-Warming: every 30 min (skips if warm or interactive scan active)
     "prewarm-nifty50-screener": {
         "task": "backend.tasks.market_tasks.run_sector_screener_task",
-        "schedule": 900.0,
+        "schedule": 1800.0,
         "kwargs": {"sector": "NIFTY_50", "force_refresh": True},
-        "options": {"expires": 850},
+        "options": {"expires": 1700, "priority": 9},
     },
     # Paper Trading evaluation: every 60 seconds
     "evaluate-paper-trades": {
         "task": "backend.tasks.trading_tasks.evaluate_paper_trades",
         "schedule": 60.0,
-        "options": {"expires": 55},
+        "options": {"expires": 55, "priority": 3},
     },
     # Daily EOD processing: 15:35 IST
     "eod-processing": {

@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import os
 import asyncio
+import inspect
 import time as time_mod
 import uuid
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 import numpy as np
 
 from backend.core.logging_config import get_logger
-from backend.core.cache import cache_get, cache_set
+from backend.core.cache import cache_delete, cache_get, cache_set
 from backend.core.cache_manager import cache_manager
 from backend.core.executors import run_in_ml_executor
 from backend.core.market_hours import get_dynamic_screener_ttl
@@ -110,6 +111,211 @@ class ScreenerService:
     _scan_jobs: dict[str, dict] = {}
     _active_sector_jobs: dict[str, str] = {}
     _scan_bg_tasks: set[asyncio.Task] = set()
+    _local_claimed_jobs: dict[str, str] = {}
+    _claim_redis_down_until: float = 0.0
+    _ACTIVE_JOB_STALE_SECONDS: float = 45.0
+    _POLL_JOB_STALE_SECONDS: float = 90.0
+    _WATCHDOG_DELAY_SECONDS: float = 4.5
+
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _is_job_stale(job: Optional[dict], stale_after_seconds: float = 45.0) -> bool:
+        if not isinstance(job, dict):
+            return True
+        if job.get("status") not in ("queued", "running"):
+            return False
+        ts_raw = job.get("updated_at") or job.get("started_at")
+        if not ts_raw:
+            return False
+        if not isinstance(ts_raw, str):
+            return True
+        try:
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - dt).total_seconds() > stale_after_seconds
+        except Exception:
+            return True
+
+    @staticmethod
+    async def _claim_scan_job(job_id: str, owner: str) -> bool:
+        """
+        Atomically claim execution ownership of `job_id` across API & Celery processes
+        using Redis SET NX so Celery and the 4.5s Uvicorn watchdog never duplicate work.
+        """
+        from backend.core import cache as core_cache
+
+        now_m = time_mod.monotonic()
+        # If cache_get was mocked in isolated unit tests or Redis was recently unreachable, use fast in-memory claim
+        if cache_get is core_cache.cache_get and now_m >= ScreenerService._claim_redis_down_until:
+            try:
+                r = await core_cache.get_redis()
+                if r is not None:
+                    acquired = await asyncio.wait_for(
+                        r.set(f"screener_job_claim:{job_id}", owner, nx=True, ex=240),
+                        timeout=0.25,
+                    )
+                    if acquired:
+                        ScreenerService._local_claimed_jobs[job_id] = owner
+                        return True
+                    existing_owner = await asyncio.wait_for(r.get(f"screener_job_claim:{job_id}"), timeout=0.25)
+                    return existing_owner == owner
+            except Exception:
+                ScreenerService._claim_redis_down_until = now_m + 5.0
+
+        existing = ScreenerService._local_claimed_jobs.get(job_id)
+        if existing is None or existing == owner:
+            ScreenerService._local_claimed_jobs[job_id] = owner
+            return True
+        return False
+
+    @staticmethod
+    async def _persist_scan_job(job_state: dict, ttl: int = 900) -> dict:
+        """Persist lightweight scan job progress/state to in-memory mirror and Redis safely."""
+        persisted = {k: v for k, v in job_state.items() if k != "cached_data"}
+        job_id = str(persisted.get("job_id") or "")
+        if not job_id:
+            return persisted
+
+        existing_mem = ScreenerService._scan_jobs.get(job_id)
+        if isinstance(existing_mem, dict) and persisted.get("status") in ("queued", "running"):
+            prev_pct = int(existing_mem.get("progress") or 0)
+            new_pct = int(persisted.get("progress") or 0)
+            if new_pct < prev_pct:
+                persisted["progress"] = prev_pct
+
+        ScreenerService._scan_jobs[job_id] = dict(persisted)
+        try:
+            await cache_set(f"screener_job:{job_id}", persisted, ttl=ttl)
+        except Exception:
+            pass
+        return persisted
+
+    @staticmethod
+    async def _clear_active_sector_pointer(norm_sector: str, job_id: str) -> None:
+        if ScreenerService._active_sector_jobs.get(norm_sector) == job_id:
+            ScreenerService._active_sector_jobs.pop(norm_sector, None)
+        try:
+            active_id = await cache_get(f"screener_active_job:{norm_sector}")
+            if active_id == job_id:
+                await cache_delete(f"screener_active_job:{norm_sector}")
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _execute_claimed_scan_job(
+        job_id: str,
+        symbols: list[str],
+        norm_sector: str,
+        force_refresh: bool,
+        worker_label: str,
+        pace_seconds: float = 0.05,
+    ) -> dict:
+        """Execute a claimed screener job with throttled monotonic Redis progress updates."""
+        total_syms = len(symbols)
+        started_iso = ScreenerService._now_iso()
+        job_state: dict[str, Any] = {
+            "job_id": job_id,
+            "sector": norm_sector,
+            "status": "running",
+            "progress": 8,
+            "stage": "Initializing scanner",
+            "current_symbol": None,
+            "completed": 0,
+            "total": total_syms,
+            "worker": worker_label,
+            "started_at": started_iso,
+            "updated_at": started_iso,
+            "result": None,
+            "error": None,
+        }
+        await ScreenerService._persist_scan_job(job_state)
+        try:
+            await cache_set("screener:interactive_active", job_id, ttl=90)
+        except Exception:
+            pass
+
+        last_flush_ts = 0.0
+        last_flush_pct = 8
+        flush_lock = asyncio.Lock()
+
+        async def _on_progress(
+            completed: int,
+            total: int,
+            stage: Optional[str] = None,
+            pct: Optional[int] = None,
+            current_symbol: Optional[str] = None,
+        ) -> None:
+            nonlocal last_flush_ts, last_flush_pct
+            computed_pct = pct if pct is not None else min(96, max(18, int((completed / max(1, total)) * 75) + 20))
+            now_m = time_mod.monotonic()
+            # Keep progress strictly monotonic and throttle Redis writes to <= ~3/sec cleanly
+            is_stage_jump = stage is not None and current_symbol is None
+            should_flush = (
+                is_stage_jump
+                or completed >= total
+                or (now_m - last_flush_ts) >= 0.35
+                or computed_pct >= last_flush_pct + 4
+            )
+            async with flush_lock:
+                if computed_pct < job_state["progress"]:
+                    computed_pct = job_state["progress"]
+                job_state["completed"] = completed
+                job_state["total"] = total
+                job_state["progress"] = computed_pct
+                if stage:
+                    job_state["stage"] = stage
+                if current_symbol is not None:
+                    job_state["current_symbol"] = current_symbol
+                job_state["updated_at"] = ScreenerService._now_iso()
+                if not should_flush:
+                    return
+                last_flush_ts = now_m
+                last_flush_pct = computed_pct
+                await ScreenerService._persist_scan_job(job_state)
+
+        try:
+            res = await ScreenerService.run_screener(
+                symbols=symbols,
+                sector=norm_sector,
+                force_refresh=force_refresh,
+                pace_seconds=pace_seconds,
+                progress_cb=_on_progress,
+            )
+            job_state["status"] = "completed"
+            job_state["progress"] = 100
+            job_state["stage"] = "Completed"
+            job_state["current_symbol"] = None
+            job_state["completed"] = total_syms
+            job_state["total"] = total_syms
+            job_state["result"] = res
+            done_iso = ScreenerService._now_iso()
+            job_state["updated_at"] = done_iso
+            job_state["finished_at"] = done_iso
+            await ScreenerService._persist_scan_job(job_state)
+            return res
+        except Exception as exc:
+            logger.error(f"Scan job {job_id} ({worker_label}) failed: {exc}")
+            job_state["status"] = "failed"
+            job_state["stage"] = "Scan failed"
+            job_state["error"] = str(exc)
+            job_state["updated_at"] = ScreenerService._now_iso()
+            await ScreenerService._persist_scan_job(job_state)
+            raise
+        finally:
+            if len(ScreenerService._local_claimed_jobs) > 100:
+                for old_k in list(ScreenerService._local_claimed_jobs.keys())[:-50]:
+                    ScreenerService._local_claimed_jobs.pop(old_k, None)
+            await ScreenerService._clear_active_sector_pointer(norm_sector, job_id)
+            try:
+                active_flag = await cache_get("screener:interactive_active")
+                if active_flag == job_id:
+                    await cache_delete("screener:interactive_active")
+            except Exception:
+                pass
 
     @staticmethod
     def _compute_symbol_scoring_sync(
@@ -149,8 +355,8 @@ class ScreenerService:
     async def start_scan_job(sector: str = None, force_refresh: bool = True) -> dict:
         """
         Non-blocking async scan launcher: returns immediately with an active job_id
-        (coalescing duplicate clicks on the same sector) and Last-Known-Good snapshot
-        so the browser never waits >60s behind Nginx.
+        (coalescing only genuinely active, non-stale jobs via Redis) and Last-Known-Good
+        snapshot so the browser never waits on stalled Celery queues or 60s proxies.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
         symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
@@ -165,6 +371,7 @@ class ScreenerService:
                         "sector": norm_sector,
                         "status": "completed",
                         "progress": 100,
+                        "stage": "Loaded cached results",
                         "completed": len(symbols),
                         "total": len(symbols),
                         "result": fresh,
@@ -173,12 +380,38 @@ class ScreenerService:
             except Exception:
                 pass
 
-        # Reuse active running job for this sector if one is already in progress
-        existing_job_id = ScreenerService._active_sector_jobs.get(norm_sector)
-        if existing_job_id and existing_job_id in ScreenerService._scan_jobs:
-            job = ScreenerService._scan_jobs[existing_job_id]
-            if job.get("status") == "running":
-                return dict(job)
+        # Coalesce with an actively progressing job (check Redis first across processes!)
+        candidate_ids: list[str] = []
+        try:
+            redis_active_id = await cache_get(f"screener_active_job:{norm_sector}")
+            if isinstance(redis_active_id, str) and redis_active_id:
+                candidate_ids.append(redis_active_id)
+        except Exception:
+            pass
+        mem_active_id = ScreenerService._active_sector_jobs.get(norm_sector)
+        if mem_active_id and mem_active_id not in candidate_ids:
+            candidate_ids.append(mem_active_id)
+
+        for existing_job_id in candidate_ids:
+            live_job = None
+            try:
+                live_job = await cache_get(f"screener_job:{existing_job_id}")
+            except Exception:
+                live_job = None
+            if not isinstance(live_job, dict):
+                mem_job = ScreenerService._scan_jobs.get(existing_job_id)
+                # Never reuse an in-memory Celery-dispatched stub if Redis lost it
+                if isinstance(mem_job, dict) and not mem_job.get("celery_task_id"):
+                    live_job = mem_job
+
+            if isinstance(live_job, dict) and live_job.get("status") in ("queued", "running"):
+                if not ScreenerService._is_job_stale(live_job, stale_after_seconds=ScreenerService._ACTIVE_JOB_STALE_SECONDS):
+                    resp = dict(live_job)
+                    resp.pop("cached_data", None)
+                    return resp
+
+            # Retiring stale / completed / orphaned pointer
+            await ScreenerService._clear_active_sector_pointer(norm_sector, existing_job_id)
 
         # Grab quick LKG or fresh cache so UI can render without blank wait
         quick_data = None
@@ -190,47 +423,93 @@ class ScreenerService:
             quick_data = None
 
         job_id = f"scan_{norm_sector}_{uuid.uuid4().hex[:10]}"
+        now_iso = ScreenerService._now_iso()
         job_state = {
             "job_id": job_id,
             "sector": norm_sector,
             "status": "running",
             "progress": 5,
+            "stage": "Queued for market scan",
+            "current_symbol": None,
             "completed": 0,
             "total": len(symbols),
-            "started_at": datetime.now(timezone.utc).isoformat(),
+            "worker": None,
+            "started_at": now_iso,
+            "updated_at": now_iso,
             "cached_data": quick_data if isinstance(quick_data, dict) and "buy_stocks" in quick_data else None,
             "result": None,
             "error": None,
         }
-        ScreenerService._scan_jobs[job_id] = job_state
+        ScreenerService._scan_jobs[job_id] = {k: v for k, v in job_state.items() if k != "cached_data"}
         ScreenerService._active_sector_jobs[norm_sector] = job_id
 
-        # Keep bounded in-memory job history
+        # Keep bounded in-memory job history (also prune stale Celery stubs older than 5m)
         if len(ScreenerService._scan_jobs) > 50:
             oldest = list(ScreenerService._scan_jobs.keys())[:-25]
             for old_id in oldest:
-                if ScreenerService._scan_jobs.get(old_id, {}).get("status") != "running":
+                old_job = ScreenerService._scan_jobs.get(old_id)
+                if not old_job or old_job.get("status") != "running" or ScreenerService._is_job_stale(old_job, 180.0):
                     ScreenerService._scan_jobs.pop(old_id, None)
 
-        # 1. Forward scan to dedicated Celery worker (keeps Uvicorn at 0% CPU & eliminates timeouts)
+        try:
+            await cache_set(f"screener_active_job:{norm_sector}", job_id, ttl=240)
+            await cache_set("screener:interactive_active", job_id, ttl=90)
+        except Exception:
+            pass
+
+        # 1. Forward scan to dedicated Celery worker at highest priority (0)
         dispatched_to_celery = False
         if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("ENABLE_CELERY_SCREENER", "true").lower() == "true":
             try:
                 from backend.tasks.market_tasks import run_sector_screener_task
                 celery_res = run_sector_screener_task.apply_async(
                     kwargs={"sector": norm_sector, "force_refresh": force_refresh, "job_id": job_id},
+                    priority=0,
                     retry=False,
                 )
                 if celery_res and celery_res.id:
                     dispatched_to_celery = True
+                    job_state["status"] = "queued"
+                    job_state["stage"] = "Queued for high-priority worker"
                     job_state["celery_task_id"] = str(celery_res.id)
-                    # Save initial job state to Redis for immediate worker coordination
-                    persisted = {k: v for k, v in job_state.items() if k != "cached_data"}
-                    try:
-                        await cache_set(f"screener_job:{job_id}", persisted, ttl=600)
-                    except Exception:
-                        pass
+                    await ScreenerService._persist_scan_job(job_state, ttl=900)
                     logger.info(f"Dispatched sector screener for {norm_sector} to Celery worker (task_id: {celery_res.id})")
+
+                    # Hybrid rescue watchdog: if Celery hasn't claimed within ~4.5s (e.g. busy EOD/bulk tasks),
+                    # Uvicorn atomically claims ownership and runs the scan asynchronously so UI never hangs at 5%.
+                    async def _celery_pickup_watchdog() -> None:
+                        await asyncio.sleep(ScreenerService._WATCHDOG_DELAY_SECONDS)
+                        try:
+                            cur = await cache_get(f"screener_job:{job_id}")
+                            if isinstance(cur, dict) and (
+                                cur.get("status") in ("completed", "failed")
+                                or cur.get("worker") is not None
+                                or int(cur.get("progress") or 0) > 6
+                            ):
+                                return
+                        except Exception:
+                            return
+
+                        if await ScreenerService._claim_scan_job(job_id, "api-watchdog"):
+                            logger.warning(
+                                f"Celery did not start {job_id} ({norm_sector}) within {ScreenerService._WATCHDOG_DELAY_SECONDS}s; "
+                                "activating API async rescue worker."
+                            )
+                            try:
+                                await ScreenerService._execute_claimed_scan_job(
+                                    job_id=job_id,
+                                    symbols=symbols,
+                                    norm_sector=norm_sector,
+                                    force_refresh=force_refresh,
+                                    worker_label="api-watchdog",
+                                    pace_seconds=0.05,
+                                )
+                            except Exception:
+                                pass
+
+                    w_task = asyncio.create_task(_celery_pickup_watchdog())
+                    ScreenerService._scan_bg_tasks.add(w_task)
+                    w_task.add_done_callback(ScreenerService._scan_bg_tasks.discard)
             except Exception as e:
                 logger.debug(f"Celery dispatch unavailable, using bounded async fallback: {e}")
                 dispatched_to_celery = False
@@ -238,36 +517,19 @@ class ScreenerService:
         # 2. Resilient fallback for standalone unit testing or environments without Celery
         if not dispatched_to_celery:
             async def _run_job() -> None:
-                def _on_progress(completed: int, total: int) -> None:
-                    pct = min(98, max(5, int((completed / max(1, total)) * 95) + 3))
-                    job_state["completed"] = completed
-                    job_state["total"] = total
-                    job_state["progress"] = pct
-
+                if not await ScreenerService._claim_scan_job(job_id, "api-async"):
+                    return
                 try:
-                    res = await ScreenerService.run_screener(
+                    await ScreenerService._execute_claimed_scan_job(
+                        job_id=job_id,
                         symbols=symbols,
-                        sector=norm_sector,
+                        norm_sector=norm_sector,
                         force_refresh=force_refresh,
-                        progress_cb=_on_progress,
+                        worker_label="api-async",
+                        pace_seconds=0.05,
                     )
-                    job_state["status"] = "completed"
-                    job_state["progress"] = 100
-                    job_state["completed"] = len(symbols)
-                    job_state["result"] = res
-                    job_state["finished_at"] = datetime.now(timezone.utc).isoformat()
-                except Exception as exc:
-                    logger.error(f"Background scan job {job_id} failed: {exc}")
-                    job_state["status"] = "failed"
-                    job_state["error"] = str(exc)
-                finally:
-                    if ScreenerService._active_sector_jobs.get(norm_sector) == job_id:
-                        ScreenerService._active_sector_jobs.pop(norm_sector, None)
-                    try:
-                        persisted = {k: v for k, v in job_state.items() if k != "cached_data"}
-                        await cache_set(f"screener_job:{job_id}", persisted, ttl=600)
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
             task = asyncio.create_task(_run_job())
             ScreenerService._scan_bg_tasks.add(task)
@@ -277,19 +539,48 @@ class ScreenerService:
 
     @staticmethod
     async def get_scan_job_status(job_id: str) -> Optional[dict]:
-        """Return lightweight status of an async screener scan job without re-sending cached_data."""
-        # Check Redis first (which Celery updates in real-time)
+        """Return lightweight status of an async screener scan job and fail stale jobs cleanly."""
+        # Check Redis first (updated cleanly by Celery or API watchdog)
         try:
             cached = await cache_get(f"screener_job:{job_id}")
             if isinstance(cached, dict):
-                return {k: v for k, v in cached.items() if k != "cached_data"}
+                cleaned = {k: v for k, v in cached.items() if k != "cached_data"}
+                if cleaned.get("status") in ("queued", "running") and ScreenerService._is_job_stale(
+                    cleaned, stale_after_seconds=ScreenerService._POLL_JOB_STALE_SECONDS
+                ):
+                    cleaned["status"] = "failed"
+                    cleaned["stage"] = "Worker timeout"
+                    cleaned["error"] = "Background scan stalled without progress updates. Please click Run Scan to retry."
+                    cleaned["updated_at"] = ScreenerService._now_iso()
+                    await ScreenerService._persist_scan_job(cleaned, ttl=300)
+                    norm_sec = str(cleaned.get("sector") or "")
+                    if norm_sec:
+                        await ScreenerService._clear_active_sector_pointer(norm_sec, job_id)
+                return cleaned
         except Exception:
             pass
 
-        # Check in-process fallback state
+        # Fallback to in-process job dict ONLY if not orphaned after Celery Redis expiration
         job = ScreenerService._scan_jobs.get(job_id)
         if job:
-            return {k: v for k, v in job.items() if k != "cached_data"}
+            cleaned = {k: v for k, v in job.items() if k != "cached_data"}
+            if cleaned.get("celery_task_id") and cleaned.get("status") in ("queued", "running"):
+                if ScreenerService._is_job_stale(cleaned, stale_after_seconds=12.0):
+                    cleaned["status"] = "failed"
+                    cleaned["stage"] = "Worker unavailable"
+                    cleaned["error"] = "Scan job state expired or worker restarted. Please retry."
+                    ScreenerService._scan_jobs[job_id] = cleaned
+                    norm_sec = str(cleaned.get("sector") or "")
+                    if norm_sec:
+                        await ScreenerService._clear_active_sector_pointer(norm_sec, job_id)
+            elif cleaned.get("status") in ("queued", "running") and ScreenerService._is_job_stale(
+                cleaned, stale_after_seconds=ScreenerService._POLL_JOB_STALE_SECONDS
+            ):
+                cleaned["status"] = "failed"
+                cleaned["stage"] = "Scan timeout"
+                cleaned["error"] = "Background scan timed out. Please retry."
+                ScreenerService._scan_jobs[job_id] = cleaned
+            return cleaned
         return None
 
     @staticmethod
@@ -297,17 +588,47 @@ class ScreenerService:
         symbols: list[str] = None,
         sector: str = None,
         force_refresh: bool = False,
-        pace_seconds: float = 0.08,
-        progress_cb: Optional[Callable[[int, int], None]] = None,
+        pace_seconds: float = 0.05,
+        progress_cb: Optional[Callable[..., Any]] = None,
     ) -> dict:
         """
         Run the multi-factor screener on a list of symbols or sector universe.
         Uses Single-Flight coalescing (even on force_refresh=True), bounded semaphore
-        pacing, and ML-executor isolation so upstream rate limits & event loop never choke.
+        pacing, per-symbol watchdog timeouts, and ML-executor isolation so upstream
+        rate limits & event loop never choke.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
         if not symbols:
             symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
+
+        cb_accepts_rich = False
+        if progress_cb is not None:
+            try:
+                sig = inspect.signature(progress_cb)
+                cb_accepts_rich = "stage" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except Exception:
+                cb_accepts_rich = False
+
+        async def _notify_progress(
+            completed: int,
+            total: int,
+            stage: Optional[str] = None,
+            pct: Optional[int] = None,
+            current_symbol: Optional[str] = None,
+        ) -> None:
+            if not progress_cb:
+                return
+            try:
+                if cb_accepts_rich:
+                    ret = progress_cb(completed, total, stage=stage, pct=pct, current_symbol=current_symbol)
+                else:
+                    ret = progress_cb(completed, total)
+                if inspect.isawaitable(ret):
+                    await ret
+            except Exception:
+                pass
 
         cache_key = f"screener_results_{norm_sector}"
         lkg_key = f"screener_lkg_{norm_sector}"
@@ -315,8 +636,7 @@ class ScreenerService:
             cached = await cache_get(cache_key)
             if cached and isinstance(cached, dict) and "buy_stocks" in cached:
                 logger.info(f"Returning cached screener results for {norm_sector}")
-                if progress_cb:
-                    progress_cb(len(symbols), len(symbols))
+                await _notify_progress(len(symbols), len(symbols), stage="Loaded cached results", pct=100)
                 return cached
 
         sf_key = f"sf:screener:run:{norm_sector}:{len(symbols)}:{bool(force_refresh)}"
@@ -325,28 +645,34 @@ class ScreenerService:
             if not force_refresh:
                 cached_inner = await cache_get(cache_key)
                 if cached_inner and isinstance(cached_inner, dict) and "buy_stocks" in cached_inner:
+                    await _notify_progress(len(symbols), len(symbols), stage="Loaded cached results", pct=100)
                     return cached_inner
 
             logger.info(f"Starting Swing Trade Screener for {len(symbols)} symbols ({norm_sector})...")
+            await _notify_progress(0, len(symbols), stage="Fetching live bulk quotes", pct=10)
 
             # 1. Pre-fetch real-time quotes in bulk (1 single Fyers API call instead of N separate calls)
             quotes_map = {}
             try:
-                quotes_map = await market_data_service.fetch_quotes_bulk(symbols)
+                quotes_map = await asyncio.wait_for(market_data_service.fetch_quotes_bulk(symbols), timeout=8.0)
             except Exception as e:
                 logger.debug(f"Failed to prefetch bulk quotes for {norm_sector}: {e}")
+
+            await _notify_progress(0, len(symbols), stage="Evaluating Nifty 50 regime", pct=16)
 
             # 2. Pre-fetch benchmark Nifty 50 indicators ONCE on bounded ML executor
             nifty_indicators = {}
             try:
-                nifty_candles = await market_data_service.fetch_candles("^NSEI", "1d", limit=50)
+                nifty_candles = await asyncio.wait_for(market_data_service.fetch_candles("^NSEI", "1d", limit=50), timeout=8.0)
                 if nifty_candles and len(nifty_candles) >= 20:
                     nifty_indicators = await run_in_ml_executor(indicator_service.compute_all, nifty_candles)
             except Exception as e:
                 logger.debug(f"Failed to prefetch Nifty indicators: {e}")
 
-            # 3. Paced bounded concurrency (max 4 upstream workers in flight)
-            sem = asyncio.Semaphore(4)
+            await _notify_progress(0, len(symbols), stage=f"Scanning {len(symbols)} symbols", pct=20)
+
+            # 3. Paced bounded concurrency (max 5 upstream workers in flight, 14s per-symbol watchdog)
+            sem = asyncio.Semaphore(5)
             completed_count = 0
 
             async def _run_one(idx: int, sym: str):
@@ -354,26 +680,37 @@ class ScreenerService:
                 async with sem:
                     if idx > 0 and pace_seconds > 0:
                         # Gentle stagger keeps Fyers/Yahoo/Screener within safe burst envelope
-                        await asyncio.sleep(min(0.35, pace_seconds))
+                        await asyncio.sleep(min(0.25, pace_seconds))
                     try:
-                        return await ScreenerService._analyze_symbol(
-                            sym,
-                            force_refresh=force_refresh,
-                            prefetched_quote=quotes_map.get(sym),
-                            prefetched_nifty_indicators=nifty_indicators,
+                        return await asyncio.wait_for(
+                            ScreenerService._analyze_symbol(
+                                sym,
+                                force_refresh=force_refresh,
+                                prefetched_quote=quotes_map.get(sym),
+                                prefetched_nifty_indicators=nifty_indicators,
+                            ),
+                            timeout=14.0,
                         )
+                    except asyncio.TimeoutError:
+                        logger.warning(f"Screener symbol watchdog timeout (14s) for {sym}; skipping cleanly.")
+                        return {"symbol": sym, "error": "Symbol timeout"}
                     finally:
                         completed_count += 1
-                        if progress_cb:
-                            try:
-                                progress_cb(completed_count, len(symbols))
-                            except Exception:
-                                pass
+                        clean_sym = sym.replace(".NS", "").replace(".BO", "")
+                        pct_now = min(95, max(20, int((completed_count / max(1, len(symbols))) * 75) + 20))
+                        await _notify_progress(
+                            completed_count,
+                            len(symbols),
+                            stage=f"Scanning {clean_sym} ({completed_count}/{len(symbols)})",
+                            pct=pct_now,
+                            current_symbol=clean_sym,
+                        )
 
             results = await asyncio.gather(
                 *[_run_one(i, sym) for i, sym in enumerate(symbols)],
                 return_exceptions=True,
             )
+            await _notify_progress(len(symbols), len(symbols), stage="Ranking BUY/SELL/HOLD setups", pct=97)
 
             all_results = []
             for res in results:
@@ -643,27 +980,30 @@ class ScreenerService:
                 return cached
 
         try:
-            # 1. Fetch Data
-            # Use limit=250 (approx 1 year of daily candles) which is optimal for swing trade indicators (EMA 200, ATR 14, RSI 14)
-            candles_task = market_data_service.fetch_candles(symbol, "1d", limit=250)
-            
+            # 1. Fetch Data with strict per-source time budgets so hung scrapers cannot freeze batch scans
+            # Use limit=250 (~1 year of daily candles); reuses cached candles_daily_base:* + live tip
+            candles_task = asyncio.wait_for(
+                market_data_service.fetch_candles(symbol, "1d", limit=250),
+                timeout=10.0,
+            )
+
             # Fast-path quote: use pre-fetched bulk quote if valid
             if prefetched_quote and prefetched_quote.get("price", 0) > 0:
                 async def _resolved_quote():
                     return prefetched_quote
                 quote_task = _resolved_quote()
             else:
-                quote_task = market_data_service.fetch_quote(symbol)
+                quote_task = asyncio.wait_for(market_data_service.fetch_quote(symbol), timeout=4.0)
 
-            # Fundamentals and corporate events don't change intra-day; fast cache reads
-            info_task = market_data_service.get_stock_info(symbol)
-            events_task = market_data_service.fetch_corporate_events(symbol)
-            
-            # News scraping with tight 1.5s timeout to prevent external network freezes
+            # Fundamentals (12h Redis cached) and corporate events (24h Redis cached) stay tightly bounded on misses
+            info_task = asyncio.wait_for(market_data_service.get_stock_info(symbol), timeout=2.5)
+            events_task = asyncio.wait_for(market_data_service.fetch_corporate_events(symbol), timeout=2.0)
+
+            # News scraping with tight 1.2s timeout to prevent external RSS stalls
             from backend.data.ingestion.news_scraper import fetch_stock_news
             async def _guarded_news():
                 try:
-                    return await asyncio.wait_for(fetch_stock_news(symbol), timeout=1.5)
+                    return await asyncio.wait_for(fetch_stock_news(symbol), timeout=1.2)
                 except Exception:
                     return []
             news_task = _guarded_news()

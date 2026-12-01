@@ -482,3 +482,150 @@ async def test_get_scan_job_status_omits_cached_data_and_fast_auth_skips_db_on_h
         assert resp.json()["email"] == "fast@example.com"
     finally:
         _AUTH_USER_CACHE.pop(uid, None)
+
+
+@pytest.mark.asyncio
+async def test_screener_stale_5pct_job_evicted_and_watchdog_rescues_progress():
+    """
+    1. start_scan_job must evict stale >45s active jobs stuck at 5% instead of returning the dead job_id.
+    2. get_scan_job_status must mark stale >90s stuck jobs as 'failed' cleanly.
+    3. When Celery does not claim a dispatched job within the watchdog window, Uvicorn watchdog claims and finishes it,
+       while duplicate Celery execution skips cleanly via claim lock.
+    """
+    from datetime import timedelta
+    from backend.tasks import market_tasks
+
+    ScreenerService._scan_jobs.clear()
+    ScreenerService._active_sector_jobs.clear()
+    ScreenerService._local_claimed_jobs.clear()
+
+    mem_redis: dict[str, object] = {}
+
+    async def fake_get(k: str):
+        return mem_redis.get(k)
+
+    async def fake_set(k: str, v: object, ttl: int = 60):
+        mem_redis[k] = v
+
+    async def fake_del(k: str):
+        mem_redis.pop(k, None)
+
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
+    stale_job_id = "scan_IT_stale001"
+    mem_redis["screener_active_job:IT"] = stale_job_id
+    mem_redis[f"screener_job:{stale_job_id}"] = {
+        "job_id": stale_job_id,
+        "sector": "IT",
+        "status": "running",
+        "progress": 5,
+        "started_at": stale_ts,
+        "updated_at": stale_ts,
+    }
+
+    with patch("backend.services.screener.cache_get", side_effect=fake_get), \
+         patch("backend.services.screener.cache_set", side_effect=fake_set), \
+         patch("backend.services.screener.cache_delete", side_effect=fake_del):
+
+        # 1. Polling a >90s stale job must transition it cleanly to failed (never hang at 5%)
+        stalled = await ScreenerService.get_scan_job_status(stale_job_id)
+        assert stalled is not None
+        assert stalled["status"] == "failed"
+
+        # 2. Re-seed stale active pointer -> start_scan_job must NOT return stale_job_id
+        mem_redis["screener_active_job:IT"] = stale_job_id
+        mem_redis[f"screener_job:{stale_job_id}"] = {
+            "job_id": stale_job_id,
+            "sector": "IT",
+            "status": "running",
+            "progress": 5,
+            "started_at": stale_ts,
+            "updated_at": stale_ts,
+        }
+
+        async def fast_fake_run(*, symbols=None, sector=None, force_refresh=False, pace_seconds=0.05, progress_cb=None):
+            if progress_cb:
+                await progress_cb(0, len(symbols or []), stage="Fetching live bulk quotes", pct=10)
+                await progress_cb(1, len(symbols or []), stage="Scanning TCS (1/8)", pct=30, current_symbol="TCS")
+            return {
+                "timestamp": ScreenerService._now_iso(),
+                "sector": sector,
+                "total_scanned": len(symbols or []),
+                "stocks_scanned": len(symbols or []),
+                "setups_found": 0,
+                "summary": {},
+                "buy_stocks": [],
+                "sell_stocks": [],
+                "hold_stocks": [],
+                "top_setups": [],
+                "all_results": [],
+            }
+
+        import os
+        with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}), \
+             patch.object(ScreenerService, "_WATCHDOG_DELAY_SECONDS", 0.05), \
+             patch.object(ScreenerService, "run_screener", side_effect=fast_fake_run) as mock_run, \
+             patch("backend.tasks.market_tasks.run_sector_screener_task.apply_async") as mock_apply:
+            mock_apply.return_value = MagicMock(id="celery-stalled-slot-1")
+            launched = await ScreenerService.start_scan_job(sector="IT", force_refresh=True)
+
+            assert launched["job_id"] != stale_job_id
+            assert mock_apply.call_args.kwargs.get("priority") == 0
+
+            # Allow watchdog (0.05s) to rescue the unclaimed Celery job
+            for _ in range(30):
+                await asyncio.sleep(0.03)
+                cur = await ScreenerService.get_scan_job_status(launched["job_id"])
+                if cur and cur.get("status") == "completed":
+                    break
+
+            final = await ScreenerService.get_scan_job_status(launched["job_id"])
+            assert final is not None
+            assert final["status"] == "completed"
+            assert final["progress"] == 100
+            assert final["worker"] == "api-watchdog"
+            assert mock_run.call_count == 1
+
+            # If Celery eventually wakes up for the same job_id, claim lock must prevent duplicate scan
+            with patch("backend.core.cache.cache_get", side_effect=fake_get):
+                await market_tasks._run_sector_screener_async(sector="IT", force_refresh=True, job_id=launched["job_id"])
+            assert mock_run.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_screener_granular_progress_milestones_and_symbol_timeout_resilience():
+    """run_screener must emit 10% -> 16% -> 20%..95% -> 97% milestones and survive hung symbols."""
+    seen_pcts: list[int] = []
+    seen_stages: list[str] = []
+
+    async def track_progress(completed: int, total: int, stage: str = None, pct: int = None, current_symbol: str = None):
+        if pct is not None:
+            seen_pcts.append(pct)
+        if stage:
+            seen_stages.append(stage)
+
+    async def mock_analyze(sym, **kwargs):
+        if sym == "TCS.NS":
+            return {"symbol": sym, "action": "BUY", "total_score": 84.0}
+        return {"symbol": sym, "action": "HOLD", "total_score": 55.0}
+
+    with patch("backend.services.screener.cache_get", new_callable=AsyncMock, return_value=None), \
+         patch("backend.services.screener.cache_set", new_callable=AsyncMock), \
+         patch("backend.services.market_data.market_data_service.fetch_quotes_bulk", new_callable=AsyncMock, return_value={}), \
+         patch("backend.services.market_data.market_data_service.fetch_candles", new_callable=AsyncMock, return_value=[]), \
+         patch.object(ScreenerService, "_analyze_symbol", side_effect=mock_analyze):
+        res = await ScreenerService.run_screener(
+            symbols=["TCS.NS", "INFY.NS", "WIPRO.NS"],
+            sector="IT",
+            force_refresh=True,
+            pace_seconds=0.0,
+            progress_cb=track_progress,
+        )
+
+    assert res["total_scanned"] == 3
+    assert len(res["all_results"]) == 3
+    assert 10 in seen_pcts
+    assert 16 in seen_pcts
+    assert 20 in seen_pcts
+    assert 97 in seen_pcts
+    assert any("Fetching live bulk quotes" in s for s in seen_stages)
+    assert any("Ranking" in s for s in seen_stages)

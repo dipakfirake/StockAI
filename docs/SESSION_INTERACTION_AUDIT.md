@@ -6187,3 +6187,24 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Live server `https://stockai-live.duckdns.org` untouched; user must pull latest commit, rebuild `frontend`, and recreate `frontend` + `backend`, `celery_worker`, `celery_beat`, `flower`.
 - **Next Safe Step:**
   - Commit & push locally (`git push origin main`), then execute manual live-server deploy (`git pull origin main`, `docker compose build frontend`, `docker compose up -d --no-build --force-recreate frontend backend celery_worker celery_beat flower`).
+
+---
+
+### Session Entry 116
+- **Timestamp:** 2026-12-01 15:46 IST
+- **User Prompt:** `"Scanning 5% why this 5 % not increasing many times i want to wait for long time why , this is in swing screener component it takes too much time and i dont know whether it updates or not. check once and go for it with knowing all apis limits and all before going further and for now do one thing that for every prompt i will fire check for this means add to rules before firing every prompt that our syste limits means api limits of fyers and all of current free plan and other groq limits and like that for i dont want every timr to tell that go for limits and all like that and stay in limits and can make better advamced strategy system like that ."`
+- **Root Causes & Fixes Implemented:**
+  - **Always-On System & Free-Tier API Limits Rule ([.agents/rules/api-and-infra-limits.md](file:///d:/Stock%20Prediction%20System/.agents/rules/api-and-infra-limits.md), [AGENTS.md](file:///d:/Stock%20Prediction%20System/AGENTS.md), [GEMINI.md](file:///d:/Stock%20Prediction%20System/GEMINI.md), [CLAUDE.md](file:///d:/Stock%20Prediction%20System/CLAUDE.md), [.agents/rules/universal-agent-rules.md](file:///d:/Stock%20Prediction%20System/.agents/rules/universal-agent-rules.md)):** Codified hard & safe budgets for Fyers API v3 Standard/Free (`<= 4/s`, `<= 40/min`, `<= 3,500/day`, `<= 50` quotes/call, `<= 80` WS symbols), Groq Free Tier (`llama-3.3-70b-versatile` & `llama-3.1-8b-instant` RPM/RPD/TPM/TPD, zero LLM in batch loops), Yahoo/Screener.in/News caches & timeouts, Oracle Cloud low-OCPU VM executors/Celery concurrency, Postgres/Neon pool, Redis payload discipline, and Nginx timeouts (`trigger: always_on`).
+  - **Swing Screener `"Scanning 5%"` Freeze & Slowness ([screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py), [market_tasks.py](file:///d:/Stock%20Prediction%20System/backend/tasks/market_tasks.py), [celery_app.py](file:///d:/Stock%20Prediction%20System/backend/celery_app.py), [SwingScreenerPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/SwingScreenerPage.tsx), [test_screener_storm_and_starvation.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_screener_storm_and_starvation.py)):**
+    1. Unified Redis active sector pointer (`screener_active_job:{sector}`) & job status (`screener_job:{job_id}`) with `45s` stale eviction and `90s` stalled timeout detection across Uvicorn and Celery.
+    2. Added Redis broker task priority lanes (`priority=0` user scans, `priority=9` Beat prewarm/bulk, `prewarm-nifty50-screener` interval `1800s`), Beat yield flag `screener:interactive_active`, and a `4.5s` Uvicorn hybrid watchdog backed by atomic Redis `SET NX` `screener_job_claim:{job_id}` (plus early Celery completion guard).
+    3. Added granular ordered progress milestones (`5% -> 10% -> 16% -> 20%..95% -> 97% -> 100%`), throttled monotonic Redis persistence, `Semaphore(5)`, `14s` per-symbol watchdog, and tight source timeouts (`10s` candles / `2.5s` info / `2.0s` events / `1.2s` news).
+    4. Added live progress strip in `SwingScreenerPage.tsx` showing stage label, `completed/total` symbol counter, progress bar, elapsed seconds, `1s -> 1.5s` polling, and `65s` stall-rescue handling.
+- **Verification Evidence:**
+  - `py_compile` + Celery/Kombu transport check (`celery 5.3.6`, `kombu 5.6.2`): **exit code 0**.
+  - `pytest` across 6 backend suites (31 tests including 2 new regression tests in `test_screener_storm_and_starvation.py`): **31 passed, 0 failed in `60.86s`**.
+  - Frontend: `npm --prefix frontend run lint` **0 errors/warnings**, `vitest --run` **31 passed (`7.25s`)**, `tsc && vite build` **2,003 modules built (`14.48s`)**.
+- **Running Services/State:**
+  - Local Docker Desktop daemon not running during this session; browser UI check pending local Docker start. Live Oracle server untouched.
+- **Next Safe Step:**
+  - Commit & push locally, then execute on Oracle Cloud: `cd /home/opc/StockAI && git pull origin main && docker compose build frontend && docker compose up -d --no-build --force-recreate frontend && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower && docker compose ps`.

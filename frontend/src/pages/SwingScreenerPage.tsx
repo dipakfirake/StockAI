@@ -115,6 +115,7 @@ export default function SwingScreenerPage() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [scanProgress, setScanProgress] = useState<number | null>(null)
+  const [scanMeta, setScanMeta] = useState<{ stage?: string; completed?: number; total?: number; elapsedSec?: number }>({})
   const scanGenerationRef = useRef(0)
   const [syncingAudit, setSyncingAudit] = useState(false)
   const [tradingSymbol, setTradingSymbol] = useState<string | null>(null)
@@ -238,6 +239,8 @@ export default function SwingScreenerPage() {
     if (forceRefresh) setRefreshing(true)
     else setLoading(true)
     setScanProgress(null)
+    setScanMeta({})
+    const scanStartedAt = Date.now()
 
     try {
       const startRes = await marketApi.startScreenerScan(sector, forceRefresh)
@@ -247,6 +250,7 @@ export default function SwingScreenerPage() {
       if (initialJob?.status === 'completed' && initialJob?.result) {
         setData(initialJob.result)
         setScanProgress(null)
+        setScanMeta({})
         if (forceRefresh) toast.success('Market scan updated successfully')
         return
       }
@@ -256,7 +260,14 @@ export default function SwingScreenerPage() {
         setData(initialJob.cached_data)
         setLoading(false)
       }
-      setScanProgress(typeof initialJob?.progress === 'number' ? initialJob.progress : 5)
+      const initPct = typeof initialJob?.progress === 'number' ? initialJob.progress : 5
+      setScanProgress(initPct)
+      setScanMeta({
+        stage: initialJob?.stage || 'Queued for market scan',
+        completed: initialJob?.completed ?? 0,
+        total: initialJob?.total ?? 0,
+        elapsedSec: 0,
+      })
 
       const jobId = initialJob?.job_id
       if (!jobId) {
@@ -267,11 +278,18 @@ export default function SwingScreenerPage() {
         return
       }
 
-      // Poll lightweight status endpoint every 2s (max ~180s) with transient error tolerance
+      // Poll lightweight status endpoint smoothly (1s initially, 1.5s thereafter; max ~180s)
       let consecutiveErrors = 0
-      for (let attempt = 0; attempt < 90; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 2000))
+      let lastPct = initPct
+      let lastChangedAt = Date.now()
+
+      for (let attempt = 0; attempt < 120; attempt++) {
+        const waitMs = attempt < 10 ? 1000 : 1500
+        await new Promise((resolve) => setTimeout(resolve, waitMs))
         if (scanGenerationRef.current !== gen) return
+
+        const elapsedSec = Math.max(1, Math.round((Date.now() - scanStartedAt) / 1000))
+        setScanMeta((prev) => ({ ...prev, elapsedSec }))
 
         let pollRes: any = null
         try {
@@ -279,7 +297,7 @@ export default function SwingScreenerPage() {
           consecutiveErrors = 0
         } catch (pollErr: any) {
           consecutiveErrors++
-          if (consecutiveErrors >= 3) {
+          if (consecutiveErrors >= 4) {
             throw pollErr
           }
           continue
@@ -289,16 +307,32 @@ export default function SwingScreenerPage() {
         const job = pollRes?.data
 
         if (typeof job?.progress === 'number') {
-          setScanProgress(job.progress)
+          if (job.progress !== lastPct) {
+            lastPct = job.progress
+            lastChangedAt = Date.now()
+          }
+          setScanProgress((prev) => (prev === null ? job.progress : Math.max(prev, job.progress)))
         }
+        setScanMeta({
+          stage: job?.stage || (job?.progress && job.progress > 15 ? 'Analyzing stocks' : 'Waiting for worker'),
+          completed: typeof job?.completed === 'number' ? job.completed : undefined,
+          total: typeof job?.total === 'number' ? job.total : undefined,
+          elapsedSec,
+        })
+
         if (job?.status === 'completed' && job?.result) {
           setData(job.result)
           setScanProgress(null)
+          setScanMeta({})
           if (forceRefresh) toast.success('Market scan updated successfully')
           return
         }
         if (job?.status === 'failed') {
           throw new Error(job.error || 'Background scan failed')
+        }
+        // Detect stalled progress (>65s with no movement) so UI never freezes indefinitely at 5%
+        if (Date.now() - lastChangedAt > 65000) {
+          throw new Error('Scan stalled without worker progress. Please click Run Scan to retry.')
         }
       }
 
@@ -325,6 +359,7 @@ export default function SwingScreenerPage() {
         setLoading(false)
         setRefreshing(false)
         setScanProgress(null)
+        setScanMeta({})
       }
     }
   }
@@ -467,6 +502,47 @@ export default function SwingScreenerPage() {
           </button>
         </div>
       </div>
+
+      {/* Live Scan Progress Strip (shows real-time worker stage, stock counter & elapsed timer) */}
+      {scanProgress !== null && (
+        <div
+          className="card"
+          role="status"
+          aria-live="polite"
+          style={{
+            marginBottom: 12,
+            padding: '10px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            borderColor: 'rgba(59, 130, 246, 0.35)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 12 }}>
+            <span style={{ color: 'var(--color-text-primary)', fontWeight: 600 }}>
+              {scanMeta.stage || 'Scanning sector'}
+            </span>
+            <span className="mono" style={{ color: 'var(--color-text-secondary)' }}>
+              {typeof scanMeta.total === 'number' && scanMeta.total > 0
+                ? `${scanMeta.completed ?? 0}/${scanMeta.total} symbols · `
+                : ''}
+              {scanProgress}%
+              {typeof scanMeta.elapsedSec === 'number' && scanMeta.elapsedSec > 0 ? ` · ${scanMeta.elapsedSec}s` : ''}
+            </span>
+          </div>
+          <div style={{ width: '100%', height: 5, borderRadius: 999, background: 'var(--color-bg-secondary)', overflow: 'hidden' }}>
+            <div
+              style={{
+                width: `${Math.max(5, Math.min(100, scanProgress))}%`,
+                height: '100%',
+                background: 'var(--color-accent-blue)',
+                borderRadius: 999,
+                transition: 'width 250ms ease',
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Active Audit Cycle Summary Bar */}
       {cycleData && (

@@ -4,7 +4,7 @@ trigger: always_on
 
 # Universal workspace rules
 
-This workspace uses `AGENTS.md` as its canonical cross-tool agent policy. Read and obey it completely before using tools or editing files.
+This workspace uses `AGENTS.md` and `.agents/rules/api-and-infra-limits.md` as its canonical cross-tool agent policies. Read and obey both completely before using tools, proposing strategies, or editing files — always verify Fyers v3, Groq free-tier, scraper, Oracle Cloud VM, Postgres/Neon, and Redis limits on every prompt.
 
 Before every implementation or debugging task, read `docs/AI_HANDOFF.md`, `docs/SESSION_INTERACTION_AUDIT.md`, `docs/ENTERPRISE_MODULES_AND_ROLES_MATRIX.md`, `docs/CYBERSECURITY_AUDIT_AND_DEFENSES.md`, `docs/SYSTEM_DESIGN_ARCHITECTURE.md`, inspect the current working tree, and verify the relevant service/test state. Analyze `docs/SESSION_INTERACTION_AUDIT.md` before responding to eliminate hallucinations. Update the handoff and session audit before ending work.
 
