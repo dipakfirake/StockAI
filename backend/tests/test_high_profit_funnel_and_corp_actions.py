@@ -1,0 +1,413 @@
+from __future__ import annotations
+
+import contextlib
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import openpyxl
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.core.database import Base
+from backend.data.ingestion import bhavcopy_service as bhav_mod
+from backend.data.ingestion.bhavcopy_service import BhavcopyService
+from backend.models.candle import Candle
+from backend.models.stock import Stock
+from backend.models.swing_audit import SwingTradeAudit, SwingTradeAuditCycle
+from backend.services.ai_engine import ai_engine_service
+from backend.services.corporate_actions_service import (
+    classify_corporate_event_text,
+    corporate_actions_service,
+)
+from backend.services.market_data import MarketDataService
+from backend.services.ml.feature_engineering import engineer_features
+from backend.services.screener import ScreenerService
+from backend.services.swing_audit_service import SwingAuditService, add_trading_days
+
+
+class _SyncToAsyncSessionBridge:
+    def __init__(self, session: Session):
+        self._s = session
+
+    def get_bind(self):
+        return self._s.get_bind()
+
+    def add(self, obj):
+        self._s.add(obj)
+
+    def add_all(self, objs):
+        self._s.add_all(objs)
+
+    async def execute(self, stmt, params=None):
+        if params is not None:
+            return self._s.execute(stmt, params)
+        return self._s.execute(stmt)
+
+    async def commit(self):
+        self._s.commit()
+
+    async def rollback(self):
+        self._s.rollback()
+
+
+def test_corporate_event_classification_bonus_split_demerger_rights():
+    bonus = classify_corporate_event_text("Tech Mahindra Ltd declares Bonus Issue in the ratio 1:1", ex_date="2026-12-01")
+    assert bonus is not None
+    assert bonus["event_type"] == "BONUS"
+    assert pytest.approx(bonus["factor"], rel=1e-4) == 0.5
+
+    split = classify_corporate_event_text("Stock Split from Rs 10/- to Rs 2/- per share", ex_date="2026-11-20")
+    assert split is not None
+    assert split["event_type"] == "SPLIT"
+    assert pytest.approx(split["factor"], rel=1e-4) == 0.2
+
+    demerger = classify_corporate_event_text("Vedanta Limited vertical Demerger scheme receives NCLT nod")
+    assert demerger is not None
+    assert demerger["event_type"] == "DEMERGER"
+
+    merger = classify_corporate_event_text("Board approves Amalgamation & Merger of subsidiary")
+    assert merger is not None
+    assert merger["event_type"] == "MERGER"
+
+    rights = classify_corporate_event_text("Company fixes record date for 1:4 Rights Issue")
+    assert rights is not None
+    assert rights["event_type"] == "RIGHTS_ISSUE"
+
+
+def test_techm_bonus_and_vedanta_demerger_ml_dl_continuity():
+    base_dt = date(2026, 7, 1)
+    techm_bars = []
+    p = 1350.0
+    for i in range(118):
+        d = base_dt + timedelta(days=i)
+        p += 2.5
+        techm_bars.append({
+            "timestamp": datetime(d.year, d.month, d.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+            "open": round(p * 0.995, 2),
+            "high": round(p * 1.01, 2),
+            "low": round(p * 0.99, 2),
+            "close": round(p, 2),
+            "volume": 1_000_000,
+        })
+    # Day 119: 1:1 Ex-Bonus (-50% overnight price adjustment in market, +3% post-bonus gain)
+    ex_d = base_dt + timedelta(days=118)
+    post_p = round(p * 0.5 * 1.03, 2)
+    techm_bars.append({
+        "timestamp": datetime(ex_d.year, ex_d.month, ex_d.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+        "open": round(p * 0.5, 2),
+        "high": round(post_p * 1.01, 2),
+        "low": round(p * 0.495, 2),
+        "close": post_p,
+        "volume": 2_200_000,
+    })
+
+    # 1. Verify Feature Engineering automatically normalizes bonus drop before ML/DL training/scoring
+    df = pd.DataFrame([
+        {
+            "Date": datetime.fromisoformat(b["timestamp"]),
+            "Open": b["open"],
+            "High": b["high"],
+            "Low": b["low"],
+            "Close": b["close"],
+            "Volume": b["volume"],
+        }
+        for b in techm_bars
+    ])
+    feats = engineer_features(df)
+    assert float(feats["price_return_20d"].iloc[-1]) > 0.0
+    assert float(feats["rsi_14"].iloc[-1]) > 50.0
+
+    # 2. Verify live synchronize_candle_tip normalizes pre-bonus history on ex-bonus morning
+    pre_bonus_only = techm_bars[:-1]
+    ex_quote = {
+        "symbol": "TECHM.NS",
+        "price": post_p,
+        "previous_close": round(p * 0.5, 2),
+        "high": round(post_p * 1.01, 2),
+        "low": round(p * 0.495, 2),
+        "open": round(p * 0.5, 2),
+        "volume": 2_200_000,
+    }
+    synced = MarketDataService.synchronize_candle_tip(pre_bonus_only, ex_quote)
+    # Previous bar (~1645) should now be ~822.5 (0.50x normalized), not unadjusted ~1645!
+    assert synced[-1]["close"] < 900.0
+    assert synced[-1]["volume"] >= 1_800_000
+
+    # 3. Verify AI engine (LightGBM + BiLSTM + Transformer) gives matching probabilities
+    # on 1:1 Ex-Bonus (-50%) candles vs an equivalent bonus-free continuous trajectory.
+    from backend.services.indicators import indicator_service
+    adj_techm, adj_meta = corporate_actions_service.adjust_candles_for_corporate_actions(techm_bars, symbol="TECHM.NS")
+    assert adj_meta["adjusted"] is True
+    ind_bonus = indicator_service.compute_all(adj_techm)
+
+    ideal_continuous = [dict(b) for b in techm_bars[:-1]] + [{
+        **techm_bars[-1],
+        "open": round(p, 2),
+        "high": round(post_p * 2.0 * 1.01, 2),
+        "low": round(p * 0.99, 2),
+        "close": round(post_p * 2.0, 2),
+        "volume": 1_100_000,
+    }]
+    ind_ideal = indicator_service.compute_all(ideal_continuous)
+
+    ai_bonus = ai_engine_service.score(indicators=ind_bonus, symbol="TECHM.NS", candles=techm_bars, compute_shap=False)
+    ai_ideal = ai_engine_service.score(indicators=ind_ideal, symbol="TECHM.NS", candles=ideal_continuous, compute_shap=False)
+    assert ai_bonus.get("corporate_action_adjusted") is True
+    assert pytest.approx(ai_bonus["probabilities"]["buy"], abs=0.03) == ai_ideal["probabilities"]["buy"]
+    assert pytest.approx(ai_bonus["probabilities"]["sell"], abs=0.03) == ai_ideal["probabilities"]["sell"]
+    assert ind_bonus["price_return_20d"] > 0.0
+
+    # 4. Verify Vedanta Demerger step (-32% spin-off value) normalizes when corroborated by Demerger event
+    vedl_bars = []
+    vp = 450.0
+    for i in range(60):
+        d = base_dt + timedelta(days=i)
+        vp += 0.5
+        vedl_bars.append({
+            "timestamp": datetime(d.year, d.month, d.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+            "open": vp * 0.995,
+            "high": vp * 1.01,
+            "low": vp * 0.99,
+            "close": vp,
+            "volume": 800_000,
+        })
+    dem_dt = base_dt + timedelta(days=60)
+    vedl_bars.append({
+        "timestamp": datetime(dem_dt.year, dem_dt.month, dem_dt.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+        "open": vp * 0.68,
+        "high": vp * 0.70,
+        "low": vp * 0.67,
+        "close": vp * 0.69,
+        "volume": 1_500_000,
+    })
+    corp_ev = {
+        "splits": [],
+        "restructuring_events": [
+            {"event_type": "DEMERGER", "ex_date": dem_dt.isoformat(), "subject": "Vedanta Demerger"}
+        ],
+        "news_events": [],
+    }
+    adj_vedl, meta_vedl = corporate_actions_service.adjust_candles_for_corporate_actions(
+        vedl_bars, symbol="VEDL.NS", corp_actions=corp_ev
+    )
+    assert meta_vedl["adjusted"] is True
+    assert "DEMERGER" in meta_vedl["event_types"]
+    assert any("Demerger" in b for b in meta_vedl["badges"])
+    assert adj_vedl[-2]["close"] < vp * 0.75
+
+
+@pytest.mark.asyncio
+async def test_bhavcopy_high_profit_near_best_buy_funnel_and_screener_ranking():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine, tables=[Stock.__table__, Candle.__table__])
+    sync_factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    @contextlib.asynccontextmanager
+    async def _async_session_factory():
+        with sync_factory() as s:
+            yield _SyncToAsyncSessionBridge(s)
+
+    end_dt = date.today()
+    with sync_factory() as db:
+        stocks = [
+            Stock(symbol="DISCOUNTBUY.NS", name="Discount Quality", exchange="NSE", is_active=True, last_close=118.0, delivery_pct=58.0, avg_turnover_cr=25.0, last_bhavcopy_date=end_dt.isoformat()),
+            Stock(symbol="EXTENDED.NS", name="Extended High", exchange="NSE", is_active=True, last_close=165.0, delivery_pct=40.0, avg_turnover_cr=20.0, last_bhavcopy_date=end_dt.isoformat()),
+            Stock(symbol="FALLINGKNIFE.NS", name="Broken Downtrend", exchange="NSE", is_active=True, last_close=65.0, delivery_pct=25.0, avg_turnover_cr=15.0, last_bhavcopy_date=end_dt.isoformat()),
+        ]
+        candles = []
+        # DISCOUNTBUY: steady uptrend from 95 -> 124, then mild pullback to ~118 right at/below 21-EMA
+        for i in range(70):
+            d = end_dt - timedelta(days=69 - i)
+            ts = datetime(d.year, d.month, d.day, 10, 0, tzinfo=timezone.utc)
+            c = 95.0 + (i * 0.45 if i < 65 else (65 * 0.45) - (i - 64) * 1.1)
+            candles.append(Candle(symbol="DISCOUNTBUY.NS", timeframe="1d", timestamp=ts, open=Decimal(str(round(c, 2))), high=Decimal(str(round(c * 1.02, 2))), low=Decimal(str(round(c * 0.985, 2))), close=Decimal(str(round(c, 2))), volume=400_000))
+            # EXTENDED: vertical parabolic run far above 21-EMA
+            ce = 100.0 + (i * 0.92)
+            candles.append(Candle(symbol="EXTENDED.NS", timeframe="1d", timestamp=ts, open=Decimal(str(round(ce, 2))), high=Decimal(str(round(ce * 1.01, 2))), low=Decimal(str(round(ce * 0.99, 2))), close=Decimal(str(round(ce, 2))), volume=300_000))
+            # FALLINGKNIFE: severe downtrend below EMA50 & EMA200
+            cf = 140.0 - (i * 1.08)
+            candles.append(Candle(symbol="FALLINGKNIFE.NS", timeframe="1d", timestamp=ts, open=Decimal(str(round(cf, 2))), high=Decimal(str(round(cf * 1.01, 2))), low=Decimal(str(round(cf * 0.99, 2))), close=Decimal(str(round(cf, 2))), volume=250_000))
+
+        db.add_all(stocks)
+        db.add_all(candles)
+        db.commit()
+
+    with patch.object(bhav_mod, "AsyncSessionLocal", _async_session_factory):
+        shortlisted, _ = await BhavcopyService.run_high_profit_near_best_buy_funnel(limit=50)
+
+    engine.dispose()
+    syms = [item["symbol"] for item in shortlisted]
+    assert "FALLINGKNIFE.NS" not in syms
+    assert syms[0] == "DISCOUNTBUY.NS"
+
+    # Now verify Stage 3 screener ranking on ALL_INDIA_HIGH_PROFIT puts CMP <= Best Buy + high upside first
+    mock_shortlist = [{"symbol": f"HP{i:02d}.NS", "delivery_pct": 52.0, "avg_turnover_cr": 18.0, "exchange": "NSE"} for i in range(12)]
+    mock_bars = {
+        item["symbol"]: [
+            {"timestamp": (datetime.now(timezone.utc) - timedelta(days=65 - j)).isoformat(), "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 150000}
+            for j in range(65)
+        ]
+        for item in mock_shortlist
+    }
+    mock_quotes = {item["symbol"]: {"symbol": item["symbol"], "price": 105.0, "previous_close": 104.0} for item in mock_shortlist}
+
+    async def _fake_analyze(sym, force_refresh=False, prefetched_quote=None, prefetched_nifty_indicators=None, prefetched_candles=None):
+        is_discount = sym in ("HP02.NS", "HP05.NS")
+        best_buy = 107.0 if is_discount else 99.0
+        target = 122.0 if sym == "HP05.NS" else 115.0
+        gain = ((target - best_buy) / best_buy) * 100.0
+        return {
+            "symbol": sym,
+            "name": sym,
+            "action": "BUY",
+            "total_score": 82.0 if sym == "HP05.NS" else 76.0,
+            "is_below_best_buy": 105.0 <= best_buy,
+            "best_buy_gap_pct": round(((105.0 - best_buy) / best_buy) * 100.0, 2),
+            "high_profit_rank_score": 95.0 if sym == "HP05.NS" else (85.0 if is_discount else 62.0),
+            "qualitative_summary": ["Quality Fundamentals", "ML/DL BUY 76%"],
+            "trade_plan": {
+                "current_price": 105.0,
+                "best_buy_price": best_buy,
+                "stop_loss": 96.0,
+                "target_price": target,
+                "expected_gain_pct": round(gain, 2),
+                "reward_to_risk": 2.6,
+            },
+        }
+
+    with (
+        patch("backend.services.screener.cache_get", new=AsyncMock(return_value=None)),
+        patch("backend.services.screener.cache_set", new=AsyncMock(return_value=True)),
+        patch("backend.data.ingestion.bhavcopy_service.bhavcopy_service.run_local_vectorized_funnel", new=AsyncMock(return_value=(mock_shortlist, mock_bars))),
+        patch("backend.services.screener.market_data_service.fetch_quotes_bulk", new=AsyncMock(return_value=mock_quotes)) as bulk_mock,
+        patch("backend.services.screener.market_data_service.fetch_candles", new=AsyncMock(return_value=mock_bars["HP00.NS"])),
+        patch.object(ScreenerService, "_analyze_symbol", side_effect=_fake_analyze),
+        patch("backend.services.groq_service.groq_service.generate_completion", new=AsyncMock()) as groq_mock,
+    ):
+        res = await ScreenerService.run_screener(sector="ALL_INDIA_HIGH_PROFIT", force_refresh=True)
+
+    assert bulk_mock.await_count == 1
+    assert groq_mock.await_count == 0
+    assert res["summary"]["rank_mode"] == "HIGH_PROFIT_NEAR_BEST_BUY"
+    assert res["summary"]["below_best_buy_count"] == 2
+    assert res["buy_stocks"][0]["symbol"] == "HP05.NS"
+    assert res["buy_stocks"][1]["symbol"] == "HP02.NS"
+
+
+@pytest.mark.asyncio
+async def test_swing_audit_bonus_and_excel_corporate_actions_sheet(tmp_path: Path):
+    today = date.today()
+    rec_dt = today - timedelta(days=4)
+    cycle = SwingTradeAuditCycle(
+        id=uuid.uuid4(),
+        cycle_number=7,
+        from_date=rec_dt,
+        to_date=add_trading_days(rec_dt, 11),
+        status="ACTIVE",
+        total_trades=1,
+    )
+    audit = SwingTradeAudit(
+        id=uuid.uuid4(),
+        cycle_id=cycle.id,
+        symbol="TECHM.NS",
+        company_name="Tech Mahindra Ltd",
+        sector="IT & Technology",
+        recommendation_date=rec_dt,
+        buy_price=Decimal("1600.00"),
+        target_price=Decimal("1760.00"),
+        stop_loss=Decimal("1520.00"),
+        target_1=Decimal("1680.00"),
+        target_2=Decimal("1760.00"),
+        target_3=Decimal("1850.00"),
+        reward_to_risk=Decimal("2.00"),
+        total_score=Decimal("81.00"),
+        status="IN_PROGRESS",
+        allocated_capital=Decimal("100000.00"),
+    )
+    audit.daily_prices = []
+    cycle.audits = [audit]
+
+    # Pre-bonus bars Day 1..3 around 1600, followed by Day 4 1:1 Ex-Bonus (805..832)
+    candles_series = []
+    for k in range(3):
+        d = rec_dt + timedelta(days=k)
+        candles_series.append({
+            "timestamp": datetime(d.year, d.month, d.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+            "open": 1605.0,
+            "high": 1625.0,
+            "low": 1595.0,
+            "close": 1615.0,
+            "volume": 900_000,
+        })
+    ex_d = rec_dt + timedelta(days=3)
+    candles_series.append({
+        "timestamp": datetime(ex_d.year, ex_d.month, ex_d.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+        "open": 805.0,
+        "high": 835.0,
+        "low": 798.0,
+        "close": 830.0,
+        "volume": 2_000_000,
+    })
+
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock()
+    mock_db.commit = AsyncMock()
+    mock_db.refresh = AsyncMock()
+    mock_db.rollback = AsyncMock()
+    mock_db.flush = AsyncMock()
+
+    exec_cycle = MagicMock()
+    exec_cycle.scalars.return_value.first.return_value = cycle
+    exec_audits = MagicMock()
+    exec_audits.scalars.return_value.all.return_value = [audit]
+
+    mock_db.execute.side_effect = [
+        MagicMock(),   # ensure_swing_audit_schema / misc
+        exec_cycle,    # cycle select
+        exec_audits,   # audits select
+    ]
+
+    with (
+        patch("backend.services.swing_audit_service.ensure_swing_audit_schema", new=AsyncMock()),
+        patch("backend.services.swing_audit_service._get_swing_algo_settings", new=AsyncMock(return_value={"coupled_ratchet_enabled": True, "swing_capital_per_trade": 100000.0})),
+        patch("backend.services.swing_audit_service.market_data_service.fetch_quotes_bulk", new=AsyncMock(return_value={"TECHM.NS": {"price": 830.0, "previous_close": 807.5, "open": 805.0}})),
+        patch("backend.services.swing_audit_service.market_data_service.fetch_candles", new=AsyncMock(return_value=candles_series)),
+        patch("backend.services.corporate_actions_service.corporate_actions_service.fetch_live_corporate_actions", new=AsyncMock(return_value={"splits": [{"event_type": "BONUS", "ex_date": ex_d.isoformat(), "factor": 0.5}], "restructuring_events": []})),
+        patch("backend.services.swing_audit_service.SwingAuditService.generate_excel_workbook", new=AsyncMock(return_value=tmp_path / "audit.xlsx")),
+    ):
+        mock_db.execute.side_effect = [exec_cycle, exec_audits]
+        res = await SwingAuditService.update_daily_prices(mock_db, cycle_id=cycle.id)
+
+    assert res["updated_count"] == 1
+    assert audit.status != "STOPLOSS_HIT"
+    assert pytest.approx(float(audit.buy_price), rel=1e-2) == 800.0
+    assert pytest.approx(float(audit.stop_loss), rel=1e-2) == 760.0
+    assert "[CA_ADJ:" in (audit.notes or "")
+
+    # Now verify Excel export preserves 32 ledger columns + generates Sheet 4 Corporate Actions & Splits
+    mock_db_xl = MagicMock()
+    mock_db_xl.commit = AsyncMock()
+    exec_cycle_xl = MagicMock()
+    exec_cycle_xl.scalars.return_value.first.return_value = cycle
+    mock_db_xl.execute = AsyncMock(return_value=exec_cycle_xl)
+
+    with (
+        patch("backend.services.swing_audit_service.ensure_swing_audit_schema", new=AsyncMock()),
+        patch("backend.services.swing_audit_service.get_audit_dir", return_value=tmp_path),
+    ):
+        xl_path = await SwingAuditService.generate_excel_workbook(mock_db_xl, cycle.id)
+
+    assert xl_path is not None and xl_path.exists()
+    wb = openpyxl.load_workbook(xl_path)
+    assert len([c.value for c in wb["11-Day Price Tracking"][1]]) == 32
+    assert "Corporate Actions & Splits" in wb.sheetnames
+    ws_ca = wb["Corporate Actions & Splits"]
+    ca_cells = [ws_ca.cell(row=2, column=col).value for col in range(1, 10)]
+    assert ca_cells[0] == "TECHM"
+    assert float(ca_cells[6]) == 1600.0
+    assert pytest.approx(float(ca_cells[7]), rel=1e-2) == 800.0

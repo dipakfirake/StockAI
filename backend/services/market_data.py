@@ -54,6 +54,17 @@ class MarketDataService:
                 return candles
 
             synced_candles = [dict(c) for c in candles]
+            # Normalize pre-ex-date candles in memory if quote reflects an overnight Bonus/Split/Demerger
+            if len(synced_candles) >= 2 or quote.get("previous_close"):
+                try:
+                    from backend.services.corporate_actions_service import corporate_actions_service
+                    synced_candles, _ = corporate_actions_service.adjust_candles_for_corporate_actions(
+                        synced_candles,
+                        symbol=str(quote.get("symbol") or ""),
+                        live_quote=quote,
+                    )
+                except Exception:
+                    pass
             last_c = dict(synced_candles[-1])
 
             quote_high = float(quote.get("high") or live_price)
@@ -2426,7 +2437,7 @@ class MarketDataService:
         import requests
         import pandas as pd
 
-        events = {"earnings_date": None, "dividends": []}
+        events = {"earnings_date": None, "dividends": [], "splits": []}
         with requests.Session() as session:
             session.headers.update({"User-Agent": "Mozilla/5.0"})
             ticker = yf.Ticker(yf_symbol, session=session)
@@ -2459,6 +2470,26 @@ class MarketDataService:
                             "date": date.isoformat() if hasattr(date, "isoformat") else str(date),
                             "amount": float(amount),
                         })
+            except Exception:
+                pass
+
+            try:
+                splits = ticker.splits
+                if splits is not None and not splits.empty:
+                    two_years_ago_sp = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=730)
+                    if splits.index.tz is None:
+                        two_years_ago_sp = two_years_ago_sp.tz_localize(None)
+                    else:
+                        two_years_ago_sp = two_years_ago_sp.tz_convert(splits.index.tz)
+                    recent_sp = splits[splits.index >= two_years_ago_sp]
+                    for dt_idx, sp_ratio in recent_sp.items():
+                        r_val = float(sp_ratio or 0.0)
+                        if r_val > 0 and r_val != 1.0:
+                            events["splits"].append({
+                                "date": dt_idx.isoformat() if hasattr(dt_idx, "isoformat") else str(dt_idx),
+                                "ratio": r_val,
+                                "price_factor": round(1.0 / r_val, 6),
+                            })
             except Exception:
                 pass
 

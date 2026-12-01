@@ -58,6 +58,17 @@ interface SwingStock {
   market_defense_active?: boolean
   cap_segment?: string
   is_fast_growth?: boolean
+  is_below_best_buy?: boolean
+  best_buy_gap_pct?: number
+  high_profit_rank_score?: number
+  qualitative_summary?: string[]
+  corporate_action?: {
+    adjusted?: boolean
+    cumulative_factor?: number
+    event_types?: string[]
+    badges?: string[]
+    risk_note?: string | null
+  }
   trade_plan: TradePlan | null
   news_sentiment?: string
   error?: string
@@ -88,6 +99,7 @@ interface ScreenerResponse {
 }
 
 const SECTOR_OPTIONS = [
+  { id: 'ALL_INDIA_HIGH_PROFIT', label: 'Best Entry & High Profit (All India)' },
   { id: 'ALL_LIQUID_INDIA', label: 'All NSE & BSE Liquid (Funnel)' },
   { id: 'NIFTY_50', label: 'Nifty 50 (Benchmark 25)' },
   { id: 'BANKING', label: 'Banking & Financials (10)' },
@@ -111,6 +123,8 @@ export default function SwingScreenerPage() {
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards')
   const [searchQuery, setSearchQuery] = useState('')
   const [minScore, setMinScore] = useState<number>(0)
+  const [belowBestBuyOnly, setBelowBestBuyOnly] = useState<boolean>(false)
+  const [topCap, setTopCap] = useState<number>(0) // 0 = All, 25 = Top 25, 50 = Top 50
   
   const [data, setData] = useState<ScreenerResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -409,7 +423,7 @@ export default function SwingScreenerPage() {
     }
   }
 
-  // Filtered stocks based on tab, query, and score
+  // Filtered stocks based on tab, query, score, best-buy discount, and top-N cap
   const displayedStocks = useMemo(() => {
     if (!data) return []
     let list: SwingStock[] = []
@@ -418,14 +432,20 @@ export default function SwingScreenerPage() {
     else if (activeTab === 'HOLD') list = data.hold_stocks || []
     else list = data.all_results || []
 
-    return list.filter(stock => {
+    const filtered = list.filter(stock => {
       const matchesSearch = 
         stock.symbol.toLowerCase().includes(searchQuery.toLowerCase()) ||
         (stock.name && stock.name.toLowerCase().includes(searchQuery.toLowerCase()))
       const matchesScore = stock.total_score >= minScore
-      return matchesSearch && matchesScore
+      const plan = stock.trade_plan
+      const cmp = plan ? (plan.current_price || plan.cmp || plan.entry_price || 0) : 0
+      const bestBuy = plan ? (plan.best_buy_price || plan.optimal_entry_price || plan.entry_price || 0) : 0
+      const isBelowOrAtBestBuy = Boolean(stock.is_below_best_buy) || (cmp > 0 && bestBuy > 0 && cmp <= bestBuy)
+      const matchesBestBuy = !belowBestBuyOnly || isBelowOrAtBestBuy
+      return matchesSearch && matchesScore && matchesBestBuy
     })
-  }, [data, activeTab, searchQuery, minScore])
+    return topCap > 0 ? filtered.slice(0, topCap) : filtered
+  }, [data, activeTab, searchQuery, minScore, belowBestBuyOnly, topCap])
 
   return (
     <div style={{ maxWidth: 1400, margin: '0 auto', paddingBottom: 60 }}>
@@ -445,7 +465,13 @@ export default function SwingScreenerPage() {
           <select
             className="input"
             value={sector}
-            onChange={(e) => setSector(e.target.value)}
+            onChange={(e) => {
+              const nextSec = e.target.value
+              setSector(nextSec)
+              if (nextSec === 'ALL_INDIA_HIGH_PROFIT' && topCap === 0) {
+                setTopCap(50)
+              }
+            }}
             style={{ flex: '1 1 170px', minWidth: 0, fontWeight: 500, padding: '7px 10px' }}
           >
             {SECTOR_OPTIONS.map(opt => (
@@ -770,6 +796,36 @@ export default function SwingScreenerPage() {
               <option value={70}>Score &gt; 70</option>
             </select>
 
+            <select
+              className="input"
+              value={topCap}
+              onChange={(e) => setTopCap(Number(e.target.value))}
+              style={{ flex: '1 1 95px', minWidth: 0, height: 34, fontSize: 12.5, padding: '6px 10px' }}
+              title="Limit displayed setups to Top 25 or Top 50 performers"
+            >
+              <option value={0}>Show: All</option>
+              <option value={25}>Top 25</option>
+              <option value={50}>Top 50</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setBelowBestBuyOnly(v => !v)}
+              className={`btn ${belowBestBuyOnly ? 'btn-primary' : 'btn-ghost'} no-shrink`}
+              style={{
+                height: 34,
+                fontSize: 12,
+                padding: '0 10px',
+                border: '1px solid var(--color-border)',
+                background: belowBestBuyOnly ? 'var(--color-bullish)' : 'var(--color-bg-secondary)',
+                color: belowBestBuyOnly ? '#fff' : 'var(--color-text-secondary)',
+                whiteSpace: 'nowrap',
+              }}
+              title="Show only setups where Current Price (CMP) is at or below Best Buy Price"
+            >
+              CMP &le; Best Buy
+            </button>
+
             <div style={{ display: 'flex', background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)', borderRadius: 6, padding: 2, flexShrink: 0 }}>
               <button
                 onClick={() => setViewMode('cards')}
@@ -865,6 +921,19 @@ export default function SwingScreenerPage() {
                           DEFENSIVE
                         </span>
                       )}
+                      {(stock.is_below_best_buy || (ltpVal > 0 && bestBuyVal > 0 && ltpVal <= bestBuyVal)) && (
+                        <span style={{ fontSize: 10, background: 'var(--color-bullish-dim)', color: 'var(--color-bullish)', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
+                          AT / BELOW BEST BUY
+                        </span>
+                      )}
+                      {stock.corporate_action?.badges && stock.corporate_action.badges.length > 0 && (
+                        <span
+                          title={stock.corporate_action.risk_note || stock.corporate_action.badges.join(' | ')}
+                          style={{ fontSize: 10, background: 'rgba(59, 130, 246, 0.14)', color: 'var(--color-accent-blue)', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}
+                        >
+                          {stock.corporate_action.badges[0]}
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {stock.name}
@@ -880,12 +949,31 @@ export default function SwingScreenerPage() {
                 </div>
 
                 {/* Compact Factor Breakdown */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 8px', background: 'var(--color-bg-secondary)', borderRadius: 6, marginBottom: 10, fontSize: 11, color: 'var(--color-text-muted)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 8px', background: 'var(--color-bg-secondary)', borderRadius: 6, marginBottom: 8, fontSize: 11, color: 'var(--color-text-muted)' }}>
                   <span>Tech <strong className="mono" style={{ color: 'var(--color-text-primary)' }}>{stock.scores.technical.toFixed(0)}</strong></span>
                   <span>Fund <strong className="mono" style={{ color: 'var(--color-text-primary)' }}>{stock.scores.fundamental.toFixed(0)}</strong></span>
                   <span>Sent <strong className="mono" style={{ color: 'var(--color-text-primary)' }}>{stock.scores.sentiment.toFixed(0)}</strong></span>
                   {stock.is_fast_growth && <span style={{ color: '#eab308', fontWeight: 700 }}>Momentum</span>}
                 </div>
+                {stock.qualitative_summary && stock.qualitative_summary.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
+                    {stock.qualitative_summary.slice(0, 3).map((note, nIdx) => (
+                      <span
+                        key={nIdx}
+                        style={{
+                          fontSize: 10,
+                          color: 'var(--color-text-secondary)',
+                          background: 'var(--color-bg-secondary)',
+                          border: '1px solid var(--color-border)',
+                          borderRadius: 4,
+                          padding: '1px 6px',
+                        }}
+                      >
+                        {note}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {/* Trade Setup Metrics */}
                 {plan ? (

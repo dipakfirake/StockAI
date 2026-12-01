@@ -90,6 +90,7 @@ SECTOR_DISPLAY_NAMES: dict[str, str] = {
     "MID_CAP": "Midcap Growth",
     "SMALL_CAP": "Smallcap Momentum",
     "ALL_LIQUID_INDIA": "All NSE & BSE Liquid Funnel",
+    "ALL_INDIA_HIGH_PROFIT": "Best Entry & High Profit (All India)",
 }
 
 
@@ -216,7 +217,8 @@ class ScreenerService:
         pace_seconds: float = 0.05,
     ) -> dict:
         """Execute a claimed screener job with throttled monotonic Redis progress updates."""
-        total_syms = len(symbols) if symbols else (45 if norm_sector == "ALL_LIQUID_INDIA" else len(NIFTY_UNIVERSE))
+        default_est = 50 if norm_sector == "ALL_INDIA_HIGH_PROFIT" else (45 if norm_sector == "ALL_LIQUID_INDIA" else len(NIFTY_UNIVERSE))
+        total_syms = len(symbols) if symbols else default_est
         started_iso = ScreenerService._now_iso()
         job_state: dict[str, Any] = {
             "job_id": job_id,
@@ -325,6 +327,8 @@ class ScreenerService:
         symbol: str,
         prefetched_nifty_indicators: Optional[dict] = None,
         nifty_candles: Optional[list[dict]] = None,
+        fundamentals: Optional[dict] = None,
+        market_cap: float = 0.0,
     ) -> tuple[dict, list[dict], dict]:
         """
         Runs technical indicator calculation, relative strength enrichment,
@@ -348,8 +352,10 @@ class ScreenerService:
         ai_res = ai_engine_service.score(
             indicators if indicators else {},
             symbol=symbol,
+            market_cap=market_cap,
             compute_shap=False,
             candles=candles if isinstance(candles, list) else None,
+            fundamentals=fundamentals,
         )
         return indicators, signals, ai_res
 
@@ -361,9 +367,9 @@ class ScreenerService:
         snapshot so the browser never waits on stalled Celery queues or 60s proxies.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
-        is_full_market_funnel = norm_sector == "ALL_LIQUID_INDIA"
+        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT")
         symbols = None if is_full_market_funnel else SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
-        est_total = 45 if is_full_market_funnel else len(symbols or [])
+        est_total = 50 if norm_sector == "ALL_INDIA_HIGH_PROFIT" else (45 if is_full_market_funnel else len(symbols or []))
 
         # Fast-path: if fresh cache already exists and caller did not ask to force refresh, return immediately
         if not force_refresh:
@@ -603,10 +609,10 @@ class ScreenerService:
         rate limits & event loop never choke.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
-        is_full_market_funnel = norm_sector == "ALL_LIQUID_INDIA" and not symbols
+        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT") and not symbols
         if not symbols:
-            if norm_sector == "ALL_LIQUID_INDIA":
-                # Keep initial placeholder estimate compact while Stage 1-2 funnel selects top 45
+            if norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT"):
+                # Keep initial placeholder estimate compact while Stage 1-2 funnel shortlists top candidates
                 symbols = []
             else:
                 symbols = SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
@@ -663,21 +669,28 @@ class ScreenerService:
             target_symbols = list(symbols)
 
             if is_full_market_funnel:
-                await _notify_progress(0, 45, stage="Running Stage 1-2 NSE+BSE Bhavcopy funnel", pct=8)
+                funnel_cap = 50 if norm_sector == "ALL_INDIA_HIGH_PROFIT" else 45
+                stage_label = (
+                    "Screening NSE+BSE Best-Entry & High-Profit Funnel"
+                    if norm_sector == "ALL_INDIA_HIGH_PROFIT"
+                    else "Running Stage 1-2 NSE+BSE Bhavcopy funnel"
+                )
+                await _notify_progress(0, funnel_cap, stage=stage_label, pct=8)
                 try:
                     from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                    funnel_mode = "HIGH_PROFIT_NEAR_BEST_BUY" if norm_sector == "ALL_INDIA_HIGH_PROFIT" else "LIQUID_MOMENTUM"
                     shortlisted, prefetched_candles_map = await asyncio.wait_for(
-                        bhavcopy_service.run_local_vectorized_funnel(limit=45),
+                        bhavcopy_service.run_local_vectorized_funnel(limit=funnel_cap, mode=funnel_mode),
                         timeout=10.0,
                     )
                     if len(shortlisted) >= 10:
                         target_symbols = [item["symbol"] for item in shortlisted]
                         delivery_meta_map = {item["symbol"]: item for item in shortlisted}
                     else:
-                        target_symbols = ScreenerService.get_all_sector_symbols()[:45]
+                        target_symbols = ScreenerService.get_all_sector_symbols()[:funnel_cap]
                 except Exception as funnel_err:
                     logger.debug(f"Bhavcopy local funnel unavailable ({funnel_err}); falling back to multi-sector universe.")
-                    target_symbols = ScreenerService.get_all_sector_symbols()[:45]
+                    target_symbols = ScreenerService.get_all_sector_symbols()[:funnel_cap]
 
             logger.info(f"Starting Swing Trade Screener for {len(target_symbols)} symbols ({norm_sector})...")
             await _notify_progress(0, len(target_symbols), stage="Fetching live bulk quotes", pct=10)
@@ -755,20 +768,49 @@ class ScreenerService:
 
             # Categorize into explicit trading lists
             buy_stocks = [r for r in all_results if r.get("action") == "BUY"]
-            buy_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
-
             sell_stocks = [r for r in all_results if r.get("action") == "SELL"]
-            sell_stocks.sort(key=lambda x: x.get("total_score", 0))
-
             hold_stocks = [r for r in all_results if r.get("action") == "HOLD"]
-            hold_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
 
-            all_results.sort(key=lambda x: x.get("total_score", 0), reverse=True)
-            top_setups = [r for r in all_results if r.get("total_score", 0) >= 65]
+            if norm_sector == "ALL_INDIA_HIGH_PROFIT":
+                # Keep healthy setups anchored near/below Best Buy (reject broken setups trading below Stop Loss)
+                def _is_healthy_best_buy_setup(item: dict) -> bool:
+                    tp = item.get("trade_plan") or {}
+                    cmp_p = float(tp.get("current_price") or 0.0)
+                    sl_p = float(tp.get("stop_loss") or 0.0)
+                    return cmp_p <= 0 or sl_p <= 0 or cmp_p > sl_p
+
+                buy_stocks = [r for r in buy_stocks if _is_healthy_best_buy_setup(r)]
+                buy_stocks.sort(
+                    key=lambda x: (
+                        bool(x.get("is_below_best_buy")),
+                        float(x.get("high_profit_rank_score") or x.get("total_score") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                buy_stocks = buy_stocks[:50]
+                hold_stocks.sort(key=lambda x: float(x.get("high_profit_rank_score") or x.get("total_score") or 0.0), reverse=True)
+                sell_stocks.sort(key=lambda x: x.get("total_score", 0))
+                all_results = sorted(
+                    [r for r in all_results if _is_healthy_best_buy_setup(r)],
+                    key=lambda x: (
+                        x.get("action") == "BUY",
+                        bool(x.get("is_below_best_buy")),
+                        float(x.get("high_profit_rank_score") or x.get("total_score") or 0.0),
+                    ),
+                    reverse=True,
+                )[:50]
+                top_setups = [r for r in all_results if float(r.get("total_score", 0) or 0) >= 65][:50]
+            else:
+                buy_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                sell_stocks.sort(key=lambda x: x.get("total_score", 0))
+                hold_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                all_results.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                top_setups = [r for r in all_results if r.get("total_score", 0) >= 65]
 
             buy_gains = [r["trade_plan"]["expected_gain_pct"] for r in buy_stocks if r.get("trade_plan") and r["trade_plan"].get("expected_gain_pct")]
             buy_rrs = [r["trade_plan"]["reward_to_risk"] for r in buy_stocks if r.get("trade_plan") and r["trade_plan"].get("reward_to_risk")]
             sell_drops = [r["trade_plan"]["expected_gain_pct"] for r in sell_stocks if r.get("trade_plan") and r["trade_plan"].get("expected_gain_pct")]
+            below_best_buy_count = sum(1 for r in all_results if r.get("is_below_best_buy"))
 
             summary = {
                 "total_scanned": len(target_symbols),
@@ -776,6 +818,8 @@ class ScreenerService:
                 "buy_count": len(buy_stocks),
                 "sell_count": len(sell_stocks),
                 "hold_count": len(hold_stocks),
+                "below_best_buy_count": below_best_buy_count,
+                "rank_mode": "HIGH_PROFIT_NEAR_BEST_BUY" if norm_sector == "ALL_INDIA_HIGH_PROFIT" else "STANDARD_CONVICTION",
                 "avg_buy_gain_pct": round(float(np.mean(buy_gains)), 2) if buy_gains else 0.0,
                 "avg_buy_rr": round(float(np.mean(buy_rrs)), 2) if buy_rrs else 0.0,
                 "avg_sell_drop_pct": round(float(np.mean(sell_drops)), 2) if sell_drops else 0.0,
@@ -1061,6 +1105,26 @@ class ScreenerService:
             if isinstance(events, Exception): events = {}
             if isinstance(news, Exception): news = []
 
+            # Fetch & classify live corporate actions (Bonus / Split / Demerger / Merger / Rights)
+            # and normalize candles BEFORE indicators, signals, LightGBM, BiLSTM & Transformer execute.
+            from backend.services.corporate_actions_service import corporate_actions_service
+            try:
+                corp_actions = await asyncio.wait_for(
+                    corporate_actions_service.fetch_live_corporate_actions(symbol, news_articles=news),
+                    timeout=2.0,
+                )
+            except Exception:
+                corp_actions = {"splits": list(events.get("splits") or []), "restructuring_events": [], "news_events": []}
+            if events.get("splits") and isinstance(corp_actions, dict) and not corp_actions.get("splits"):
+                corp_actions["splits"] = list(events.get("splits") or [])
+
+            candles, corp_meta = corporate_actions_service.adjust_candles_for_corporate_actions(
+                candles,
+                symbol=symbol,
+                corp_actions=corp_actions,
+                live_quote=quote if isinstance(quote, dict) else None,
+            )
+
             # Synchronize candle tip with live quote to ensure latest bar and indicators reflect CMP
             if quote:
                 candles = market_data_service.synchronize_candle_tip(candles, quote)
@@ -1072,6 +1136,17 @@ class ScreenerService:
                 except Exception as e:
                     logger.warning(f"Failed to fetch Nifty for RS: {e}")
 
+            def _safe_float(v):
+                try:
+                    if v is None:
+                        return 0.0
+                    return float(v)
+                except (ValueError, TypeError):
+                    return 0.0
+
+            info = info or {}
+            mcap_raw = _safe_float(info.get("market_cap", 0))
+
             # 2.5 & 3: Offload indicator crunching, signal evaluation & Tri-Model AI scoring
             # onto bounded ML executor (keeping asyncio event loop 100% responsive)
             indicators, signals, ai_res = await run_in_ml_executor(
@@ -1080,6 +1155,8 @@ class ScreenerService:
                 symbol,
                 prefetched_nifty_indicators,
                 nifty_candles,
+                info,
+                mcap_raw,
             )
             sig = signals[0] if signals else {}
 
@@ -1089,13 +1166,6 @@ class ScreenerService:
             # 4. Comprehensive Fundamental & Valuation Analysis (35% Weight)
             # Evaluates all key valuation, profitability, solvency, and balance sheet ratios
             fund_score = 50
-            info = info or {}
-            
-            def _safe_float(v):
-                try: 
-                    if v is None: return 0.0
-                    return float(v)
-                except (ValueError, TypeError): return 0.0
                 
             roe = _safe_float(info.get("roe", 0))
             if roe > 0.18: fund_score += 18
@@ -1475,12 +1545,55 @@ class ScreenerService:
             max_days = base_days + max(3, int(base_days * 0.5))
             hold_time = f"{base_days} to {max_days} Days"
 
+            is_below_best_buy = bool(current_price > 0 and optimal_entry_price > 0 and current_price <= optimal_entry_price)
+            best_buy_gap_pct = (
+                round(((current_price - optimal_entry_price) / optimal_entry_price) * 100.0, 2)
+                if optimal_entry_price > 0
+                else 0.0
+            )
+            best_buy_discount_bonus = (
+                18.0 if (-4.5 <= best_buy_gap_pct <= 0.0)
+                else (10.0 if (0.0 < best_buy_gap_pct <= 1.2) else (-10.0 if best_buy_gap_pct > 3.5 else 2.0))
+            )
+            rr_val = round(gain_pct / risk_pct, 2) if risk_pct > 0 else 2.5
+            high_profit_rank_score = round(
+                min(25.0, max(0.0, gain_pct * 1.4))
+                + min(12.0, max(0.0, cmp_gain_pct * 0.8))
+                + min(15.0, max(0.0, rr_val * 4.5))
+                + (total_score * 0.30)
+                + (ml_p_buy * ml_conf * 20.0)
+                + best_buy_discount_bonus,
+                2,
+            )
+
+            if corp_meta.get("risk_note"):
+                entry_advice = f"{entry_advice} [Event Note: {corp_meta['risk_note']}]"
+
+            qualitative_summary = []
+            if is_fast_growth:
+                qualitative_summary.append(f"Fast Growth (Rev {rev_growth*100:+.0f}%, ROE {roe*100:.0f}%)")
+            elif roe > 0.14 or roce > 0.12:
+                qualitative_summary.append(f"Quality Fundamentals (ROE {roe*100:.0f}%, D/E {debt_eq:.2f})")
+            if ml_p_buy >= 0.50:
+                models_used = ",".join((ai_res.get("models_used") or ["LGBM"])) if isinstance(ai_res, dict) else "Ensemble"
+                qualitative_summary.append(f"ML/DL ({models_used}) BUY {ml_p_buy*100:.0f}%")
+            sentiment_lbl = nlp_result.get("overall_sentiment", "NEUTRAL")
+            if sentiment_lbl != "NEUTRAL":
+                qualitative_summary.append(f"News: {sentiment_lbl} ({nlp_compound:+.2f})")
+            if corp_meta.get("badges"):
+                qualitative_summary.extend(corp_meta["badges"][:2])
+
             result = {
                 "symbol": symbol,
                 "name": info.get("name", symbol),
                 "sector": resolve_stock_sector(symbol, info.get("sector")),
                 "action": action,
                 "total_score": round(total_score, 1),
+                "is_below_best_buy": is_below_best_buy,
+                "best_buy_gap_pct": best_buy_gap_pct,
+                "high_profit_rank_score": high_profit_rank_score,
+                "qualitative_summary": qualitative_summary,
+                "corporate_action": corp_meta,
                 "scores": {
                     "technical": round(tech_raw, 1),
                     "fundamental": round(fund_score, 1),
@@ -1496,6 +1609,8 @@ class ScreenerService:
                     "best_buy_price": round(optimal_entry_price, 2),
                     "entry_price": round(optimal_entry_price, 2),
                     "optimal_entry_price": round(optimal_entry_price, 2),
+                    "best_buy_gap_pct": best_buy_gap_pct,
+                    "is_below_best_buy": is_below_best_buy,
                     "entry_type": entry_type,
                     "entry_zone": entry_zone,
                     "entry_advice": entry_advice,
@@ -1507,15 +1622,15 @@ class ScreenerService:
                     "risk_amount": round(risk_amount, 2),
                     "expected_gain_pct": round(gain_pct, 2),
                     "risk_pct": round(risk_pct, 2),
-                    "reward_to_risk": round(gain_pct / risk_pct, 2) if risk_pct > 0 else 2.5,
+                    "reward_to_risk": rr_val,
                     "cmp_gain_pct": cmp_gain_pct,
                     "cmp_risk_pct": cmp_risk_pct,
                     "optimal_expected_gain_pct": round(gain_pct, 2),
-                    "optimal_reward_to_risk": round(gain_pct / risk_pct, 2) if risk_pct > 0 else 2.5,
+                    "optimal_reward_to_risk": rr_val,
                     "estimated_hold_time": hold_time,
                     "targets": targets_breakdown,
                 },
-                "news_sentiment": nlp_result.get("overall_sentiment", "NEUTRAL"),
+                "news_sentiment": sentiment_lbl,
                 "ml_score": ai_res
             }
             

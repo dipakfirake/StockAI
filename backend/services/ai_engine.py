@@ -163,6 +163,18 @@ class AIEngineService:
                 resolved_segment = "SMALL_CAP"
 
         try:
+            # Normalize any unadjusted split/bonus jumps in candle sequences before DL models execute
+            corp_meta = None
+            eval_candles = candles
+            if candles and isinstance(candles, list) and len(candles) >= 2:
+                try:
+                    from backend.services.corporate_actions_service import corporate_actions_service
+                    eval_candles, corp_meta = corporate_actions_service.adjust_candles_for_corporate_actions(
+                        candles, symbol=symbol
+                    )
+                except Exception:
+                    eval_candles = candles
+
             # ── Step 1: LightGBM tabular prediction ──────────────────────────────
             lgb_probs, explanations = self._lgb_predict(
                 indicators, symbol, market_cap, compute_shap, segment=resolved_segment
@@ -171,8 +183,8 @@ class AIEngineService:
             # ── Step 2: DL sequence predictions (if candles provided) ─────────────
             lstm_probs = None
             transformer_probs = None
-            if candles and len(candles) >= SEQUENCE_LENGTH + 50:
-                lstm_probs, transformer_probs = self._dl_predict(candles)
+            if eval_candles and len(eval_candles) >= SEQUENCE_LENGTH + 50:
+                lstm_probs, transformer_probs = self._dl_predict(eval_candles)
 
             # ── Step 3: Ensemble ──────────────────────────────────────────────────
             model_keys = []
@@ -205,6 +217,9 @@ class AIEngineService:
             # ── Step 4: Inject Specialized Mode & Segment Metadata ───────────────
             res["trading_mode"] = mode_upper
             res["segment"] = resolved_segment
+            if corp_meta and (corp_meta.get("adjusted") or corp_meta.get("recent_events")):
+                res["corporate_action_adjusted"] = bool(corp_meta.get("adjusted"))
+                res["corporate_action_factor"] = corp_meta.get("cumulative_factor", 1.0)
             
             if mode_upper == "INTRADAY":
                 res["intraday_execution"] = {

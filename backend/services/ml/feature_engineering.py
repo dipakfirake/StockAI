@@ -58,6 +58,66 @@ N_FEATURES = len(FEATURE_NAMES)  # 36
 SEQUENCE_LENGTH = 60              # bars of history fed to LSTM/Transformer
 
 
+def normalize_ohlcv_df_corporate_actions(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Guardrail for LightGBM / BiLSTM / Transformer feature extraction & training:
+    detects unadjusted ex-bonus / stock-split discontinuities (>= 25% drop or >= 85% reverse split
+    persisting across both Open and Close) and rescales earlier rows proportionally so ML/DL models
+    never interpret a 1:1 bonus (-50%) or 1:5 split (-80%) as a catastrophic price crash.
+    """
+    if df is None or len(df) < 3 or not {"Open", "High", "Low", "Close"}.issubset(df.columns):
+        return df
+
+    closes = df["Close"].to_numpy(dtype=np.float64)
+    opens = df["Open"].to_numpy(dtype=np.float64)
+    has_discontinuity = False
+    for i in range(1, len(closes)):
+        pc = closes[i - 1]
+        co = opens[i]
+        cc = closes[i]
+        if pc > 0 and co > 0 and cc > 0:
+            ro = co / pc
+            rc = cc / pc
+            if (ro <= 0.75 and rc <= 0.78) or (ro >= 1.85 and rc >= 1.80):
+                has_discontinuity = True
+                break
+    if not has_discontinuity:
+        return df
+
+    out = df.copy()
+    o_arr = out["Open"].to_numpy(dtype=np.float64, copy=True)
+    h_arr = out["High"].to_numpy(dtype=np.float64, copy=True)
+    l_arr = out["Low"].to_numpy(dtype=np.float64, copy=True)
+    c_arr = out["Close"].to_numpy(dtype=np.float64, copy=True)
+    v_arr = out["Volume"].to_numpy(dtype=np.float64, copy=True) if "Volume" in out.columns else None
+
+    for i in range(1, len(c_arr)):
+        pc = c_arr[i - 1]
+        co = o_arr[i]
+        cc = c_arr[i]
+        if pc <= 0 or co <= 0 or cc <= 0:
+            continue
+        ro = co / pc
+        rc = cc / pc
+        if (ro <= 0.75 and rc <= 0.78) or (ro >= 1.85 and rc >= 1.80):
+            factor = ro
+            if 0.02 <= factor <= 25.0:
+                o_arr[:i] *= factor
+                h_arr[:i] *= factor
+                l_arr[:i] *= factor
+                c_arr[:i] *= factor
+                if v_arr is not None:
+                    v_arr[:i] = np.maximum(1.0, v_arr[:i] / factor)
+
+    out["Open"] = o_arr
+    out["High"] = h_arr
+    out["Low"] = l_arr
+    out["Close"] = c_arr
+    if v_arr is not None:
+        out["Volume"] = v_arr
+    return out
+
+
 def engineer_features(df: pd.DataFrame, nifty_df: pd.DataFrame | None = None) -> pd.DataFrame:
     """
     Generate 36 scale-independent, normalized technical features from OHLCV data.
@@ -70,7 +130,7 @@ def engineer_features(df: pd.DataFrame, nifty_df: pd.DataFrame | None = None) ->
     Returns:
         DataFrame with all 36 features added (original OHLCV preserved).
     """
-    df = df.copy()
+    df = normalize_ohlcv_df_corporate_actions(df.copy())
 
     # Ensure DatetimeIndex
     if "Date" in df.columns and not isinstance(df.index, pd.DatetimeIndex):

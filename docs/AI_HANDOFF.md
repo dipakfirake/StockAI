@@ -14,6 +14,21 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01)
 
+- **ALL-INDIA BEST-ENTRY & HIGH-PROFIT SCREENER (`ALL_INDIA_HIGH_PROFIT`) + FULL CORPORATE ACTION CONTINUITY (BONUS / SPLIT / DEMERGER / MERGER / RIGHTS) (COMPLETE & VERIFIED - 2026-12-01):**
+  - **1. Unified Corporate Actions & Live Price Normalization ([corporate_actions_service.py](file:///d:/Stock%20Prediction%20System/backend/services/corporate_actions_service.py), [market_data.py](file:///d:/Stock%20Prediction%20System/backend/services/market_data.py), [feature_engineering.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/feature_engineering.py), [ai_engine.py](file:///d:/Stock%20Prediction%20System/backend/services/ai_engine.py)):**
+    - Fetches and caches (`24h` Redis) Yahoo splits/dividends, NSE `corporates-corporateActions` JSON (`<= 2.0s` neutral Chrome UA), and live RSS news corporate events (`BONUS`, `SPLIT`, `DEMERGER`, `MERGER`, `RIGHTS_ISSUE`).
+    - Normalizes pre-ex-date OHLC/volume cleanly in `adjust_candles_for_corporate_actions()`, `synchronize_candle_tip()`, `normalize_ohlcv_df_corporate_actions()`, and `AIEngineService.score()` so 1:1 bonuses (e.g. `TECHM`) or demergers (e.g. `VEDL`) never cause artificial `-50%` LightGBM/BiLSTM/Transformer `SELL` vetoes.
+  - **2. `ALL_INDIA_HIGH_PROFIT` Category & High-Alpha Ranking ([bhavcopy_service.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/bhavcopy_service.py), [screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py), [market_tasks.py](file:///d:/Stock%20Prediction%20System/backend/tasks/market_tasks.py), [SwingScreenerPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/SwingScreenerPage.tsx)):**
+    - Stage 1–2 `run_high_profit_near_best_buy_funnel(limit=50)` filters ~5,000+ NSE+BSE equities locally (`0` API calls), rejects broken downtrends, and shortlists uptrending pullbacks near/below Best Buy with high target upside.
+    - Stage 3 evaluates Top 50 (`1` bulk quote call, `0` per-stock candle calls, `0` Groq calls) passing fundamentals & market cap into LightGBM/BiLSTM/Transformer, ranking winners by `is_below_best_buy` + `high_profit_rank_score`, and surfacing `Top 25 / Top 50`, `CMP <= Best Buy`, qualitative pills, and corporate-action badges in UI.
+  - **3. 11-Day Swing Audit & Excel Workbook Protection ([swing_audit_service.py](file:///d:/Stock%20Prediction%20System/backend/services/swing_audit_service.py)):**
+    - `update_daily_prices()` rescales active audit entry/SL/targets & prior daily rows idempotently (`[CA_ADJ:...]`) before evaluating SL/Target triggers; `generate_excel_workbook()` keeps Sheet 2 strictly at 32 columns and adds Sheet `"Corporate Actions & Splits"`.
+  - **4. Verification (`2026-12-01`):**
+    - `py_compile`: **exit code 0**.
+    - `pytest` (6 suites, 47 tests including 4 new suites in `test_high_profit_funnel_and_corp_actions.py`): **47 passed, 0 failed in `132.63s`**.
+    - Frontend: `eslint` **0 errors/warnings**; `vitest --run` **6 files, 31 passed (`8.02s`)**; `tsc && vite build` **2,003 modules (`28.87s`)**.
+  - **Exact Next Safe Step:** User runs `git push origin main` manually, pulls & rebuilds `frontend` + restarts containers on Oracle Cloud, and executes `force_reingest=True` 75-day Bhavcopy replay cleanly.
+
 - **BHAVCOPY SPLIT THRESHOLD HARDENING, NSE HOLIDAY CALENDAR ALIGNMENT & CHRONOLOGICAL BACKFILL PROTECTION (`bhavcopy_service.py`, `nse_scraper.py`) (COMPLETE & VERIFIED - 2026-12-01):**
   - **1. Anomalies Caught From Live 75-Day Backfill Output:**
     - `2026-11-05` (`splits_adjusted: 1105`) and `2026-11-09` (`splits_adjusted: 791`) fired false candle adjustments because `NSE_HOLIDAYS_2026` wrongly excluded `2026-11-04` (NSE archives `HTTP 200`, open) and missed Diwali Muhurat `2026-11-08` (`HTTP 200`), `2026-11-10` Balipratipada (`HTTP 404`), and `2026-11-24` Gurunanak Jayanti (`HTTP 404`), while `4%` variance (`abs(ratio - 1.0) > 0.04`) treated normal multi-session moves/dividends as splits.

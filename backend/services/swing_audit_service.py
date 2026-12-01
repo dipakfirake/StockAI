@@ -881,6 +881,79 @@ class SwingAuditService:
                         date_candle_dict[c_date] = c_data
                     valid_candles = sorted(date_candle_dict.items(), key=lambda x: x[0])
 
+                    # ── Corporate Action Continuity Guard (Bonus / Split / Demerger / Merger / Rights) ──
+                    # Prevents fake -50% stop-loss hits when an open audited stock goes ex-bonus/split/demerger.
+                    try:
+                        from backend.services.corporate_actions_service import corporate_actions_service
+                        flat_candles = [dict(c_d) for _, c_d in valid_candles]
+                        corp_actions = await corporate_actions_service.fetch_live_corporate_actions(audit.symbol)
+                        norm_flat, ca_meta = corporate_actions_service.adjust_candles_for_corporate_actions(
+                            flat_candles,
+                            symbol=audit.symbol,
+                            corp_actions=corp_actions,
+                            live_quote=quote if isinstance(quote, dict) else None,
+                        )
+                        if len(norm_flat) == len(valid_candles):
+                            valid_candles = [(valid_candles[k][0], norm_flat[k]) for k in range(len(valid_candles))]
+
+                        raw_buy_chk = float(audit.buy_price or 0.0)
+                        first_bar_close = float(valid_candles[0][1].get("close") or 0.0) if valid_candles else 0.0
+                        # Find any confirmed corporate action on/after recommendation date
+                        post_rec_events = []
+                        for ev in (
+                            list((corp_actions or {}).get("splits") or [])
+                            + list((corp_actions or {}).get("restructuring_events") or [])
+                        ):
+                            ev_dt_str = str(ev.get("ex_date") or "")[:10]
+                            if ev_dt_str and ev_dt_str >= rec_date.isoformat():
+                                post_rec_events.append((ev_dt_str, ev))
+
+                        ca_ratio = (first_bar_close / raw_buy_chk) if (raw_buy_chk > 0 and first_bar_close > 0) else 1.0
+                        matched_post_ev = post_rec_events[0][1] if post_rec_events else None
+                        ca_tag_date = (
+                            post_rec_events[0][0]
+                            if post_rec_events
+                            else valid_candles[-1][0].isoformat()
+                        )
+                        existing_notes = str(audit.notes or "")
+                        already_adj = f"[CA_ADJ:{ca_tag_date}|" in existing_notes
+
+                        needs_level_rescale = (
+                            not already_adj
+                            and (
+                                (ca_ratio <= 0.75 or ca_ratio >= 1.85)
+                                or (matched_post_ev is not None and (ca_ratio <= 0.88 or ca_ratio >= 1.25))
+                            )
+                            and 0.02 <= ca_ratio <= 25.0
+                        )
+                        if needs_level_rescale:
+                            adj_f = float(matched_post_ev.get("factor") or 0.0) if matched_post_ev else 0.0
+                            if adj_f <= 0 or abs(ca_ratio / adj_f - 1.0) > 0.15:
+                                adj_f = round(ca_ratio, 6)
+                            d_f = Decimal(str(adj_f))
+                            orig_buy_snapshot = float(audit.buy_price or 0.0)
+                            for attr_name in (
+                                "buy_price", "user_buy_price", "target_price", "stop_loss",
+                                "target_1", "target_2", "target_3", "dynamic_stop_loss",
+                                "tranche_2_buy_price", "tranche_2_stop_loss", "highest_price_recorded",
+                            ):
+                                cur_v = getattr(audit, attr_name, None)
+                                if cur_v is not None and float(cur_v) > 0:
+                                    setattr(audit, attr_name, (Decimal(str(cur_v)) * d_f).quantize(Decimal("0.0001")))
+                            for old_dp in (audit.daily_prices or []):
+                                for p_attr in ("open_price", "high_price", "low_price", "close_price", "dynamic_sl_day"):
+                                    pv = getattr(old_dp, p_attr, None)
+                                    if pv is not None and float(pv) > 0:
+                                        setattr(old_dp, p_attr, (Decimal(str(pv)) * d_f).quantize(Decimal("0.0001")))
+                            ev_type_lbl = str(
+                                (matched_post_ev or {}).get("event_type")
+                                or (ca_meta.get("event_types")[0] if ca_meta.get("event_types") else "SPLIT_OR_BONUS")
+                            )
+                            ca_note = f"[CA_ADJ:{ca_tag_date}|{ev_type_lbl}|{adj_f:.4f}|orig_buy={orig_buy_snapshot:.2f}]"
+                            audit.notes = f"{existing_notes}\n{ca_note}".strip() if existing_notes else ca_note
+                    except Exception as ca_err:
+                        logger.debug(f"Corporate-action check skipped cleanly for {audit.symbol}: {ca_err}")
+
                     existing_price_map = {p.day_number: p for p in audit.daily_prices}
                     # Effective buy price: User's execution price if bought, else system recommendation price
                     raw_buy = audit.user_buy_price if (audit.user_bought and audit.user_buy_price is not None) else audit.buy_price
@@ -2001,6 +2074,73 @@ class SwingAuditService:
                 max_len = max(len(str(cell.value or '')) for cell in col)
                 col_letter = get_column_letter(col[0].column)
                 ws_closed.column_dimensions[col_letter].width = max(max_len + 3, 12)
+
+            # ─── SHEET 4: CORPORATE ACTIONS & SPLITS CONTINUITY LEDGER ────────────
+            ws_ca = wb.create_sheet(title="Corporate Actions & Splits")
+            ws_ca.views.sheetView[0].showGridLines = True
+            ca_headers = [
+                "Symbol",
+                "Company Name",
+                "Rec Date",
+                "Event Type",
+                "Ex / Sync Date",
+                "Scale Factor",
+                "Original Entry (₹)",
+                "Adjusted Entry (₹)",
+                "Notes / Impact",
+            ]
+            ws_ca.row_dimensions[1].height = 24
+            for col_i, h_txt in enumerate(ca_headers, 1):
+                c = ws_ca.cell(row=1, column=col_i, value=h_txt)
+                c.font = th_font
+                c.fill = th_fill
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                c.border = thin_border
+
+            import re as _re
+            ca_pattern = _re.compile(r"\[CA_ADJ:([^|]+)\|([^|]+)\|([^|]+)\|orig_buy=([^\]]+)\]")
+            ca_row_idx = 2
+            for audit in audits:
+                notes_txt = str(getattr(audit, "notes", "") or "")
+                matches = ca_pattern.findall(notes_txt)
+                if not matches:
+                    continue
+                for ex_dt_s, ev_t_s, fac_s, orig_b_s in matches:
+                    ws_ca.row_dimensions[ca_row_idx].height = 20
+                    try:
+                        orig_f = float(orig_b_s)
+                    except ValueError:
+                        orig_f = 0.0
+                    try:
+                        fac_f = float(fac_s)
+                    except ValueError:
+                        fac_f = 1.0
+                    ca_vals = [
+                        str(audit.symbol).replace(".NS", ""),
+                        audit.company_name or audit.symbol,
+                        audit.recommendation_date.strftime("%d-%m-%Y") if hasattr(audit.recommendation_date, "strftime") else str(audit.recommendation_date),
+                        ev_t_s.replace("_", " ").title(),
+                        ex_dt_s,
+                        f"{fac_f:.4f}x",
+                        orig_f,
+                        float(audit.buy_price or 0.0),
+                        f"Normalized Entry/Target/SL/Day prices by {fac_f:.4f}x to maintain true P&L across {ev_t_s}.",
+                    ]
+                    for col_i, val in enumerate(ca_vals, 1):
+                        c = ws_ca.cell(row=ca_row_idx, column=col_i, value=val)
+                        c.fill = blue_row_fill
+                        c.border = thin_border
+                        if col_i in (7, 8) and isinstance(val, (int, float)):
+                            c.number_format = "₹#,##0.00"
+                    ca_row_idx += 1
+
+            if ca_row_idx == 2:
+                ws_ca.cell(row=2, column=1, value="No corporate bonus/split/demerger adjustments triggered in this cycle.")
+
+            for col in ws_ca.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                col_letter = get_column_letter(col[0].column)
+                ws_ca.column_dimensions[col_letter].width = max(max_len + 3, 14)
 
             # Save workbook to destination path
             audit_dir = get_audit_dir()

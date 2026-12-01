@@ -579,13 +579,14 @@ class BhavcopyService:
         min_price: float = 20.0,
         min_turnover_cr: float = 2.0,
         min_bars: int = 60,
+        mode: str = "LIQUID_MOMENTUM",
     ) -> Tuple[List[dict], Dict[str, List[dict]]]:
         """
         Stages 1 & 2 of the Full-Market NSE + BSE Funnel (ZERO external API calls):
-        - Stage 1: Narrow SQL liquidity filter on `stocks` (`last_close >= 20`, `avg_turnover_cr >= 2.0`).
+        - Stage 1: Narrow SQL liquidity filter on `stocks` (`last_close >= min_price`, `avg_turnover_cr >= min_turnover_cr`).
         - Stage 2: Single batched query loading daily bars for filtered symbols, followed by
-          vectorized NumPy trend/RSI/volume/delivery scoring to shortlist Top `limit` setups
-          along with pre-hydrated candle slices for Stage 3.
+          vectorized NumPy scoring (`LIQUID_MOMENTUM` or `HIGH_PROFIT_NEAR_BEST_BUY`) to shortlist
+          Top `limit` setups along with pre-hydrated candle slices for Stage 3.
         """
         async with AsyncSessionLocal() as db:
             stock_rows = (
@@ -656,10 +657,13 @@ class BhavcopyService:
 
         def _score_universe_sync() -> List[dict]:
             ranked_out: List[dict] = []
+            high_profit_mode = str(mode or "").upper() == "HIGH_PROFIT_NEAR_BEST_BUY"
             for sym, candles in grouped.items():
                 if len(candles) < min_bars:
                     continue
                 closes = np.fromiter((c["close"] for c in candles), dtype=np.float64, count=len(candles))
+                highs = np.fromiter((c["high"] for c in candles), dtype=np.float64, count=len(candles))
+                lows = np.fromiter((c["low"] for c in candles), dtype=np.float64, count=len(candles))
                 vols = np.fromiter((c["volume"] for c in candles), dtype=np.float64, count=len(candles))
                 if len(closes) < min_bars or closes[-1] <= 0:
                     continue
@@ -674,38 +678,92 @@ class BhavcopyService:
                 vol_ratio = float(vols[-1] / avg_vol20) if avg_vol20 > 0 else 1.0
                 ret20 = ((last_c / float(closes[-21])) - 1.0) * 100.0 if len(closes) >= 21 and closes[-21] > 0 else 0.0
 
-                score = 40.0
-                if last_c > ema21:
-                    score += 12.0
-                if last_c > ema50:
-                    score += 12.0
-                if ema50 > ema200:
-                    score += 12.0
-                if 46.0 <= rsi14 <= 68.0:
-                    score += 10.0
-                elif rsi14 > 75.0:
-                    score -= 6.0
-                if vol_ratio >= 1.35:
-                    score += min(10.0, (vol_ratio - 1.0) * 8.0)
-                if 1.0 <= ret20 <= 22.0:
-                    score += 6.0
-
                 meta = meta_by_sym[sym]
                 deliv = meta["delivery_pct"]
-                if deliv >= 45.0:
-                    score += 8.0
-                elif deliv >= 35.0:
-                    score += 4.0
 
-                ranked_out.append({
-                    "symbol": sym,
-                    "funnel_score": round(score, 2),
-                    "rsi_14": round(rsi14, 1),
-                    "vol_ratio": round(vol_ratio, 2),
-                    "delivery_pct": deliv,
-                    "avg_turnover_cr": meta["avg_turnover_cr"],
-                    "exchange": meta["exchange"],
-                })
+                if high_profit_mode:
+                    # Reject deep broken downtrends (falling knives); require primary trend or base stabilization
+                    if last_c < ema200 * 0.94 or last_c < ema50 * 0.92:
+                        continue
+                    best_buy_proxy = max(ema21, ema50 * 0.99) if ema21 > 0 else last_c
+                    dist_best_buy_pct = ((last_c - best_buy_proxy) / best_buy_proxy) * 100.0 if best_buy_proxy > 0 else 0.0
+                    # Estimate structural 11D target headroom from 15-bar ATR & 20-bar range
+                    tr_slice = highs[-15:] - lows[-15:]
+                    atr_est = max(float(np.mean(tr_slice)) if len(tr_slice) > 0 else last_c * 0.02, last_c * 0.015)
+                    swing_hi = float(np.max(highs[-20:])) if len(highs) >= 20 else last_c * 1.05
+                    swing_lo = float(np.min(lows[-20:])) if len(lows) >= 20 else last_c * 0.95
+                    proj_target = max(swing_hi + 0.35 * (swing_hi - swing_lo), best_buy_proxy + 2.8 * atr_est)
+                    est_upside_pct = ((proj_target - last_c) / last_c) * 100.0
+
+                    score = 35.0
+                    if ema50 > ema200:
+                        score += 14.0
+                    # Highest reward when CMP is at or slightly below Best Buy (discount entry zone!)
+                    if -3.5 <= dist_best_buy_pct <= 0.0:
+                        score += 24.0
+                    elif 0.0 < dist_best_buy_pct <= 1.2:
+                        score += 17.0
+                    elif -6.0 <= dist_best_buy_pct < -3.5:
+                        score += 8.0
+                    elif dist_best_buy_pct > 4.0:
+                        score -= 10.0
+
+                    # Upside target potential headroom
+                    score += min(18.0, max(0.0, est_upside_pct * 1.15))
+
+                    # Healthy pullback RSI + accumulation volume + institutional delivery
+                    if 42.0 <= rsi14 <= 64.0:
+                        score += 10.0
+                    elif rsi14 > 74.0:
+                        score -= 8.0
+                    if vol_ratio >= 1.25:
+                        score += min(8.0, (vol_ratio - 1.0) * 6.0)
+                    if deliv >= 45.0:
+                        score += 8.0
+                    elif deliv >= 35.0:
+                        score += 4.0
+
+                    ranked_out.append({
+                        "symbol": sym,
+                        "funnel_score": round(score, 2),
+                        "rsi_14": round(rsi14, 1),
+                        "vol_ratio": round(vol_ratio, 2),
+                        "delivery_pct": deliv,
+                        "avg_turnover_cr": meta["avg_turnover_cr"],
+                        "exchange": meta["exchange"],
+                        "dist_best_buy_pct": round(dist_best_buy_pct, 2),
+                        "est_upside_pct": round(est_upside_pct, 2),
+                    })
+                else:
+                    score = 40.0
+                    if last_c > ema21:
+                        score += 12.0
+                    if last_c > ema50:
+                        score += 12.0
+                    if ema50 > ema200:
+                        score += 12.0
+                    if 46.0 <= rsi14 <= 68.0:
+                        score += 10.0
+                    elif rsi14 > 75.0:
+                        score -= 6.0
+                    if vol_ratio >= 1.35:
+                        score += min(10.0, (vol_ratio - 1.0) * 8.0)
+                    if 1.0 <= ret20 <= 22.0:
+                        score += 6.0
+                    if deliv >= 45.0:
+                        score += 8.0
+                    elif deliv >= 35.0:
+                        score += 4.0
+
+                    ranked_out.append({
+                        "symbol": sym,
+                        "funnel_score": round(score, 2),
+                        "rsi_14": round(rsi14, 1),
+                        "vol_ratio": round(vol_ratio, 2),
+                        "delivery_pct": deliv,
+                        "avg_turnover_cr": meta["avg_turnover_cr"],
+                        "exchange": meta["exchange"],
+                    })
             ranked_out.sort(key=lambda x: x["funnel_score"], reverse=True)
             return ranked_out
 
@@ -713,6 +771,22 @@ class BhavcopyService:
         shortlisted = ranked[:limit]
         candles_by_sym = {item["symbol"]: grouped[item["symbol"]][-250:] for item in shortlisted}
         return shortlisted, candles_by_sym
+
+    @staticmethod
+    async def run_high_profit_near_best_buy_funnel(
+        limit: int = 50,
+        min_price: float = 20.0,
+        min_turnover_cr: float = 3.0,
+        min_bars: int = 60,
+    ) -> Tuple[List[dict], Dict[str, List[dict]]]:
+        """Convenience wrapper for All-India Best-Entry & High-Profit Stage 1-2 Funnel."""
+        return await BhavcopyService.run_local_vectorized_funnel(
+            limit=limit,
+            min_price=min_price,
+            min_turnover_cr=min_turnover_cr,
+            min_bars=min_bars,
+            mode="HIGH_PROFIT_NEAR_BEST_BUY",
+        )
 
 
 def _ema_last(series: np.ndarray, span: int) -> float:
