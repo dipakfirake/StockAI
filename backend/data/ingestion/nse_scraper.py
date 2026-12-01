@@ -45,8 +45,9 @@ NSE_HOLIDAYS_2026 = [
     "2026-05-01",  # Maharashtra Day
     "2026-08-15",  # Independence Day
     "2026-10-02",  # Gandhi Jayanti
-    "2026-10-20",  # Diwali (Muhurat trading only)
-    "2026-11-04",  # Gurunanak Jayanti
+    "2026-10-20",  # Dussehra
+    "2026-11-10",  # Diwali Balipratipada
+    "2026-11-24",  # Gurunanak Jayanti
     "2026-12-25",  # Christmas
 ]
 

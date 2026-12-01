@@ -14,6 +14,15 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01)
 
+- **BHAVCOPY SPLIT THRESHOLD HARDENING, NSE HOLIDAY CALENDAR ALIGNMENT & CHRONOLOGICAL BACKFILL PROTECTION (`bhavcopy_service.py`, `nse_scraper.py`) (COMPLETE & VERIFIED - 2026-12-01):**
+  - **1. Anomalies Caught From Live 75-Day Backfill Output:**
+    - `2026-11-05` (`splits_adjusted: 1105`) and `2026-11-09` (`splits_adjusted: 791`) fired false candle adjustments because `NSE_HOLIDAYS_2026` wrongly excluded `2026-11-04` (NSE archives `HTTP 200`, open) and missed Diwali Muhurat `2026-11-08` (`HTTP 200`), `2026-11-10` Balipratipada (`HTTP 404`), and `2026-11-24` Gurunanak Jayanti (`HTTP 404`), while `4%` variance (`abs(ratio - 1.0) > 0.04`) treated normal multi-session moves/dividends as splits.
+    - Backfilling `2026-08-14..2026-11-23` after `2026-11-25..2026-12-01` regressed `Stock.last_bhavcopy_date` / `last_close` backward to `2026-11-23`.
+  - **2. Fixes & Verification ([bhavcopy_service.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/bhavcopy_service.py), [nse_scraper.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/nse_scraper.py), [test_bhavcopy_funnel_and_privacy.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_bhavcopy_funnel_and_privacy.py)):**
+    - Aligned `NSE_HOLIDAYS_2026` with official NSE archive HTTP statuses (`removed 2026-11-04`, `added 2026-11-10 & 2026-11-24`), tightened `compute_split_adjustment_factor` to genuine corporate-action bounds (`ratio <= 0.75 or ratio >= 1.85` — safe outside `±20%` SEBI circuit limits) restricted to consecutive `1..5` day gaps, preserved newer `Stock` snapshot columns on out-of-order backfills, and added `force_reingest=True` clean chronological replay.
+    - `py_compile`: **0**; `pytest` (`test_bhavcopy_funnel_and_privacy.py` `[7]`): **7 passed in `29.10s`** (plus prior `31 passed` across `test_bhavcopy_funnel_and_privacy.py`, `test_screener_storm_and_starvation.py`, `test_market_data.py`).
+  - **Exact Next Safe Step:** User pushes commit manually (`git push origin main`), pulls & recreates `backend`/`celery_worker`/`celery_beat` on Oracle Cloud, and runs `sync_recent_bhavcopy(max_trading_days=75, force_reingest=True)` once to restore exact raw Aug–Dec exchange prices.
+
 - **CELERY WORKER HEALTHCHECK & REDIS BROKER SOCKET/SEP FIX (`celery_app.py`, `docker-compose.yml`) (COMPLETE & VERIFIED - 2026-12-01):**
   - **1. Live Server Symptoms & Root Cause:**
     - On Oracle Cloud deploy of `3bf078f`, `stockbackend`, `stockbeat`, `stockfrontend`, `stockdb`, and `stockredis` came up healthy, and live Bhavcopy sync ingested `4,897–5,023` NSE+BSE equities per day across 5 days.

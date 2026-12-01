@@ -264,12 +264,14 @@ def parse_bse_udiff_csv(
 def compute_split_adjustment_factor(db_prev_close: float, exchange_prev_close: float) -> Optional[float]:
     """
     Detect corporate actions (splits/bonuses) by comparing the exchange's adjusted
-    `PrvsClsgPric` against the prior stored close. Returns scale factor when variance > 4%.
+    `PrvsClsgPric` against the prior stored close. Uses strict >=25% jump bounds
+    (`<= 0.75` or `>= 1.85`) so normal ±20% circuit moves, ex-dividends, or
+    holiday gaps never falsely trigger historical candle rescaling.
     """
     if db_prev_close <= 0 or exchange_prev_close <= 0:
         return None
     ratio = exchange_prev_close / db_prev_close
-    if abs(ratio - 1.0) > 0.04 and 0.02 <= ratio <= 25.0:
+    if (ratio <= 0.75 or ratio >= 1.85) and 0.02 <= ratio <= 25.0:
         return ratio
     return None
 
@@ -358,35 +360,40 @@ class BhavcopyService:
         # Fetch existing stock close & last bhavcopy date cleanly (narrow columns only -> minimal Postgres/Neon egress)
         existing_rows = (
             await db.execute(
-                select(Stock.symbol, Stock.last_close, Stock.last_bhavcopy_date, Stock.avg_turnover_cr)
+                select(Stock.symbol, Stock.last_close, Stock.last_bhavcopy_date, Stock.avg_turnover_cr, Stock.delivery_pct)
             )
         ).all()
-        existing_map = {r[0]: (r[1], r[2], r[3]) for r in existing_rows}
+        existing_map = {r[0]: (r[1], r[2], r[3], r[4]) for r in existing_rows}
 
         bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
         dialect = bind.dialect.name if bind is not None else "postgresql"
         splits_adjusted = 0
 
-        # Check corporate-action continuity ONLY when advancing chronologically beyond last ingested close
+        # Check corporate-action continuity ONLY across consecutive sessions (1..5 calendar days)
         for rec in records:
             prev_info = existing_map.get(rec.symbol)
             if not prev_info:
                 continue
-            prev_close_db, prev_date_str, _ = prev_info
+            prev_close_db, prev_date_str, _, _ = prev_info
             if prev_close_db and prev_date_str and date_str > str(prev_date_str) and rec.prev_close > 0:
-                factor = compute_split_adjustment_factor(float(prev_close_db), rec.prev_close)
-                if factor is not None:
-                    await db.execute(
-                        text(
-                            "UPDATE candles "
-                            "SET open = open * :f, high = high * :f, low = low * :f, close = close * :f, "
-                            "volume = CAST(volume / :f AS BIGINT) "
-                            "WHERE symbol = :sym AND timeframe = '1d' AND timestamp < :ts"
-                        ),
-                        {"f": factor, "sym": rec.symbol, "ts": bar_ts},
-                    )
-                    splits_adjusted += 1
-                    logger.info(f"[Bhavcopy] Corporate action adjusted for {rec.symbol} on {date_str}: factor={factor:.4f}")
+                try:
+                    day_gap = (trade_date - date.fromisoformat(str(prev_date_str))).days
+                except ValueError:
+                    day_gap = 999
+                if 1 <= day_gap <= 5:
+                    factor = compute_split_adjustment_factor(float(prev_close_db), rec.prev_close)
+                    if factor is not None:
+                        await db.execute(
+                            text(
+                                "UPDATE candles "
+                                "SET open = open * :f, high = high * :f, low = low * :f, close = close * :f, "
+                                "volume = CAST(volume / :f AS BIGINT) "
+                                "WHERE symbol = :sym AND timeframe = '1d' AND timestamp < :ts"
+                            ),
+                            {"f": factor, "sym": rec.symbol, "ts": bar_ts},
+                        )
+                        splits_adjusted += 1
+                        logger.info(f"[Bhavcopy] Corporate action adjusted for {rec.symbol} on {date_str}: factor={factor:.4f}")
 
         now_utc = datetime.now(timezone.utc)
         stock_payloads: List[dict] = []
@@ -395,7 +402,12 @@ class BhavcopyService:
         for rec in records:
             turnover_cr = round(rec.turnover_rs / 10_000_000.0, 4) if rec.turnover_rs > 0 else 0.0
             prev_info = existing_map.get(rec.symbol)
+            prev_close_db = prev_info[0] if prev_info else None
+            prev_date_str = str(prev_info[1]) if (prev_info and prev_info[1]) else None
             prev_avg = float(prev_info[2]) if (prev_info and prev_info[2] is not None) else None
+            prev_deliv = prev_info[3] if prev_info else None
+
+            is_newer_or_equal = not prev_date_str or date_str >= prev_date_str
             # Exponential smoothing of 20D turnover in Crores without expensive historical scans
             smoothed_turnover = round((prev_avg * 0.90) + (turnover_cr * 0.10), 4) if prev_avg is not None else turnover_cr
 
@@ -406,10 +418,10 @@ class BhavcopyService:
                 "isin": rec.isin,
                 "bse_scrip_code": rec.bse_scrip_code,
                 "series": rec.series,
-                "last_close": rec.close,
-                "delivery_pct": rec.delivery_pct,
-                "avg_turnover_cr": smoothed_turnover,
-                "last_bhavcopy_date": date_str,
+                "last_close": rec.close if is_newer_or_equal else (float(prev_close_db) if prev_close_db is not None else rec.close),
+                "delivery_pct": rec.delivery_pct if is_newer_or_equal else prev_deliv,
+                "avg_turnover_cr": smoothed_turnover if is_newer_or_equal else (prev_avg if prev_avg is not None else turnover_cr),
+                "last_bhavcopy_date": date_str if is_newer_or_equal else prev_date_str,
                 "is_active": True,
                 "updated_at": now_utc,
             })
@@ -505,24 +517,33 @@ class BhavcopyService:
         }
 
     @staticmethod
-    async def sync_recent_bhavcopy(max_trading_days: int = 5, pace_seconds: float = 0.75) -> dict:
+    async def sync_recent_bhavcopy(
+        max_trading_days: int = 5,
+        pace_seconds: float = 0.75,
+        force_reingest: bool = False,
+    ) -> dict:
         """
         Ensure recent trading days' NSE+BSE Bhavcopy bars are populated in DB cleanly.
-        Uses narrow SQL existence checks to skip days already ingested.
+        Uses narrow SQL existence checks to skip days already ingested unless `force_reingest=True`.
         """
         async with AsyncSessionLocal() as db:
             # Find dates that already hold full-market Bhavcopy rows (>= 500 symbols/day,
             # so 50-stock watchlist ingestion never masks missing full-exchange Bhavcopy).
-            cutoff = datetime.now(timezone.utc) - timedelta(days=max(15, int(max_trading_days * 1.8)))
-            rows = (
-                await db.execute(
-                    select(Candle.timestamp)
-                    .where(Candle.timeframe == "1d", Candle.timestamp >= cutoff)
-                    .group_by(Candle.timestamp)
-                    .having(func.count(Candle.symbol) >= 500)
-                )
-            ).scalars().all()
-            existing_dates = {dt.date() if hasattr(dt, "date") else dt for dt in rows}
+            existing_dates = set()
+            if force_reingest:
+                await db.execute(text("UPDATE stocks SET last_bhavcopy_date = NULL WHERE last_bhavcopy_date IS NOT NULL"))
+                await db.commit()
+            else:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=max(15, int(max_trading_days * 1.8)))
+                rows = (
+                    await db.execute(
+                        select(Candle.timestamp)
+                        .where(Candle.timeframe == "1d", Candle.timestamp >= cutoff)
+                        .group_by(Candle.timestamp)
+                        .having(func.count(Candle.symbol) >= 500)
+                    )
+                ).scalars().all()
+                existing_dates = {dt.date() if hasattr(dt, "date") else dt for dt in rows}
 
             # Candidate recent trading days (chronological oldest -> newest so split continuity runs forward!)
             candidates: List[date] = []
@@ -538,7 +559,7 @@ class BhavcopyService:
             candidates.reverse()
             synced = []
             for d in candidates:
-                if d in existing_dates:
+                if not force_reingest and d in existing_dates:
                     continue
                 res = await BhavcopyService.ingest_day(db, d)
                 if res["candles_upserted"] > 0:

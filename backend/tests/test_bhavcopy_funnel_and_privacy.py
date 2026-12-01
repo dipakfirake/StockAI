@@ -95,9 +95,14 @@ async def test_nse_and_bse_udiff_parsing_and_isin_dedup():
 
 
 def test_split_adjustment_factor_detection():
+    # Normal daily/circuit moves and small dividends must NOT trigger split rescaling
     assert compute_split_adjustment_factor(1000.0, 1005.0) is None
+    assert compute_split_adjustment_factor(1000.0, 820.0) is None
+    assert compute_split_adjustment_factor(1000.0, 1200.0) is None
+    # True corporate splits / bonuses (>=25% drop or >=85% reverse split) trigger rescaling
     assert pytest.approx(compute_split_adjustment_factor(1000.0, 200.0), rel=1e-4) == 0.2
     assert pytest.approx(compute_split_adjustment_factor(500.0, 250.0), rel=1e-4) == 0.5
+    assert pytest.approx(compute_split_adjustment_factor(100.0, 200.0), rel=1e-4) == 2.0
     assert compute_split_adjustment_factor(0.0, 100.0) is None
 
 
@@ -201,6 +206,32 @@ async def test_ingest_day_corporate_split_continuity_and_funnel_speed():
         assert pytest.approx(float(candles[0].close), rel=1e-3) == 200.0
         assert candles[0].volume == 500_000
         assert pytest.approx(float(candles[1].close), rel=1e-3) == 208.0
+
+        # Out-of-order older historical backfill must NOT overwrite newer Stock snapshot metadata
+        d0 = date(2026, 11, 20)
+        rec_older = [
+            bhav_mod.BhavcopyEquityRecord(
+                symbol="SPLITCO.NS",
+                name="Split Test Co",
+                exchange="NSE",
+                isin="INE111A01011",
+                series="EQ",
+                bse_scrip_code="500111",
+                trade_date=d0,
+                open=945.0,
+                high=960.0,
+                low=940.0,
+                close=950.0,
+                prev_close=948.0,
+                volume=90_000,
+                turnover_rs=85_500_000.0,
+                delivery_pct=42.0,
+            )
+        ]
+        await BhavcopyService.ingest_day(db, d0, records=rec_older)
+        stock_row = (await db.execute(select(Stock).where(Stock.symbol == "SPLITCO.NS"))).scalar_one()
+        assert stock_row.last_bhavcopy_date == d2.isoformat()
+        assert pytest.approx(float(stock_row.last_close), rel=1e-3) == 208.0
 
     # Seed 1,500 liquid & illiquid equities (65 daily bars each) to benchmark Stage 1-2 funnel
     end_dt = date.today()

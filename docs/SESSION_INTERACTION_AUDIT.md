@@ -6256,3 +6256,23 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Local commit created without `git push` per `STRICT NO-AUTO-PUSH GIT RULE`. Live Oracle server awaits `git pull` + `celery_worker`/`celery_beat`/`flower`/`backend` recreate (plus optional `max_trading_days=75` Bhavcopy backfill so `ALL_LIQUID_INDIA` immediately satisfies `min_bars=60`).
 - **Next Safe Step:**
   - User executes `git push origin main`, then runs `cd /home/opc/StockAI && git pull origin main && docker compose up -d --no-build --force-recreate backend celery_worker celery_beat flower && docker compose ps` on Oracle Cloud.
+
+
+---
+
+### Session Entry 119
+- **Timestamp:** 2026-12-01 20:16 IST
+- **User Prompt:** `"is it all okay now?"` (after sharing successful `stockcelery` healthy restart + 67-day `sync_recent_bhavcopy` output showing `splits_adjusted: 1105` on `2026-11-05` and `791` on `2026-11-09`)
+- **Root Cause & Fixes Implemented:**
+  - **Live Archive Verification:** Checked official NSE UDiFF CDN status codes directly (`20261104=200`, `20261108=200`, `20261110=404`, `20261124=404`), confirming `NSE_HOLIDAYS_2026` wrongly treated `2026-11-04` as closed and omitted `2026-11-10` / `2026-11-24`.
+  - **Split Threshold & Backfill Safety ([backend/data/ingestion/nse_scraper.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/nse_scraper.py), [backend/data/ingestion/bhavcopy_service.py](file:///d:/Stock%20Prediction%20System/backend/data/ingestion/bhavcopy_service.py), [backend/tests/test_bhavcopy_funnel_and_privacy.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_bhavcopy_funnel_and_privacy.py)):**
+    1. Updated `NSE_HOLIDAYS_2026` (removed `2026-11-04`; added `2026-11-10`, `2026-11-24`, corrected `2026-10-20` Dussehra comment).
+    2. Tightened `compute_split_adjustment_factor` to genuine corporate-action jumps (`ratio <= 0.75 or ratio >= 1.85`) and restricted auto-rescaling in `ingest_day` to consecutive sessions (`1 <= day_gap <= 5`), eliminating false rescaling across `±20%` circuit moves, ex-dividends, and Muhurat/weekend gaps.
+    3. Guarded `Stock` snapshot columns (`last_close`, `delivery_pct`, `avg_turnover_cr`, `last_bhavcopy_date`) so backfilling older dates never overwrites newer market-close snapshots, and added `force_reingest=True` clean chronological replay in `sync_recent_bhavcopy()`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest`: `test_bhavcopy_funnel_and_privacy.py` (`7 passed in 29.10s`) after final edit; plus `31 passed in 53.70s` across `test_bhavcopy_funnel_and_privacy.py`, `test_screener_storm_and_starvation.py`, and `test_market_data.py` after logic fix.
+- **Running Services/State:**
+  - Local commit created without `git push` per `STRICT NO-AUTO-PUSH GIT RULE`. All 6 Oracle Cloud containers verified healthy (`stockbackend`, `stockbeat`, `stockcelery`, `stockdb`, `stockfrontend`, `stockredis`); `stockflower` starting.
+- **Next Safe Step:**
+  - User runs `git push origin main` locally, then updates Oracle Cloud and runs `sync_recent_bhavcopy(max_trading_days=75, force_reingest=True)` once to overwrite any falsely rescaled Aug–Nov bars with raw exchange closes.
