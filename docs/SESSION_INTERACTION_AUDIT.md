@@ -6276,3 +6276,14 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Local commit created without `git push` per `STRICT NO-AUTO-PUSH GIT RULE`. All 6 Oracle Cloud containers verified healthy (`stockbackend`, `stockbeat`, `stockcelery`, `stockdb`, `stockfrontend`, `stockredis`); `stockflower` starting.
 - **Next Safe Step:**
   - User runs `git push origin main` locally, then updates Oracle Cloud and runs `sync_recent_bhavcopy(max_trading_days=75, force_reingest=True)` once to overwrite any falsely rescaled Aug–Nov bars with raw exchange closes.
+
+
+---
+
+### Session Entry 120
+- **Timestamp:** 2026-12-01 20:22 IST
+- **User Prompt:** `"and are you giving me only "git push origin main" command or you process name of commit and all also because i want all name for commit and all commands to know what committed in that push okay and if not doing now then from now in next commits of git push give me names also for commit that actually whats in that commit and if there is a description can be included with name then its best of all then ."`
+- **Changes Implemented:**
+  - Updated `STRICT NO-AUTO-PUSH GIT RULE` across [AGENTS.md](file:///d:/Stock%20Prediction%20System/AGENTS.md), [GEMINI.md](file:///d:/Stock%20Prediction%20System/GEMINI.md), and [.agents/rules/universal-agent-rules.md](file:///d:/Stock%20Prediction%20System/.agents/rules/universal-agent-rules.md) to require providing the **commit name/title**, a **multi-line description of changes**, and complete copy-pasteable `git` commands on every manual push handoff.
+  - Note: No application code modified; documentation/rules-only update.
+- **Next Safe Step:** User pushes `5af9b79` and this rules commit manually (`git push origin main`), then runs the Oracle Cloud restore & funnel verification commands.
