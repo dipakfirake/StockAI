@@ -411,3 +411,119 @@ async def test_swing_audit_bonus_and_excel_corporate_actions_sheet(tmp_path: Pat
     assert ca_cells[0] == "TECHM"
     assert float(ca_cells[6]) == 1600.0
     assert pytest.approx(float(ca_cells[7]), rel=1e-2) == 800.0
+
+
+@pytest.mark.asyncio
+async def test_recover_previously_closed_bonus_stoploss_and_category_wise_excel_sheet(tmp_path: Path):
+    rec_dt = date(2026, 11, 27)
+    cycle = SwingTradeAuditCycle(
+        id=uuid.uuid4(),
+        cycle_number=2,
+        from_date=date(2026, 11, 26),
+        to_date=date(2026, 12, 10),
+        status="ACTIVE",
+        total_trades=2,
+    )
+    # Exact reproduction of TECHM premature STOPLOSS_HIT from 1:1 bonus (-49.12%)
+    techm_audit = SwingTradeAudit(
+        id=uuid.uuid4(),
+        cycle_id=cycle.id,
+        symbol="TECHM.NS",
+        company_name="Tech Mahindra Ltd",
+        sector="IT & Technology",
+        recommendation_date=rec_dt,
+        buy_price=Decimal("1831.07"),
+        target_price=Decimal("2063.89"),
+        stop_loss=Decimal("1714.66"),
+        target_1=Decimal("1947.48"),
+        target_2=Decimal("2063.89"),
+        status="STOPLOSS_HIT",
+        exit_date=rec_dt,
+        exit_price=Decimal("931.65"),
+        exit_day_number=1,
+        profit_loss_pct=Decimal("-49.12"),
+        realized_pnl_rupees=Decimal("-49120.00"),
+        allocated_capital=Decimal("100000.00"),
+    )
+    techm_audit.daily_prices = []
+
+    sbin_audit = SwingTradeAudit(
+        id=uuid.uuid4(),
+        cycle_id=cycle.id,
+        symbol="SBIN.NS",
+        company_name="State Bank of India",
+        sector="Banking & Financials",
+        recommendation_date=date(2026, 11, 26),
+        buy_price=Decimal("1126.36"),
+        target_price=Decimal("1254.98"),
+        stop_loss=Decimal("1062.05"),
+        status="TARGET_ACHIEVED",
+        exit_date=date(2026, 11, 30),
+        exit_price=Decimal("1255.00"),
+        exit_day_number=3,
+        profit_loss_pct=Decimal("11.42"),
+        realized_pnl_rupees=Decimal("11420.00"),
+        allocated_capital=Decimal("100000.00"),
+    )
+    sbin_audit.daily_prices = []
+    cycle.audits = [techm_audit, sbin_audit]
+
+    techm_candles = [
+        {"timestamp": "2026-11-27T10:00:00+00:00", "open": 900.0, "high": 925.0, "low": 895.0, "close": 906.95, "volume": 2_000_000},
+        {"timestamp": "2026-11-30T10:00:00+00:00", "open": 910.0, "high": 935.0, "low": 905.0, "close": 931.65, "volume": 1_800_000},
+        {"timestamp": "2026-12-01T10:00:00+00:00", "open": 930.0, "high": 942.0, "low": 922.0, "close": 938.00, "volume": 1_700_000},
+    ]
+
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock()
+    mock_db.commit = AsyncMock()
+    mock_db.refresh = AsyncMock()
+    mock_db.rollback = AsyncMock()
+    mock_db.flush = AsyncMock()
+
+    exec_cycle = MagicMock()
+    exec_cycle.scalars.return_value.first.return_value = cycle
+    exec_audits = MagicMock()
+    exec_audits.scalars.return_value.all.return_value = [techm_audit, sbin_audit]
+    mock_db.execute.side_effect = [exec_cycle, exec_audits]
+
+    with (
+        patch("backend.services.swing_audit_service.ensure_swing_audit_schema", new=AsyncMock()),
+        patch("backend.services.swing_audit_service._get_swing_algo_settings", new=AsyncMock(return_value={"coupled_ratchet_enabled": True, "swing_capital_per_trade": 100000.0})),
+        patch("backend.services.swing_audit_service.market_data_service.fetch_quotes_bulk", new=AsyncMock(return_value={"TECHM.NS": {"price": 938.0, "previous_close": 931.65, "open": 930.0}})),
+        patch("backend.services.swing_audit_service.market_data_service.fetch_candles", new=AsyncMock(return_value=techm_candles)),
+        patch("backend.services.corporate_actions_service.corporate_actions_service.fetch_live_corporate_actions", new=AsyncMock(return_value={"splits": [{"event_type": "BONUS", "ex_date": "2026-11-27", "factor": 0.5}], "restructuring_events": []})),
+        patch("backend.services.swing_audit_service.SwingAuditService.generate_excel_workbook", new=AsyncMock(return_value=tmp_path / "cat.xlsx")),
+    ):
+        res = await SwingAuditService.update_daily_prices(mock_db, cycle_id=cycle.id)
+
+    assert res["updated_count"] >= 1
+    assert techm_audit.status == "IN_PROGRESS"
+    assert techm_audit.exit_price is None
+    assert pytest.approx(float(techm_audit.buy_price), rel=1e-2) == 915.54
+    assert "[CA_ADJ:" in (techm_audit.notes or "")
+
+    # Now verify full Excel generation includes Category Wise Performance & Corporate Actions sheets
+    mock_db_xl = MagicMock()
+    mock_db_xl.commit = AsyncMock()
+    exec_cycle_xl = MagicMock()
+    exec_cycle_xl.scalars.return_value.first.return_value = cycle
+    mock_db_xl.execute = AsyncMock(return_value=exec_cycle_xl)
+
+    with (
+        patch("backend.services.swing_audit_service.ensure_swing_audit_schema", new=AsyncMock()),
+        patch("backend.services.swing_audit_service.get_audit_dir", return_value=tmp_path),
+    ):
+        xl_path = await SwingAuditService.generate_excel_workbook(mock_db_xl, cycle.id)
+
+    assert xl_path is not None and xl_path.exists()
+    wb = openpyxl.load_workbook(xl_path)
+    assert "Corporate Actions & Splits" in wb.sheetnames
+    assert "Category Wise Performance" in wb.sheetnames
+    ws_cat = wb["Category Wise Performance"]
+    cat_texts = [str(cell.value) for row in ws_cat.iter_rows() for cell in row if cell.value is not None]
+    assert any("Banking & Financials" in t for t in cat_texts)
+    assert any("IT & Technology" in t for t in cat_texts)
+    assert any("ALL CATEGORIES TOTAL" in t for t in cat_texts)
+    assert any("TECHM" in t for t in cat_texts)
+    assert any("SBIN" in t for t in cat_texts)

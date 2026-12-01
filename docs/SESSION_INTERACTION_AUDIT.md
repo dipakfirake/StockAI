@@ -6311,3 +6311,23 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Local Docker Desktop not running; committed locally with descriptive multi-line message (NO `git push`). Live Oracle server awaits `git push`, `git pull`, `docker compose build frontend`, container recreate, and `force_reingest=True` Bhavcopy replay.
 - **Next Safe Step:**
   - User runs `git push origin main`, pulls & rebuilds frontend + restarts backend/Celery on Oracle Cloud, and executes clean Bhavcopy replay + funnel check.
+
+
+---
+
+### Session Entry 122
+- **Timestamp:** 2026-12-02 00:02 IST
+- **User Prompt:** `"now what i want to check is in our audit excel file seems that tech mahindra stock fails in stoploss but company issues 1:1 bonus thats why it faiil so make our system to hyandle these types of events also as i sain in previous prompt and if you already done it then why didnt it reflects in excel sheet?. and also i want all are now as it is but in another sheet i want the categories wise list of this also means in 1 sheet all calculations based on categories also in same sheet and by same button. like that ."`
+- **Root Cause & Fixes Implemented:**
+  - **Live Cycle #2 Inspection:** User's exported Cycle #2 Excel CSV showed `SW-02-022 TECHM.NS` still marked `STOPLOSS_HIT` (`-49.12%`, `-₹49,120`, exit `27-11-2026` at `₹931.65` vs `₹1831.07`) because `update_daily_prices()` skipped already-closed trades (`if is_closed_audit(audit) and audit.exit_price is not None: continue`) before reaching corporate-action normalization.
+  - **Recovery & Category Sheet ([backend/services/swing_audit_service.py](file:///d:/Stock%20Prediction%20System/backend/services/swing_audit_service.py), [backend/tests/test_high_profit_funnel_and_corp_actions.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_high_profit_funnel_and_corp_actions.py)):**
+    1. Added `_is_suspected_corp_action_exit()` and passed suspected `-22%+` `STOPLOSS_HIT` entries into both `active_audits` prefetch and the chronological evaluation loop, automatically recovering `IN_PROGRESS` status, rescaling Entry/SL/Targets, tagging `[CA_ADJ:...]`, and populating `Corporate Actions & Splits`.
+    2. Added **`Category Wise Performance`** sheet in `generate_excel_workbook()` (same Sync / Download button, preserving existing sheets & 32-column Ledger): includes a Category/Sector summary table (Total, Open, Closed, Wins, Ratchet Locks, SL Hits, Win Rate %, Avg Return %, Capital, Net P&L, Weight % + `ALL CATEGORIES TOTAL`) and the full category-grouped stock list with per-category subtotals.
+    3. Added `test_recover_previously_closed_bonus_stoploss_and_category_wise_excel_sheet` reproducing Cycle #2 `TECHM.NS`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest` (`test_high_profit_funnel_and_corp_actions.py` `[5]`, `test_swing_audit.py` `[17]`, `test_swing_audit_coupled_ratchet.py` `[5]`): **27 passed, 0 failed in `122.73s`**.
+- **Running Services/State:**
+  - Local commit created with descriptive multi-line message (NO `git push`). Live Oracle server awaits `git push`, `git pull`, backend/Celery recreate, and immediate `update_daily_prices` sync to fix `SW-02-022` in PostgreSQL & regenerate the Cycle #2 `.xlsx` file.
+- **Next Safe Step:**
+  - User runs `git push origin main`, pulls & restarts backend/Celery on Oracle Cloud, and triggers `update_daily_prices` before downloading the updated Cycle #2 Excel workbook.

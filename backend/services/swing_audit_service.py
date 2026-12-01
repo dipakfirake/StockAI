@@ -168,6 +168,21 @@ def is_closed_audit(a: Any) -> bool:
     return False
 
 
+def _is_suspected_corp_action_exit(a: Any) -> bool:
+    """
+    Detect closed STOPLOSS_HIT trades that likely triggered falsely from an unadjusted
+    bonus/split/demerger (>=22% single-step price reset) so Sync re-evaluates them once.
+    """
+    if str(getattr(a, "status", "") or "").strip().upper() != "STOPLOSS_HIT":
+        return False
+    if "[CA_ADJ:" in str(getattr(a, "notes", "") or ""):
+        return False
+    buy_p = float(getattr(a, "buy_price", 0.0) or 0.0)
+    exit_p = float(getattr(a, "exit_price", 0.0) or 0.0)
+    pnl_pct = float(getattr(a, "profit_loss_pct", 0.0) or 0.0)
+    return bool(buy_p > 0 and (pnl_pct <= -22.0 or (exit_p > 0 and (exit_p / buy_p) <= 0.78)))
+
+
 _schema_ensured = False
 
 
@@ -679,9 +694,10 @@ class SwingAuditService:
             audits = (await db.execute(audits_stmt)).scalars().all()
 
             # High-performance concurrent pre-fetch of quotes and candles for all active audits
+            # (also re-inspect any closed STOPLOSS_HIT suspected of unadjusted bonus/split/demerger)
             active_audits = [
                 a for a in audits
-                if not (is_closed_audit(a) and a.exit_price is not None)
+                if not (is_closed_audit(a) and a.exit_price is not None) or _is_suspected_corp_action_exit(a)
             ]
 
             active_symbols = list({a.symbol for a in active_audits if a.symbol})
@@ -740,7 +756,8 @@ class SwingAuditService:
 
             for audit in audits:
                 # If trade was already exited in an earlier run, skip candle re-evaluation
-                if is_closed_audit(audit) and audit.exit_price is not None:
+                # unless it was closed by a suspected unadjusted corporate action (-22%+ jump).
+                if is_closed_audit(audit) and audit.exit_price is not None and not _is_suspected_corp_action_exit(audit):
                     continue
 
                 # Fetch daily candles from recommendation date to present
@@ -951,6 +968,18 @@ class SwingAuditService:
                             )
                             ca_note = f"[CA_ADJ:{ca_tag_date}|{ev_type_lbl}|{adj_f:.4f}|orig_buy={orig_buy_snapshot:.2f}]"
                             audit.notes = f"{existing_notes}\n{ca_note}".strip() if existing_notes else ca_note
+                            # Recover any false STOPLOSS_HIT caused by the unadjusted bonus/split/demerger
+                            if str(getattr(audit, "status", "") or "").upper() == "STOPLOSS_HIT":
+                                audit.status = "IN_PROGRESS"
+                                audit.exit_date = None
+                                audit.exit_price = None
+                                audit.exit_day_number = None
+                                audit.profit_loss_pct = Decimal("0.00")
+                                audit.realized_pnl_rupees = Decimal("0.00")
+                                audit.tranche_2_active = False
+                                audit.tranche_2_buy_price = None
+                                audit.tranche_2_stop_loss = None
+                                audit.ratchet_stage = "INITIAL"
                     except Exception as ca_err:
                         logger.debug(f"Corporate-action check skipped cleanly for {audit.symbol}: {ca_err}")
 
@@ -2141,6 +2170,277 @@ class SwingAuditService:
                 max_len = max(len(str(cell.value or "")) for cell in col)
                 col_letter = get_column_letter(col[0].column)
                 ws_ca.column_dimensions[col_letter].width = max(max_len + 3, 14)
+
+            # ─── SHEET 5: CATEGORY-WISE PERFORMANCE & GROUPED STOCK LIST ─────────
+            ws_cat = wb.create_sheet(title="Category Wise Performance")
+            ws_cat.views.sheetView[0].showGridLines = True
+
+            ws_cat.merge_cells("A1:M2")
+            cat_title = ws_cat["A1"]
+            cat_title.value = f"STOCKAI — CATEGORY-WISE PERFORMANCE & AUDIT LIST (CYCLE #{c_cycle_number})"
+            cat_title.font = header_font
+            cat_title.fill = navy_fill
+            cat_title.alignment = Alignment(horizontal="center", vertical="center")
+
+            ws_cat.merge_cells("A3:M3")
+            cat_sub = ws_cat["A3"]
+            cat_sub.value = f"Period: {from_dt_str} to {to_dt_str} | Status: {c_status} | Generated: {datetime.now(timezone.utc).strftime('%d %b %Y %H:%M UTC')}"
+            cat_sub.font = sub_font
+            cat_sub.fill = navy_fill
+            cat_sub.alignment = Alignment(horizontal="center", vertical="center")
+
+            # Group audits by Sector / Category preserving ledger order
+            audits_by_cat: dict[str, list] = defaultdict(list)
+            for idx_a, a in enumerate(audits, 1):
+                cat_name = str(getattr(a, "sector", None) or "Uncategorized").strip() or "Uncategorized"
+                audits_by_cat[cat_name].append((idx_a, a))
+
+            cat_summary_headers = [
+                "Category / Sector",
+                "Total Stocks",
+                "Open",
+                "Closed",
+                "Target Wins",
+                "Ratchet Locks",
+                "Stop Loss Hits",
+                "Win Rate %",
+                "Avg Closed Return %",
+                "Allocated Capital (₹)",
+                "Net Realized P&L (₹)",
+                "Portfolio Weight %",
+            ]
+            cat_row = 5
+            ws_cat.row_dimensions[cat_row].height = 24
+            for col_i, h_txt in enumerate(cat_summary_headers, 1):
+                cell = ws_cat.cell(row=cat_row, column=col_i, value=h_txt)
+                cell.font = th_font
+                cell.fill = th_fill
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                cell.border = thin_border
+            cat_row += 1
+
+            cat_stats_rows = []
+            total_audits_count = max(1, len(audits))
+            for cat_name, items in audits_by_cat.items():
+                cat_auds = [a for _, a in items]
+                closed_auds = [a for a in cat_auds if str(getattr(a, "status", "IN_PROGRESS")) != "IN_PROGRESS"]
+                open_cnt = len(cat_auds) - len(closed_auds)
+                tgt_wins = sum(
+                    1 for a in closed_auds
+                    if str(getattr(a, "status", "")) in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED")
+                    or (str(getattr(a, "status", "")) in ("DAY_11_EXIT", "CLOSED", "EXITED", "COMPLETED", "MANUAL_EXIT", "SQUARED_OFF") and float(getattr(a, "profit_loss_pct", 0.0) or 0.0) > 0)
+                )
+                ratchet_cnt = sum(1 for a in closed_auds if str(getattr(a, "status", "")) == "STOPPED_IN_PROFIT")
+                sl_cnt = sum(1 for a in closed_auds if str(getattr(a, "status", "")) == "STOPLOSS_HIT")
+                win_cnt = tgt_wins + ratchet_cnt
+                cat_wr = round((win_cnt / len(closed_auds)) * 100.0, 1) if closed_auds else 0.0
+                avg_closed_ret = round(
+                    sum(float(getattr(a, "profit_loss_pct", 0.0) or 0.0) for a in closed_auds) / len(closed_auds), 2
+                ) if closed_auds else 0.0
+                alloc_sum = round(sum(float(getattr(a, "allocated_capital", 100000.0) or 100000.0) for a in cat_auds), 2)
+                pnl_sum = round(sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in closed_auds), 2)
+                weight_pct = round((len(cat_auds) / total_audits_count) * 100.0, 1)
+
+                cat_stats_rows.append({
+                    "cat_name": cat_name,
+                    "items": items,
+                    "total": len(cat_auds),
+                    "open": open_cnt,
+                    "closed": len(closed_auds),
+                    "tgt_wins": tgt_wins,
+                    "ratchet_locks": ratchet_cnt,
+                    "sl_hits": sl_cnt,
+                    "win_rate": cat_wr,
+                    "avg_ret": avg_closed_ret,
+                    "alloc": alloc_sum,
+                    "pnl": pnl_sum,
+                    "weight": weight_pct,
+                })
+
+            cat_stats_rows.sort(key=lambda x: (-x["pnl"], -x["total"], x["cat_name"]))
+
+            for st_row in cat_stats_rows:
+                ws_cat.row_dimensions[cat_row].height = 20
+                row_f = green_row_fill if st_row["pnl"] > 0 else (red_row_fill if st_row["pnl"] < 0 else blue_row_fill)
+                vals = [
+                    st_row["cat_name"],
+                    st_row["total"],
+                    st_row["open"],
+                    st_row["closed"],
+                    st_row["tgt_wins"],
+                    st_row["ratchet_locks"],
+                    st_row["sl_hits"],
+                    f"{st_row['win_rate']:.1f}%",
+                    f"{st_row['avg_ret']:+.2f}%",
+                    st_row["alloc"],
+                    st_row["pnl"],
+                    f"{st_row['weight']:.1f}%",
+                ]
+                for col_i, val in enumerate(vals, 1):
+                    cell = ws_cat.cell(row=cat_row, column=col_i, value=val)
+                    cell.fill = row_f
+                    cell.border = thin_border
+                    cell.alignment = Alignment(vertical="center", horizontal="left" if col_i == 1 else "center" if col_i in (2, 3, 4, 5, 6, 7, 8, 9, 12) else "right")
+                    if col_i == 1:
+                        cell.font = Font(name="Calibri", size=10, bold=True)
+                    elif col_i == 10:
+                        cell.number_format = "₹#,##0.00"
+                    elif col_i == 11:
+                        cell.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
+                        cell.font = Font(name="Calibri", size=10, bold=True, color="166534" if st_row["pnl"] >= 0 else "991B1B")
+                cat_row += 1
+
+            # Totals Rollup Row
+            ws_cat.row_dimensions[cat_row].height = 22
+            tot_alloc = sum(r["alloc"] for r in cat_stats_rows)
+            tot_pnl = sum(r["pnl"] for r in cat_stats_rows)
+            tot_vals = [
+                "ALL CATEGORIES TOTAL",
+                sum(r["total"] for r in cat_stats_rows),
+                sum(r["open"] for r in cat_stats_rows),
+                sum(r["closed"] for r in cat_stats_rows),
+                sum(r["tgt_wins"] for r in cat_stats_rows),
+                sum(r["ratchet_locks"] for r in cat_stats_rows),
+                sum(r["sl_hits"] for r in cat_stats_rows),
+                f"{c_win_rate:.1f}%",
+                f"{c_ret:+.2f}%",
+                tot_alloc,
+                tot_pnl,
+                "100.0%" if cat_stats_rows else "0.0%",
+            ]
+            for col_i, val in enumerate(tot_vals, 1):
+                cell = ws_cat.cell(row=cat_row, column=col_i, value=val)
+                cell.fill = navy_fill
+                cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+                cell.border = thin_border
+                cell.alignment = Alignment(vertical="center", horizontal="left" if col_i == 1 else "center" if col_i < 10 or col_i == 12 else "right")
+                if col_i == 10:
+                    cell.number_format = "₹#,##0.00"
+                elif col_i == 11:
+                    cell.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
+
+            # Section 2: Category-Wise Stock Breakdown on same sheet
+            cat_row += 2
+            stock_list_headers = [
+                "Rec #",
+                "Symbol",
+                "Company Name",
+                "Date Recommended",
+                "Buy Price (₹)",
+                "User Bought",
+                "Latest / Exit Price (₹)",
+                "Target Price (₹)",
+                "Stop Loss (₹)",
+                "Audit Status",
+                "Gain / Loss %",
+                "Realized P&L (₹)",
+                "Holding Days",
+            ]
+            section_fill = PatternFill(start_color="334155", end_color="334155", fill_type="solid")
+            subtotal_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+
+            for st_row in cat_stats_rows:
+                ws_cat.row_dimensions[cat_row].height = 22
+                ws_cat.merge_cells(start_row=cat_row, start_column=1, end_row=cat_row, end_column=13)
+                banner = ws_cat.cell(
+                    row=cat_row,
+                    column=1,
+                    value=f"{st_row['cat_name']}  —  {st_row['total']} Stocks | Open: {st_row['open']} | Closed: {st_row['closed']} | Win Rate: {st_row['win_rate']:.1f}% | Category P&L: ₹{st_row['pnl']:+,.2f}",
+                )
+                banner.font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+                banner.fill = section_fill
+                banner.alignment = Alignment(horizontal="left", vertical="center")
+                for col_c in range(1, 14):
+                    ws_cat.cell(row=cat_row, column=col_c).fill = section_fill
+                    ws_cat.cell(row=cat_row, column=col_c).border = thin_border
+                cat_row += 1
+
+                ws_cat.row_dimensions[cat_row].height = 20
+                for col_i, h_txt in enumerate(stock_list_headers, 1):
+                    hc = ws_cat.cell(row=cat_row, column=col_i, value=h_txt)
+                    hc.font = th_font
+                    hc.fill = th_fill
+                    hc.alignment = Alignment(horizontal="center", vertical="center")
+                    hc.border = thin_border
+                cat_row += 1
+
+                for rec_seq, aud in st_row["items"]:
+                    ws_cat.row_dimensions[cat_row].height = 19
+                    dp_map = dp_by_audit.get(aud.id, {})
+                    buy_f = float(aud.buy_price or 0.0)
+                    is_open_trade = str(getattr(aud, "status", "IN_PROGRESS")) == "IN_PROGRESS"
+                    latest_dp = dp_map[max(dp_map.keys())] if dp_map else None
+                    if not is_open_trade and aud.exit_price is not None:
+                        ref_price = float(aud.exit_price)
+                        disp_pct = float(aud.profit_loss_pct or 0.0)
+                        disp_pnl = float(aud.realized_pnl_rupees or 0.0)
+                    elif latest_dp is not None:
+                        ref_price = float(latest_dp.close_price or 0.0)
+                        disp_pct = float(latest_dp.change_pct_from_buy or 0.0)
+                        disp_pnl = 0.0
+                    else:
+                        ref_price = "—"
+                        disp_pct = 0.0
+                        disp_pnl = 0.0
+
+                    rec_s = aud.recommendation_date.strftime("%d-%m-%Y") if hasattr(aud.recommendation_date, "strftime") else str(aud.recommendation_date)
+                    hold_s = f"{aud.exit_day_number} Days" if aud.exit_day_number else f"{len(dp_map)} Days (Active)"
+                    r_f = green_row_fill if (not is_open_trade and disp_pct > 0) or (is_open_trade and disp_pct > 0) else (red_row_fill if (not is_open_trade and disp_pct < 0) else blue_row_fill)
+
+                    s_vals = [
+                        f"SW-{c_cycle_number:02d}-{rec_seq:03d}",
+                        str(aud.symbol).replace(".NS", ""),
+                        aud.company_name or aud.symbol,
+                        rec_s,
+                        buy_f,
+                        "YES" if aud.user_bought else "NO",
+                        ref_price,
+                        float(aud.target_price or 0.0),
+                        float(aud.stop_loss or 0.0),
+                        (aud.status or "").replace("_", " "),
+                        f"{disp_pct:+.2f}%" if ref_price != "—" else "—",
+                        disp_pnl,
+                        hold_s,
+                    ]
+                    for col_i, val in enumerate(s_vals, 1):
+                        sc = ws_cat.cell(row=cat_row, column=col_i, value=val)
+                        sc.fill = r_f
+                        sc.border = thin_border
+                        sc.alignment = Alignment(vertical="center", horizontal="center" if col_i in (1, 4, 6, 10, 11, 13) else "right" if col_i in (5, 7, 8, 9, 12) else "left")
+                        if col_i in (5, 7, 8, 9) and isinstance(val, (int, float)):
+                            sc.number_format = "₹#,##0.00"
+                        elif col_i == 12:
+                            sc.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
+                        elif col_i == 10:
+                            sc.font = status_colors.get(aud.status, Font(name="Calibri", size=10, bold=True))
+                        elif col_i == 11:
+                            sc.font = Font(name="Calibri", size=10, bold=not is_open_trade, color="166534" if disp_pct >= 0 else "991B1B")
+                    cat_row += 1
+
+                # Category Subtotal Row
+                ws_cat.row_dimensions[cat_row].height = 20
+                ws_cat.merge_cells(start_row=cat_row, start_column=1, end_row=cat_row, end_column=10)
+                sub_lbl = ws_cat.cell(row=cat_row, column=1, value=f"SUBTOTAL — {st_row['cat_name']} ({st_row['total']} stocks)")
+                sub_lbl.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+                sub_lbl.alignment = Alignment(horizontal="right", vertical="center")
+                for col_c in range(1, 14):
+                    ws_cat.cell(row=cat_row, column=col_c).fill = subtotal_fill
+                    ws_cat.cell(row=cat_row, column=col_c).border = thin_border
+                sub_pct = ws_cat.cell(row=cat_row, column=11, value=f"{st_row['avg_ret']:+.2f}%")
+                sub_pct.font = Font(name="Calibri", size=10, bold=True, color="166534" if st_row["avg_ret"] >= 0 else "991B1B")
+                sub_pct.alignment = Alignment(horizontal="center", vertical="center")
+                sub_pnl = ws_cat.cell(row=cat_row, column=12, value=st_row["pnl"])
+                sub_pnl.font = Font(name="Calibri", size=10, bold=True, color="166534" if st_row["pnl"] >= 0 else "991B1B")
+                sub_pnl.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
+                sub_cnt = ws_cat.cell(row=cat_row, column=13, value=f"{st_row['open']} Open / {st_row['closed']} Closed")
+                sub_cnt.font = Font(name="Calibri", size=10, bold=True)
+                sub_cnt.alignment = Alignment(horizontal="center", vertical="center")
+                cat_row += 2
+
+            for col in ws_cat.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                col_letter = get_column_letter(col[0].column)
+                ws_cat.column_dimensions[col_letter].width = max(min(max_len + 3, 36), 13)
 
             # Save workbook to destination path
             audit_dir = get_audit_dir()
