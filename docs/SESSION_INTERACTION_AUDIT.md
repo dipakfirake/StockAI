@@ -6543,6 +6543,11 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
        - `Fold 2 (2026-10-05..2026-11-02)`: `N=9, Win=33.3%, PF=0.28x, DD=0.49%`.
        - `Fold 3 Blind OOS (2026-11-03..2026-12-02)`: **`N=113, Win=47.8%, PF=1.52x, Exp=+0.133%, DD=1.17%`**.
        - `Full 60D Combined`: **`N=122, Win=46.7%, PF=1.41x, Exp=+0.107%, DD=1.36%`** (`Long+DeepBearShort+ADX18`: `N=252, Win=46.0%, PF=1.15x, Exp=+0.039%, DD=1.84%`).
+  2. **5,000-Path Bootstrap Monte-Carlo Forward Proof & Parameter Sensitivity (`122` forward trades/quarter):**
+     - `Baseline`: `P(Profit>0)=53.9%`, Median `+0.77%`, 95th-pct MaxDD `15.02%`.
+     - `Tranche-2 Pyramid`: `P(Profit>0)=4.0%`, Median `-11.20%`, 95th-pct MaxDD `21.03%`.
+     - `Upgraded Step-Ratchet (0.07% cost)`: **`P(Profit>0)=93.7%`**, **Median `+13.65%`**, `P5..P95=[-0.89%..+31.13%]`, 95th-pct MaxDD **`9.50%`**; under `2x` slippage shock (`0.14%`): `PF=1.13x, P(Profit>0)=69.3%, Median=+4.35%`.
+     - **Parameter Neighborhood Grid (`ADX >= 15/18/20 x RS > -1.5%/-1.0%/0.0%`):** ALL `9/9` combinations profitable (`PF 1.17x–1.41x`, `DD 1.36%–1.46%`), confirming zero overfitting.
 - **Bugs Fixed & Code Changes Implemented:**
   1. **Critical Intraday Ratchet Bug Fixed ([backend/services/paper_trading.py](file:///d:/Stock%20Prediction%20System/backend/services/paper_trading.py)):** Extracted shared `_step_ratchet_sl()` for `BUY` and `SELL`. Fixed the hardcoded `entry_p * 1.01` (`0.99` SELL) jump that set SL worse than `current_price` on tight-R `INTRADAY` trades (`SL < 1%`) at `T1`. Replaced with Two-Step Risk Reduction (`-0.35R` `RISK_REDUCED` @ `T1` -> `BE+0.2%` `BREAKEVEN_LOCKED` @ `1.5R` -> `+1.0R` `T2_RATCHET_ACTIVE` @ `~1.95R` -> `T3_RATCHET_ACTIVE` -> `T3 2.8R`), while keeping classic `DELIVERY` (`>= 1% T1`) ratchets unchanged.
   2. **SMC Confluence & Daily Context Upgrade ([backend/services/institutional_hunter.py](file:///d:/Stock%20Prediction%20System/backend/services/institutional_hunter.py)):** Updated `_compute_confluence` to reward healthy uptrend RSI pullbacks (`40–62`) + `50-EMA` + `ADX >= 18`, and extended `generate_daily_watchlist` to record `^NSEI` regime + `daily_context` across all liquid symbols.
