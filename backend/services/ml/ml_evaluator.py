@@ -39,7 +39,8 @@ def simulate_coupled_ratchet_portfolio(
     for i in range(len(entry_prices)):
         p_win = float(buy_probabilities[i])
         p_t2 = float(t2_probabilities[i])
-        if p_win < prob_threshold and p_t2 < prob_threshold:
+        p_eff = max(p_win, p_t2)
+        if p_eff < prob_threshold:
             continue
 
         entry = float(entry_prices[i])
@@ -51,9 +52,9 @@ def simulate_coupled_ratchet_portfolio(
         t2_pct = float(np.clip(max(2.05 * sl_pct, 3.0 * a_pct), 0.045, 0.18))
         t1_pct = t1_fraction * t2_pct
 
-        # Net Expectancy pre-filter
-        ev_pct = (p_win * t2_pct - (1.0 - p_win) * sl_pct - round_trip_cost) * 100.0
-        if ev_pct < 1.0:
+        # Net Expectancy pre-filter using effective calibrated win probability
+        ev_pct = (p_eff * t2_pct - (1.0 - p_eff) * sl_pct - round_trip_cost) * 100.0
+        if ev_pct < 0.5:
             continue
 
         hi_arr = highs_windows[i]

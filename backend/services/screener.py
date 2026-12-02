@@ -1311,8 +1311,9 @@ class ScreenerService:
             adx_val = float(indicators.get("adx_14") or indicators.get("adx") or 22.0) if indicators else 22.0
             daily_chg_pct = float(quote.get("change_pct") or 0.0) if isinstance(quote, dict) else 0.0
 
-            # ML + Sweet-Spot RSI conviction confluence boost (without masking bearish regimes)
-            if ml_p_buy >= 0.55 and ml_conf >= 0.65 and 48.0 <= rsi_val <= 68.0 and not is_nifty_bearish:
+            # ML + Sweet-Spot RSI conviction confluence boost (works with both raw and 3-class directional probabilities)
+            ml_dir_buy = ml_p_buy / max(1e-6, ml_p_buy + ml_p_sell)
+            if (ml_p_buy >= 0.55 or (ml_dir_buy >= 0.58 and float(committee["calibrated_win_prob"]) >= 0.52)) and ml_conf >= 0.58 and 46.0 <= rsi_val <= 68.0 and not is_nifty_bearish:
                 raw_conviction += 4.0
 
             total_score = max(0.0, min(100.0, raw_conviction))
@@ -1376,7 +1377,16 @@ class ScreenerService:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
                 elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -2.5:
                     buy_veto_reason = f"Intraday breakdown filter (CMP ₹{current_price:.2f} < 21-EMA ₹{ema_21:.2f}, {daily_chg_pct:+.1f}% today)."
-                elif adx_val < 18.0 and ml_p_buy < 0.55:
+                elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -1.5 and candles:
+                    # Falling-knife red candle filter: block BUY if closing near bottom 25% of today's session range
+                    last_bar = candles[-1] if isinstance(candles[-1], dict) else {}
+                    b_hi = float(last_bar.get("high") or current_price)
+                    b_lo = float(last_bar.get("low") or current_price)
+                    rng_b = b_hi - b_lo
+                    close_pos = ((current_price - b_lo) / rng_b) if rng_b > 0 else 0.5
+                    if close_pos < 0.25:
+                        buy_veto_reason = f"Falling-knife intraday distribution (CMP ₹{current_price:.2f} near day low, {daily_chg_pct:+.1f}%); wait for base stabilization."
+                elif adx_val < 18.0 and ml_p_buy < 0.55 and ml_dir_buy < 0.60:
                     buy_veto_reason = f"Low trend strength filter (ADX {adx_val:.1f} < 18 without ML BUY confirmation)."
 
             if total_score >= buy_threshold and buy_veto_reason is None:

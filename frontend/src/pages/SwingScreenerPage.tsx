@@ -255,6 +255,27 @@ export default function SwingScreenerPage() {
     }
   }
 
+  const applyScreenerResult = (payload: ScreenerResponse) => {
+    setData(payload)
+    // Auto-select a populated tab when active tab is empty (e.g. down market days showing 0 BUY / 7 HOLD)
+    const buyLen = payload?.buy_stocks?.length ?? 0
+    const sellLen = payload?.sell_stocks?.length ?? 0
+    const holdLen = payload?.hold_stocks?.length ?? 0
+    const allLen = payload?.all_results?.length ?? 0
+    if (allLen > 0) {
+      setActiveTab(prev => {
+        if (prev === 'BUY' && buyLen === 0) {
+          if (holdLen > 0 && sellLen === 0) return 'HOLD'
+          if (sellLen > 0 && holdLen === 0) return 'SELL'
+          return 'ALL'
+        }
+        if (prev === 'SELL' && sellLen === 0) return buyLen > 0 ? 'BUY' : 'ALL'
+        if (prev === 'HOLD' && holdLen === 0) return buyLen > 0 ? 'BUY' : 'ALL'
+        return prev
+      })
+    }
+  }
+
   const fetchScreener = async (forceRefresh = false) => {
     const gen = ++scanGenerationRef.current
     if (forceRefresh) setRefreshing(true)
@@ -269,7 +290,7 @@ export default function SwingScreenerPage() {
 
       const initialJob = startRes.data
       if (initialJob?.status === 'completed' && initialJob?.result) {
-        setData(initialJob.result)
+        applyScreenerResult(initialJob.result)
         setScanProgress(null)
         setScanMeta({})
         if (forceRefresh) toast.success('Market scan updated successfully')
@@ -278,7 +299,7 @@ export default function SwingScreenerPage() {
 
       // Immediately show LKG snapshot while background scan progresses if available
       if (initialJob?.cached_data) {
-        setData(initialJob.cached_data)
+        applyScreenerResult(initialJob.cached_data)
         setLoading(false)
       }
       const initPct = typeof initialJob?.progress === 'number' ? initialJob.progress : 5
@@ -294,7 +315,7 @@ export default function SwingScreenerPage() {
       if (!jobId) {
         const fallbackRes = await marketApi.getScreener(sector, forceRefresh)
         if (scanGenerationRef.current !== gen) return
-        setData(fallbackRes.data)
+        applyScreenerResult(fallbackRes.data)
         if (forceRefresh) toast.success('Market scan updated successfully')
         return
       }
@@ -342,7 +363,7 @@ export default function SwingScreenerPage() {
         })
 
         if (job?.status === 'completed' && job?.result) {
-          setData(job.result)
+          applyScreenerResult(job.result)
           setScanProgress(null)
           setScanMeta({})
           if (forceRefresh) toast.success('Market scan updated successfully')
@@ -362,7 +383,7 @@ export default function SwingScreenerPage() {
         const fallbackRes = await marketApi.getScreener(sector, false)
         if (scanGenerationRef.current !== gen) return
         if (fallbackRes?.data && (fallbackRes.data.buy_stocks?.length || fallbackRes.data.hold_stocks?.length || fallbackRes.data.all_results?.length)) {
-          setData(fallbackRes.data)
+          applyScreenerResult(fallbackRes.data)
           toast.info('Market scan is finalizing in the background. Showing latest verified setups.')
           return
         }
@@ -474,8 +495,11 @@ export default function SwingScreenerPage() {
             onChange={(e) => {
               const nextSec = e.target.value
               setSector(nextSec)
-              if (nextSec === 'ALL_INDIA_HIGH_PROFIT' && topCap === 0) {
-                setTopCap(50)
+              if (nextSec === 'ALL_INDIA_HIGH_PROFIT') {
+                if (topCap === 0) setTopCap(50)
+              } else {
+                setBelowBestBuyOnly(false)
+                setTopCap(0)
               }
             }}
             style={{ flex: '1 1 170px', minWidth: 0, fontWeight: 500, padding: '7px 10px' }}

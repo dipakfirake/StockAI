@@ -569,6 +569,36 @@ def compute_target_3class(
     return compute_target_volatility_adaptive(df, horizon=horizon)
 
 
+def normalize_feature_matrix(arr: np.ndarray, col_names: list[str] | None = None) -> np.ndarray:
+    """
+    Scale-balance all 48 features into ~[-3, +3] BEFORE [-10, 10] clipping so raw 0..100
+    oscillators (rsi_14, stoch_k, cci_20, williams_r, mfi_14, adx_14) are NEVER saturated
+    to constants and percentage ratios (atr_pct, ema9_ratio, etc.) are comparable in LayerNorm.
+    """
+    out = np.asarray(arr, dtype=np.float32).copy()
+    names = col_names or FEATURE_NAMES
+    ratio_mult_20 = {
+        "atr_pct", "ema9_ratio", "ema21_ratio", "ema_cross", "golden_death_cont",
+        "price_return_5d", "price_return_20d", "price_acceleration", "rs_momentum_20d",
+        "garman_klass_vol_14", "idiosyncratic_alpha_20d", "nifty_trend_regime", "downside_dev_20d",
+    }
+    for j, name in enumerate(names):
+        if j >= out.shape[1]:
+            break
+        if name in ("rsi_14", "stoch_k", "mfi_14"):
+            out[:, j] = (out[:, j] - 50.0) / 25.0
+        elif name == "williams_r":
+            out[:, j] = (out[:, j] + 50.0) / 25.0
+        elif name == "cci_20":
+            out[:, j] = out[:, j] / 100.0
+        elif name == "adx_14":
+            out[:, j] = (out[:, j] - 25.0) / 15.0
+        elif name in ratio_mult_20:
+            out[:, j] = out[:, j] * 20.0
+    out = np.clip(out, -10.0, 10.0)
+    return np.nan_to_num(out, nan=0.0, posinf=10.0, neginf=-10.0)
+
+
 def build_sequences(
     df: pd.DataFrame,
     features: list[str] | None = None,
@@ -600,12 +630,8 @@ def build_sequences(
             np.empty(0),
         )
 
-    feat_arr = df_clean[valid_cols].values.astype(np.float32)
+    feat_arr = normalize_feature_matrix(df_clean[valid_cols].values.astype(np.float32), valid_cols)
     target_arr = df_clean["target"].values.astype(np.int64) if has_target else np.zeros(n, dtype=np.int64)
-
-    # Defensive clipping prevents exploding gradients
-    feat_arr = np.clip(feat_arr, -10.0, 10.0)
-    feat_arr = np.nan_to_num(feat_arr, nan=0.0, posinf=10.0, neginf=-10.0)
 
     X_seq, y_seq, idx_seq = [], [], []
     for i in range(window, n + 1 if not has_target else n):
@@ -637,9 +663,7 @@ def build_latest_sequence(
     if len(df_clean) < window:
         return None
 
-    feat_arr = df_clean[valid_cols].iloc[-window:].values.astype(np.float32)
-    feat_arr = np.clip(feat_arr, -10.0, 10.0)
-    feat_arr = np.nan_to_num(feat_arr, nan=0.0, posinf=10.0, neginf=-10.0)
+    feat_arr = normalize_feature_matrix(df_clean[valid_cols].iloc[-window:].values.astype(np.float32), valid_cols)
     return feat_arr
 
 
@@ -661,10 +685,6 @@ def build_tabular_features(
     needed = valid_cols + ["target"]
     df_clean = df[needed].dropna()
 
-    X = df_clean[valid_cols].values.astype(np.float32)
+    X = normalize_feature_matrix(df_clean[valid_cols].values.astype(np.float32), valid_cols)
     y = df_clean["target"].values.astype(np.int64)
-
-    X = np.clip(X, -10.0, 10.0)
-    X = np.nan_to_num(X, nan=0.0, posinf=10.0, neginf=-10.0)
-
     return X, y

@@ -10,80 +10,84 @@
     "largecap": {
       "samples_train": 19208,
       "samples_oos": 10136,
-      "auc_roc": 0.5064,
-      "brier_score": 0.1644
+      "trees": 27,
+      "auc_roc": 0.4758,
+      "brier_score": 0.1651
     },
     "smallcap": {
       "samples_train": 29841,
       "samples_oos": 15747,
-      "auc_roc": 0.5138,
-      "brier_score": 0.1695
+      "trees": 3,
+      "auc_roc": 0.4416,
+      "brier_score": 0.1698
     }
   },
   "specialized_prebuy": {
     "prebuy_fill": {
-      "auc_roc": 0.7683,
-      "brier_score": 0.1056
+      "auc_roc": 0.7733,
+      "brier_score": 0.1059
     },
     "t2_given_entry": {
-      "auc_roc": 0.5267,
-      "brier_score": 0.1519
+      "auc_roc": 0.5263,
+      "brier_score": 0.2572
     }
   },
   "dl_training": {
     "lstm": {
       "best_val_loss": 0.5497,
-      "val_acc_pct": 59.67
+      "val_acc_pct": 59.67,
+      "reused_checkpoint": true
     },
     "transformer": {
       "best_val_loss": 0.5494,
-      "val_acc_pct": 59.67
+      "val_acc_pct": 59.67,
+      "reused_checkpoint": true
     }
   },
   "oos_classification": {
     "ensemble_raw": {
-      "auc_roc": 0.6089,
-      "brier_score": 0.1631
+      "auc_roc": 0.6031,
+      "brier_score": 0.1632
     },
     "ensemble_calibrated": {
-      "auc_roc": 0.5813,
-      "brier_score": 0.1825
+      "auc_roc": 0.6031,
+      "brier_score": 0.163
     },
     "lstm_oos": {
-      "auc_roc": 0.4538,
-      "brier_score": 0.1648
+      "auc_roc": 0.4881,
+      "brier_score": 0.1696
     },
     "transformer_oos": {
-      "auc_roc": 0.4228,
-      "brier_score": 0.1654
+      "auc_roc": 0.4547,
+      "brier_score": 0.1728
     }
   },
   "oos_portfolio_net_of_cost": {
-    "trades": 914,
-    "win_rate_pct": 57.88,
-    "profit_factor": 2.08,
-    "expectancy_pct": 2.348,
-    "total_return_pct": 731.34,
-    "max_drawdown_pct": 5.11,
-    "whipsaw_losses": 319
+    "trades": 4770,
+    "win_rate_pct": 50.63,
+    "profit_factor": 1.156,
+    "expectancy_pct": 0.348,
+    "total_return_pct": 384.56,
+    "max_drawdown_pct": 21.67,
+    "whipsaw_losses": 1806
   },
   "queue_b_params": {
     "sl_atr_mult": 1.75,
     "sl_atr_mult_largecap": 1.55,
     "t1_ratchet_fraction": 0.5,
     "min_ev_pct_buy": 1.5,
-    "min_calibrated_win_prob": 0.52,
+    "min_calibrated_win_prob": 0.6,
     "round_trip_cost_pct": 0.2,
     "sector_multipliers": {},
     "validation_metrics": {
-      "trades": 237,
-      "win_rate_pct": 92.83,
-      "profit_factor": 40.969,
-      "expectancy_pct": 7.377,
-      "total_return_pct": 468.82,
-      "max_drawdown_pct": 0.92,
-      "whipsaw_losses": 4
+      "trades": 2608,
+      "win_rate_pct": 59.36,
+      "profit_factor": 1.957,
+      "expectancy_pct": 1.467,
+      "total_return_pct": 4286.5,
+      "max_drawdown_pct": 7.68,
+      "whipsaw_losses": 612
     }
   },
-  "timestamp_utc": 1796158634.2494767
+  "timestamp_utc": 1796194244.7120337
 }

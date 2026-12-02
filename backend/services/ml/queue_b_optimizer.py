@@ -76,7 +76,7 @@ def optimize_queue_b_parameters(
 
     for sl_mult in (1.35, 1.50, 1.75):
         for t1_frac in (0.50, 0.55, 0.62):
-            for prob_th in (0.52, 0.56, 0.60):
+            for prob_th in (0.50, 0.53, 0.56, 0.60):
                 sim = simulate_coupled_ratchet_portfolio(
                     buy_probabilities,
                     t2_probabilities,
@@ -95,7 +95,7 @@ def optimize_queue_b_parameters(
                 pf = sim["profit_factor"]
                 exp_val = sim["expectancy_pct"]
                 score = (pf - 1.0) * np.sqrt(trades) + max(0.0, exp_val) * 2.0
-                if score > best_score and exp_val > 0.3:
+                if score > best_score and exp_val > 0.2:
                     best_score = score
                     best_cfg = {
                         **DEFAULT_QUEUE_B_PARAMS,

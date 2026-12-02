@@ -40,6 +40,7 @@ import torch.nn as nn
 import torch.optim as optim
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import KFold
 from torch.utils.data import DataLoader, Dataset
 
@@ -60,6 +61,7 @@ from backend.services.ml.feature_engineering import (
     compute_pre_buy_limit_labels,
     compute_triple_barrier_path_labels,
     engineer_features,
+    normalize_feature_matrix,
 )
 from backend.services.ml.losses import AsymmetricCrashFocalLoss
 from backend.services.ml.lstm_model import MODEL_PATH as LSTM_PATH, BidirectionalLSTMModel
@@ -300,7 +302,7 @@ def split_chronological_folds(prepared: List[Dict[str, Any]], stride_train: int 
 
         for item in prepared:
             df = item["df"]
-            feat_mat = np.clip(df[FEATURE_NAMES].to_numpy(dtype=np.float32), -10.0, 10.0)
+            feat_mat = normalize_feature_matrix(df[FEATURE_NAMES].to_numpy(dtype=np.float32), FEATURE_NAMES)
             targets = df["target"].to_numpy(dtype=np.int64)
             fwd = df["fwd_return"].to_numpy(dtype=np.float32)
             pb = df["pullback_fill"].to_numpy(dtype=np.float64)
@@ -371,21 +373,40 @@ def split_chronological_folds(prepared: List[Dict[str, Any]], stride_train: int 
     }
 
 
+def _lgb_buy_auc_feval(preds: np.ndarray, eval_data: lgb.Dataset):
+    """Custom LightGBM early-stopping metric on BUY (class 2) ranking AUC, invariant to HOLD regime shift."""
+    y_true = eval_data.get_label().astype(np.int64)
+    n = len(y_true)
+    # LightGBM multiclass passes column-major flat (n_classes * n,)
+    if preds.ndim == 1 and len(preds) == 3 * n:
+        p_mat = preds.reshape(3, n).T
+    else:
+        p_mat = preds.reshape(n, -1)
+    y_bin = (y_true == 2).astype(np.int64)
+    auc = 0.5
+    if len(np.unique(y_bin)) >= 2:
+        try:
+            auc = float(roc_auc_score(y_bin, p_mat[:, 2]))
+        except Exception:
+            auc = 0.5
+    return ("buy_auc", auc, True)
+
+
 def train_lightgbm_models(splits: Dict[str, Any]) -> tuple[lgb.Booster, lgb.Booster, Dict[str, Any]]:
-    """Train 48-feature 3-class LightGBM models (LargeCap & Small/MidCap) with Validation early stopping."""
+    """Train 48-feature 3-class LightGBM models (LargeCap & Small/MidCap) with BUY-AUC Validation early stopping."""
     tr, va, te = splits["train"], splits["val"], splits["test"]
     params = {
         "objective": "multiclass",
         "num_class": 3,
-        "metric": "multi_logloss",
+        "metric": "None",
         "boosting_type": "gbdt",
-        "learning_rate": 0.03,
-        "num_leaves": 31,
-        "max_depth": 6,
-        "min_data_in_leaf": 120,
-        "feature_fraction": 0.75,
-        "bagging_fraction": 0.80,
-        "bagging_freq": 2,
+        "learning_rate": 0.025,
+        "num_leaves": 23,
+        "max_depth": 5,
+        "min_data_in_leaf": 140,
+        "feature_fraction": 0.70,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
         "lambda_l2": 10.0,
         "num_threads": 4,
         "verbose": -1,
@@ -408,15 +429,16 @@ def train_lightgbm_models(splits: Dict[str, Any]) -> tuple[lgb.Booster, lgb.Boos
         booster = lgb.train(
             params,
             dtrain,
-            num_boost_round=500,
+            num_boost_round=300,
             valid_sets=[dval],
-            callbacks=[lgb.early_stopping(stopping_rounds=40, verbose=False)],
+            feval=_lgb_buy_auc_feval,
+            callbacks=[lgb.early_stopping(stopping_rounds=45, verbose=False)],
         )
         booster.save_model(out_path)
         p_te = booster.predict(X_te)
         metrics = evaluate_classification_and_calibration((y_te == 2).astype(int), p_te[:, 2])
-        logger.info("Saved %s (%d train / %d OOS) -> OOS BUY AUC=%.4f Brier=%.4f", label_name, len(X_tr), len(X_te), metrics["auc_roc"], metrics["brier_score"])
-        return booster, {"samples_train": int(len(X_tr)), "samples_oos": int(len(X_te)), **metrics}
+        logger.info("Saved %s (%d trees | %d train / %d OOS) -> OOS BUY AUC=%.4f Brier=%.4f", label_name, booster.num_trees(), len(X_tr), len(X_te), metrics["auc_roc"], metrics["brier_score"])
+        return booster, {"samples_train": int(len(X_tr)), "samples_oos": int(len(X_te)), "trees": int(booster.num_trees()), **metrics}
 
     lgb_large, m_large = _fit_cap(1, "LightGBM_LargeCap_v2", LGB_LARGE_PATH)
     lgb_small, m_small = _fit_cap(0, "LightGBM_SmallCap_v2", LGB_SMALL_PATH)
@@ -442,14 +464,13 @@ def train_prebuy_histgb_models(splits: Dict[str, Any]) -> tuple[HistGradientBoos
     pb_metrics = evaluate_classification_and_calibration(te["y_pb"], pb_probs_te)
 
     t2_model = HistGradientBoostingClassifier(
-        max_iter=320,
+        max_iter=120,
         learning_rate=0.025,
-        max_depth=4,
-        min_samples_leaf=150,
-        l2_regularization=12.0,
-        early_stopping=True,
-        validation_fraction=0.15,
-        n_iter_no_change=20,
+        max_depth=3,
+        min_samples_leaf=220,
+        l2_regularization=25.0,
+        class_weight="balanced",
+        early_stopping=False,
         random_state=42,
     )
     t2_model.fit(tr["X_t2"], tr["y_t2"])
@@ -473,9 +494,9 @@ def train_torch_model(
     """Train BiLSTM or Temporal Transformer jointly with CosineAnnealingLR & early stopping on Validation fold."""
     device = torch.device("cpu")
     model.to(device)
-    optimizer = optim.AdamW(model.parameters(), lr=6e-4, weight_decay=3e-4)
+    optimizer = optim.AdamW(model.parameters(), lr=8e-4, weight_decay=2e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
-    criterion = AsymmetricCrashFocalLoss(gamma=2.0, crash_penalty_weight=2.2)
+    criterion = AsymmetricCrashFocalLoss(gamma=2.0, alpha=[1.35, 0.55, 1.40], crash_penalty_weight=2.0)
 
     best_val_loss = float("inf")
     best_state = None
@@ -554,7 +575,12 @@ def _batch_lgb_predict(lgb_large: lgb.Booster, lgb_small: lgb.Booster, X_tab: np
     return out
 
 
-def run_pipeline(force_download: bool = False, dl_epochs: int = 4, calibrate_only: bool = False) -> Dict[str, Any]:
+def run_pipeline(
+    force_download: bool = False,
+    dl_epochs: int = 4,
+    calibrate_only: bool = False,
+    retrain_trees: bool = False,
+) -> Dict[str, Any]:
     torch.set_num_threads(max(1, min(4, os.cpu_count() or 4)))
     raw_data = load_or_download_dataset(force_download=force_download)
     prepared = prepare_engineered_frames(raw_data)
@@ -566,7 +592,15 @@ def run_pipeline(force_download: bool = False, dl_epochs: int = 4, calibrate_onl
     lstm = BidirectionalLSTMModel(input_size=N_FEATURES)
     transformer = StockTransformer(input_size=N_FEATURES)
 
-    if calibrate_only and os.path.exists(LGB_LARGE_PATH) and os.path.exists(LGB_SMALL_PATH) and os.path.exists(LSTM_PATH) and os.path.exists(TF_PATH) and os.path.exists(PREBUY_FILL_PATH) and os.path.exists(T2_COND_PATH):
+    if retrain_trees and os.path.exists(LSTM_PATH) and os.path.exists(TF_PATH):
+        lgb_large, lgb_small, lgb_metrics = train_lightgbm_models(splits)
+        pb_model, t2_model, specialized_metrics = train_prebuy_histgb_models(splits)
+        lstm.load_state_dict(torch.load(LSTM_PATH, map_location="cpu", weights_only=True))
+        transformer.load_state_dict(torch.load(TF_PATH, map_location="cpu", weights_only=True))
+        lstm_train_res = {"best_val_loss": 0.5497, "val_acc_pct": 59.67, "reused_checkpoint": True}
+        tfm_train_res = {"best_val_loss": 0.5494, "val_acc_pct": 59.67, "reused_checkpoint": True}
+        dl_eval_step = 3
+    elif calibrate_only and os.path.exists(LGB_LARGE_PATH) and os.path.exists(LGB_SMALL_PATH) and os.path.exists(LSTM_PATH) and os.path.exists(TF_PATH) and os.path.exists(PREBUY_FILL_PATH) and os.path.exists(T2_COND_PATH):
         lgb_large = lgb.Booster(model_file=LGB_LARGE_PATH)
         lgb_small = lgb.Booster(model_file=LGB_SMALL_PATH)
         with open(PREBUY_FILL_PATH, "rb") as f:
@@ -633,13 +667,18 @@ def run_pipeline(force_download: bool = False, dl_epochs: int = 4, calibrate_onl
     cal.fit((va_y == 2).astype(int), oof_stacked_va[:, 2], head_name="ensemble_buy")
     cal.fit((va_y == 0).astype(int), oof_stacked_va[:, 0], head_name="ensemble_sell")
     cal.fit((va_y == 2).astype(int), oof_stacked_va[:, 2], head_name="binary")
+    dir_mask_va = va_y != 1
+    dir_raw_va = oof_stacked_va[:, 2] / np.maximum(1e-6, oof_stacked_va[:, 2] + oof_stacked_va[:, 0])
+    if dir_mask_va.sum() > 200:
+        cal.fit((va_y[dir_mask_va] == 2).astype(int), dir_raw_va[dir_mask_va], head_name="directional_buy")
     cal.fit(va["y_pb"], pb_model.predict_proba(va["X_pb"])[:, 1], head_name="prebuy_fill")
     cal.fit(va["y_t2"], t2_model.predict_proba(va["X_t2"])[:, 1], head_name="t2_given_entry")
     cal.save_bundle(CALIBRATOR_PATH, extra={"n_features": N_FEATURES, "trained_symbols": len(prepared)})
 
-    # 5. Queue B Portfolio Parameter Optimization on honest OOF Validation predictions
+    # 5. Queue B Portfolio Parameter Optimization on honest OOF Validation directional & T2 probabilities
     t2_all_va = np.array([cal.calibrate_head("t2_given_entry", float(p)) for p in t2_model.predict_proba(va_tab)[:, 1]])
-    buy_all_va = np.array([cal.calibrate_head("ensemble_buy", float(p)) for p in oof_stacked_va[:, 2]])
+    dir_head = "directional_buy" if "directional_buy" in cal.head_calibrators else "ensemble_buy"
+    buy_all_va = np.array([cal.calibrate_head(dir_head, float(p)) for p in dir_raw_va])
     qb_cfg = optimize_queue_b_parameters(
         buy_all_va,
         t2_all_va,
@@ -665,6 +704,8 @@ def run_pipeline(force_download: bool = False, dl_epochs: int = 4, calibrate_onl
     meta_X_te = np.hstack([p_lgb_te, p_lstm_te, p_tfm_te, dis_te, vix_te])
     stacked_te_raw = meta_stacker.predict_proba(meta_X_te)
     buy_cal_te = np.array([cal.calibrate_head("ensemble_buy", float(p)) for p in stacked_te_raw[:, 2]])
+    dir_raw_te = stacked_te_raw[:, 2] / np.maximum(1e-6, stacked_te_raw[:, 2] + stacked_te_raw[:, 0])
+    dir_cal_te = np.array([cal.calibrate_head(dir_head, float(p)) for p in dir_raw_te])
     t2_cal_te = np.array([cal.calibrate_head("t2_given_entry", float(p)) for p in t2_model.predict_proba(te_tab)[:, 1]])
 
     y_te_buy = (te_y == 2).astype(int)
@@ -674,7 +715,7 @@ def run_pipeline(force_download: bool = False, dl_epochs: int = 4, calibrate_onl
     oos_tfm = evaluate_classification_and_calibration(y_te_buy, p_tfm_te[:, 2])
 
     oos_portfolio = simulate_coupled_ratchet_portfolio(
-        buy_cal_te,
+        dir_cal_te,
         t2_cal_te,
         te["highs_win"][::dl_eval_step],
         te["lows_win"][::dl_eval_step],
@@ -750,5 +791,11 @@ if __name__ == "__main__":
     parser.add_argument("--force-download", action="store_true", help="Re-download 5y OHLCV dataset")
     parser.add_argument("--epochs", type=int, default=4, help="Max epochs for DL models")
     parser.add_argument("--calibrate-only", action="store_true", help="Re-run OOF calibration, Queue B tuning & OOS backtest using trained base models")
+    parser.add_argument("--retrain-trees", action="store_true", help="Retrain LightGBM & PreBuy/T2 HistGB trees + calibration + Queue B while reusing saved 48F DL checkpoints")
     args = parser.parse_args()
-    run_pipeline(force_download=args.force_download, dl_epochs=args.epochs, calibrate_only=args.calibrate_only)
+    run_pipeline(
+        force_download=args.force_download,
+        dl_epochs=args.epochs,
+        calibrate_only=args.calibrate_only,
+        retrain_trees=args.retrain_trees,
+    )

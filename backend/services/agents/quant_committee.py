@@ -225,7 +225,15 @@ class QuantCommittee:
                 base_prob -= 0.06
             t2_prob_model = float(np.clip(base_prob, 0.20, 0.78))
 
-        calibrated_win_prob = round(float(np.clip(0.55 * t2_prob_model + 0.45 * max(p_buy, ml_conf * 0.68), 0.18, 0.82)), 4)
+        p_buy_dir = p_buy / max(1e-6, p_buy + p_sell)
+        dir_cal = p_buy_dir
+        if "directional_buy" in getattr(calibrator, "head_calibrators", {}):
+            dir_cal = float(calibrator.calibrate_head("directional_buy", p_buy_dir))
+        eff_signal = max(dir_cal, float(t2_prob_model), p_buy)
+        calibrated_win_prob = round(
+            float(np.clip(0.70 * eff_signal + 0.30 * float(t2_prob_model), 0.18, 0.82)),
+            4,
+        )
         opinions.append(AgentOpinion(
             agent="QuantMLEnsembleAgent",
             verdict="VETO" if is_uncertain else ("BULLISH" if calibrated_win_prob >= 0.54 and p_sell < 0.45 else "CAUTION"),

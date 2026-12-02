@@ -3,27 +3,27 @@
     "model": "LargeCap_Institutional_48F",
     "total_candles_trained": 19208,
     "validation_method": "Chronological Purged Walk-Forward (16d embargo)",
-    "oos_buy_auc": 0.5064,
-    "oos_brier": 0.1644
+    "oos_buy_auc": 0.4758,
+    "oos_brier": 0.1651
   },
   "Small_Mid_Cap": {
     "model": "SmallCap_Institutional_48F",
     "total_candles_trained": 29841,
     "validation_method": "Chronological Purged Walk-Forward (16d embargo)",
-    "oos_buy_auc": 0.5138,
-    "oos_brier": 0.1695
+    "oos_buy_auc": 0.4416,
+    "oos_brier": 0.1698
   },
   "Ensemble_OOS": {
-    "auc_roc": 0.5813,
-    "brier_score": 0.1825
+    "auc_roc": 0.6031,
+    "brier_score": 0.163
   },
   "Portfolio_Net_OOS": {
-    "trades": 914,
-    "win_rate_pct": 57.88,
-    "profit_factor": 2.08,
-    "expectancy_pct": 2.348,
-    "total_return_pct": 731.34,
-    "max_drawdown_pct": 5.11,
-    "whipsaw_losses": 319
+    "trades": 4770,
+    "win_rate_pct": 50.63,
+    "profit_factor": 1.156,
+    "expectancy_pct": 0.348,
+    "total_return_pct": 384.56,
+    "max_drawdown_pct": 21.67,
+    "whipsaw_losses": 1806
   }
 }

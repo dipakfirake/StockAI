@@ -4,18 +4,20 @@
   "validation_method": "Joint Purged Walk-Forward",
   "lstm_val": {
     "best_val_loss": 0.5497,
-    "val_acc_pct": 59.67
+    "val_acc_pct": 59.67,
+    "reused_checkpoint": true
   },
   "transformer_val": {
     "best_val_loss": 0.5494,
-    "val_acc_pct": 59.67
+    "val_acc_pct": 59.67,
+    "reused_checkpoint": true
   },
   "lstm_oos": {
-    "auc_roc": 0.4538,
-    "brier_score": 0.1648
+    "auc_roc": 0.4881,
+    "brier_score": 0.1696
   },
   "transformer_oos": {
-    "auc_roc": 0.4228,
-    "brier_score": 0.1654
+    "auc_roc": 0.4547,
+    "brier_score": 0.1728
   }
 }

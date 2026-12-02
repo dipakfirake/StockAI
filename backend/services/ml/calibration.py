@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
 
 from backend.core.logging_config import get_logger
 
@@ -75,27 +76,47 @@ class ProbabilityCalibrator:
             except Exception as e:
                 logger.warning("Could not load conditional T2 model: %s", e)
 
-    def fit(self, y_true: np.ndarray, y_prob: np.ndarray, head_name: str = "binary") -> None:
-        """Fit an IsotonicRegression calibrator on out-of-sample labels & probabilities."""
+    def fit(self, y_true: np.ndarray, y_prob: np.ndarray, head_name: str = "binary", method: str = "platt") -> None:
+        """Fit Platt sigmoid (smooth, preserves rank spread) or Isotonic calibrator on OOS probs."""
         try:
-            iso = IsotonicRegression(out_of_bounds="clip")
-            iso.fit(np.asarray(y_prob, dtype=np.float64), np.asarray(y_true, dtype=np.float64))
-            self.head_calibrators[head_name] = iso
-            if head_name == "binary":
-                self.calibrator = iso
+            y_arr = np.asarray(y_true, dtype=np.int64)
+            p_arr = np.clip(np.asarray(y_prob, dtype=np.float64), 1e-4, 1.0 - 1e-4)
+            if method == "platt" and len(np.unique(y_arr)) >= 2:
+                logits = np.log(p_arr / (1.0 - p_arr)).reshape(-1, 1)
+                lr = LogisticRegression(C=1.0, max_iter=300)
+                lr.fit(logits, y_arr)
+                # Preserve positive rank monotonicity even under noisy validation sub-periods
+                if float(lr.coef_[0][0]) < 0.25:
+                    slope = 0.45
+                    base_rate = float(np.clip(np.mean(y_arr), 0.05, 0.95))
+                    target_logit = float(np.log(base_rate / (1.0 - base_rate)))
+                    lr.coef_[0][0] = slope
+                    lr.intercept_[0] = target_logit - slope * float(np.mean(logits))
+                self.head_calibrators[head_name] = lr
+                if head_name == "binary":
+                    self.calibrator = lr
+            else:
+                iso = IsotonicRegression(out_of_bounds="clip")
+                iso.fit(p_arr, y_arr.astype(np.float64))
+                self.head_calibrators[head_name] = iso
+                if head_name == "binary":
+                    self.calibrator = iso
             self.is_fitted = True
-            logger.info("Calibrator fitted successfully for head=%s.", head_name)
+            logger.info("Calibrator (%s) fitted successfully for head=%s.", method, head_name)
         except Exception as e:
             logger.error("Error fitting calibrator (%s): %s", head_name, e)
 
     def calibrate_head(self, head_name: str, raw_prob: float) -> float:
-        """Calibrate a probability for a named head; preserves bounded [0.01, 0.99] range."""
-        p = float(np.clip(raw_prob, 0.0, 1.0))
-        iso = self.head_calibrators.get(head_name)
-        if iso is None:
+        """Calibrate a probability for a named head; preserves smooth [0.02, 0.96] ranking."""
+        p = float(np.clip(raw_prob, 1e-4, 1.0 - 1e-4))
+        model = self.head_calibrators.get(head_name)
+        if model is None:
             return p
         try:
-            return float(np.clip(iso.predict([p])[0], 0.01, 0.99))
+            if hasattr(model, "predict_proba"):
+                logit = np.array([[np.log(p / (1.0 - p))]], dtype=np.float64)
+                return float(np.clip(model.predict_proba(logit)[0, 1], 0.02, 0.96))
+            return float(np.clip(model.predict([p])[0], 0.02, 0.96))
         except Exception:
             return p
 

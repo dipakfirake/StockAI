@@ -6398,3 +6398,22 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Modified files ready in local git working tree; awaiting manual commit, `git push origin main`, and Oracle Cloud `frontend` rebuild + Redis cache clear.
 - **Next Safe Step:**
   - User runs copy-pasteable `git add`, `git commit`, `git push origin main` locally, then pulls, rebuilds `frontend`, restarts backend/Celery, and flushes `market:regime*` / `market:dashboard_bundle*` / `rag:chat_*` keys on Oracle Cloud.
+
+---
+
+### Session Entry 126
+- **Timestamp:** 2026-12-02 12:25 IST
+- **User Prompt:** `"except best entry & high profit(All India) and all nse and bse liquid(funnel )categoryit shows no stock match the current filter ... why every single best entry stock is in red? ... honestly tell me whether 1st trained models are best or now retrained are best, also are calculations from ML models only or mathematics and all"`
+- **Root Causes Diagnosed & Fixes Implemented:**
+  1. **Sector Tabs `"No stocks match the current filter"` ([frontend/src/pages/SwingScreenerPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/SwingScreenerPage.tsx)):** `activeTab = 'BUY'`, `topCap`, and `belowBestBuyOnly` stayed sticky when switching categories; on a `-1.07%` Nifty / `-1.11%` Bank Nifty day where sectors output `0 BUY` and `7 HOLD`, pinned `BUY (0)` hid the analyzed `HOLD` setups. Fixed category switch to reset `belowBestBuyOnly`/`topCap` outside `ALL_INDIA_HIGH_PROFIT` and auto-switch `activeTab` off an empty `BUY` tab onto populated setups.
+  2. **Intraday Falling-Knife Protection ([backend/services/screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py)):** Added weak-close red-candle veto (`close_pos < 0.25`, `daily_chg_pct <= -1.5%` below `21-EMA`) and directional ML floor (`ml_dir_buy >= 0.58`) before issuing `BUY`.
+  3. **48-Feature Clipping Bug, LightGBM 3-Tree Early-Stop & Platt Calibration ([feature_engineering.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/feature_engineering.py), [calibration.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/calibration.py), [ml_evaluator.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/ml_evaluator.py), [queue_b_optimizer.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/queue_b_optimizer.py), [quant_committee.py](file:///d:/Stock%20Prediction%20System/backend/services/agents/quant_committee.py), [retrain_institutional_ensemble.py](file:///d:/Stock%20Prediction%20System/backend/scripts/retrain_institutional_ensemble.py)):** Scaled oscillators via causal `normalize_feature_matrix()`, replaced LightGBM `multi_logloss` stopping with custom `buy_auc` feval stopping, added monotonic positive-slope enforcement in `ProbabilityCalibrator.fit()`, calibrated `directional_buy` cleanly alongside `prebuy_fill` & `t2_given_entry`, aligned `QuantCommittee`, and retrained/benchmarked (`--retrain-trees` reusing freshly trained 48-feat BiLSTM & Transformer checkpoints).
+- **Verification Evidence:**
+  - **`ensemble_oos_report.json`:** `PreBuy Fill OOS AUC = 0.7733`, `T2-Given-Entry OOS AUC = 0.5263`, **`Calibrated Ensemble OOS AUC = 0.6031` (`Brier = 0.1630`)** (up from legacy 17-feat LightGBM `0.507 / 0.524`); Blind 2026 OOS Portfolio (`4,770` trades net of `0.20%` cost): `50.63%` win rate, PF `1.156`, Expectancy `+0.348%`/trade.
+  - `py_compile`: **exit code 0**.
+  - `pytest` (9 suites, **66 tests**): **66 passed, 0 failed in `139.97s`**.
+  - Frontend (`SwingScreenerPage.tsx`): `eslint` **0 errors**, `vitest --run` **6 files, 31 passed (`2.31s`)**, `tsc && vite build` **2,003 modules (`32.83s`)**.
+- **Running Services/State:**
+  - All modified code & updated `backend/models/*` artifacts sit in the local working tree (`training_cache/` gitignored).
+- **Next Safe Step:**
+  - User commits locally, pushes to `origin main`, rebuilds `frontend` & restarts `backend`/`celery_worker`/`celery_beat` on Oracle Cloud, and clears cached Redis screener results.
