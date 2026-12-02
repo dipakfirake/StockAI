@@ -347,7 +347,7 @@ async def get_fyers_status(
     except Exception:
         gov_metrics = {}
 
-    # Fast-return if token is known expired and not force-refreshing (prevents blocking HTTP timeouts)
+    # Fast-return if token is known expired or temporarily rate-limited and not force-refreshing
     if not force_refresh and not MarketDataService._fyers_token_valid:
         feed_info = MarketDataService.get_feed_status()
         result = {
@@ -372,6 +372,31 @@ async def get_fyers_status(
             pass
         return result
 
+    if not force_refresh and time.time() < MarketDataService._fyers_cooldown_until:
+        feed_info = MarketDataService.get_feed_status()
+        cooldown_rem = feed_info.get("fyers_cooldown_remaining", 0)
+        result = {
+            "configured": True,
+            "connected": True,
+            "token_status": "RATE_LIMITED",
+            "name": "Trader",
+            "fy_id": client_id,
+            "masked_fy_id": _mask_id(client_id),
+            "message": f"Fyers temporary cooldown active ({cooldown_rem}s remaining). Token remains valid; Yahoo backup active.",
+            "dual_engine": feed_info,
+            "rate_governor": gov_metrics,
+            "ping_ms": None,
+            "checked_at_ist": checked_at_ist,
+            "checked_at_iso": checked_at_iso,
+            "fyers_live_ping": False,
+            "token_preview": token_preview,
+        }
+        try:
+            await cache_set("fyers_live_status_cache", result, ttl=10)
+        except Exception:
+            pass
+        return result
+
     start_t = time.perf_counter()
     try:
         from backend.core.executors import run_in_fast_executor
@@ -382,7 +407,7 @@ async def get_fyers_status(
             lambda: run_in_fast_executor(fyers.get_profile),
             priority=PRIORITY_USER_ACTION,
             coalescing_key="settings:fyers:get_profile",
-            timeout=3.5,
+            timeout=5.0,
         )
         ping_ms = round((time.perf_counter() - start_t) * 1000, 1)
 

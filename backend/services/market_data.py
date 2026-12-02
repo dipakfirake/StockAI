@@ -1080,14 +1080,18 @@ class MarketDataService:
                     logger.warning(f"Fyers quote returned non-ok for {fyers_symbol}: {response}")
 
             except Exception as e:
-                err_str = str(e).lower()
+                exc_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                err_str = exc_desc.lower()
                 if "-360" in err_str or "429" in err_str or "rate limit" in err_str or "1015" in err_str or "plan limit" in err_str:
-                    MarketDataService.record_fyers_rate_limit(f"Fyers rate limit exception: {e}", cooldown_seconds=5.0)
+                    MarketDataService.record_fyers_rate_limit(f"Fyers rate limit exception: {exc_desc}", cooldown_seconds=5.0)
                 elif "-15" in err_str or "-16" in err_str or "-17" in err_str or ("token" in err_str and ("expire" in err_str or "invalid" in err_str)):
-                    MarketDataService.mark_fyers_token_expired(f"Fyers auth exception: {e}", cooldown_seconds=300.0)
-                elif any(k in err_str for k in ("timeout", "timed out", "connection refused", "connecterror", "connection error", "connection reset", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout")) or isinstance(e, (TimeoutError, ConnectionRefusedError, ConnectionError, OSError)):
-                    MarketDataService.record_fyers_rate_limit(f"Fyers server/network error: {e}", cooldown_seconds=60.0)
-                logger.error(f"Failed to fetch Fyers quote for {original_symbol}: {e}")
+                    MarketDataService.mark_fyers_token_expired(f"Fyers auth exception: {exc_desc}", cooldown_seconds=300.0)
+                elif any(k in err_str for k in ("timeout", "timed out", "connection refused", "connecterror", "connection error", "connection reset", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout")) or isinstance(e, (asyncio.TimeoutError, TimeoutError, ConnectionRefusedError, ConnectionError, OSError)):
+                    MarketDataService.record_fyers_rate_limit(f"Fyers server/network error: {exc_desc}", cooldown_seconds=15.0)
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+                    logger.warning(f"Fyers quote timed out for {original_symbol} ({exc_desc}); falling back to backup feed.")
+                else:
+                    logger.error(f"Failed to fetch Fyers quote for {original_symbol}: {exc_desc}")
         else:
             remaining = int(MarketDataService._fyers_cooldown_until - now)
             logger.debug(f"Fyers cooldown active ({remaining}s remaining), skipping Fyers single quote")
@@ -1343,14 +1347,18 @@ class MarketDataService:
                             break
                         logger.error(f"Fyers bulk quote returned non-ok: {response}")
             except Exception as e:
-                err_str = str(e).lower()
+                exc_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                err_str = exc_desc.lower()
                 if "-360" in err_str or "429" in err_str or "rate limit" in err_str or "1015" in err_str or "plan limit" in err_str:
-                    MarketDataService.record_fyers_rate_limit(f"Bulk quote rate limit: {e}", cooldown_seconds=5.0)
+                    MarketDataService.record_fyers_rate_limit(f"Bulk quote rate limit: {exc_desc}", cooldown_seconds=5.0)
                 elif "-15" in err_str or "-16" in err_str or "-17" in err_str or ("token" in err_str and ("expire" in err_str or "invalid" in err_str)):
-                    MarketDataService.mark_fyers_token_expired(f"Bulk quote auth exception: {e}", cooldown_seconds=300.0)
-                elif any(k in err_str for k in ("timeout", "timed out", "connection refused", "connecterror", "connection error", "connection reset", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout")) or isinstance(e, (TimeoutError, ConnectionRefusedError, ConnectionError, OSError)):
-                    MarketDataService.record_fyers_rate_limit(f"Fyers bulk quote server/network error: {e}", cooldown_seconds=15.0)
-                logger.error(f"Fyers bulk quote failed: {e}")
+                    MarketDataService.mark_fyers_token_expired(f"Bulk quote auth exception: {exc_desc}", cooldown_seconds=300.0)
+                elif any(k in err_str for k in ("timeout", "timed out", "connection refused", "connecterror", "connection error", "connection reset", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout")) or isinstance(e, (asyncio.TimeoutError, TimeoutError, ConnectionRefusedError, ConnectionError, OSError)):
+                    MarketDataService.record_fyers_rate_limit(f"Fyers bulk quote server/network error: {exc_desc}", cooldown_seconds=15.0)
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+                    logger.warning(f"Fyers bulk quote timed out ({exc_desc}); falling back to backup feed.")
+                else:
+                    logger.error(f"Fyers bulk quote failed: {exc_desc}")
         else:
             remaining = int(MarketDataService._fyers_cooldown_until - now)
             logger.debug(f"Fyers cooldown active ({remaining}s remaining), skipping Fyers bulk quote")
@@ -1625,6 +1633,8 @@ class MarketDataService:
                     chunk_end = dt_end
                     chunk_idx = 0
                     while chunk_end > dt_start:
+                        if not MarketDataService._fyers_token_valid or time.time() < MarketDataService._fyers_cooldown_until:
+                            break
                         if chunk_idx > 0:
                             await asyncio.sleep(0.26)
                             if not await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=1.0):
@@ -1653,7 +1663,8 @@ class MarketDataService:
                             response = await fyers_rate_governor.execute(
                                 lambda: run_in_fast_executor(fyers.history, data),
                                 priority=PRIORITY_BACKGROUND,
-                                coalescing_key=f"candle:{fyers_symbol}:{fyers_interval}:{data['range_from']}:{data['range_to']}"
+                                coalescing_key=f"candle:{fyers_symbol}:{fyers_interval}:{data['range_from']}:{data['range_to']}",
+                                timeout=8.0,
                             )
                             if response.get("s") == "ok":
                                 break
@@ -1731,7 +1742,16 @@ class MarketDataService:
                             )
 
             except Exception as e:
-                logger.error(f"Failed to fetch Fyers history for {original_symbol}: {e}")
+                exc_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                err_str = exc_desc.lower()
+                if "-360" in err_str or "429" in err_str or "rate limit" in err_str or "1015" in err_str or "plan limit" in err_str:
+                    MarketDataService.record_fyers_rate_limit(f"Fyers history rate limit ({exc_desc})", cooldown_seconds=5.0)
+                    logger.warning(f"Fyers history rate-limited for {original_symbol} ({exc_desc}); switching to Yahoo backup.")
+                elif isinstance(e, (asyncio.TimeoutError, TimeoutError)) or "timeout" in err_str or "timed out" in err_str:
+                    MarketDataService.record_fyers_rate_limit(f"Fyers history timeout ({exc_desc})", cooldown_seconds=5.0)
+                    logger.warning(f"Fyers history timed out for {original_symbol} ({exc_desc}); switching to Yahoo backup.")
+                else:
+                    logger.error(f"Failed to fetch Fyers history for {original_symbol}: {exc_desc}")
 
             # Secondary fallback via Direct Yahoo Chart API (non-blocking async httpx, sub-250ms)
             yf_sym = MarketDataService._normalise_yf_symbol(original_symbol)

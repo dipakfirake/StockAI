@@ -213,6 +213,76 @@ async def test_single_flight_stampede_coalescing():
     assert call_count == 1
 
 
+@pytest.mark.asyncio
+async def test_single_flight_waiter_cancellation_does_not_raise_invalid_state():
+    """
+    Regression test for InvalidStateError ('invalid state') on /api/ml/sentiment/{sym}:
+    If a coalesced waiter cancels/disconnects mid-flight, the shared Future must be shielded
+    so the primary worker completes cleanly without raising InvalidStateError.
+    """
+    sf = SingleFlightGroup()
+    started = asyncio.Event()
+
+    async def slow_news_fetch():
+        started.set()
+        await asyncio.sleep(0.08)
+        return [{"title": "PRIZOR orders rise"}]
+
+    primary_task = asyncio.create_task(sf.execute("sf:news_v3:PRIZOR", slow_news_fetch))
+    await started.wait()
+
+    waiter_task = asyncio.create_task(sf.execute("sf:news_v3:PRIZOR", slow_news_fetch))
+    await asyncio.sleep(0.01)
+    waiter_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter_task
+
+    # Primary worker MUST still finish normally without InvalidStateError
+    res = await primary_task
+    assert res == [{"title": "PRIZOR orders rise"}]
+    assert len(sf._inflight) == 0
+
+
+@pytest.mark.asyncio
+async def test_single_flight_worker_exception_leaves_no_unretrieved_future():
+    """
+    If a single-flight worker raises when no waiter catches the future directly,
+    or if a waiter cancels first, asyncio must not log 'Future exception was never retrieved'.
+    """
+    import gc
+
+    loop = asyncio.get_running_loop()
+    loop_errors = []
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_handler(l, context):
+        loop_errors.append(context.get("message", ""))
+
+    loop.set_exception_handler(_capture_handler)
+    try:
+        sf = SingleFlightGroup()
+
+        async def failing_fetch():
+            await asyncio.sleep(0.03)
+            raise RuntimeError("upstream rss down")
+
+        t1 = asyncio.create_task(sf.execute("sf:fail_key", failing_fetch))
+        await asyncio.sleep(0.005)
+        t2 = asyncio.create_task(sf.execute("sf:fail_key", failing_fetch))
+        await asyncio.sleep(0.005)
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+        with pytest.raises(RuntimeError, match="upstream rss down"):
+            await t1
+
+        gc.collect()
+        await asyncio.sleep(0.02)
+        assert not any("never retrieved" in msg.lower() for msg in loop_errors)
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
 # ==============================================================================
 # 4. Telemetry, Prometheus Metrics & Health Probes Tests
 # ==============================================================================

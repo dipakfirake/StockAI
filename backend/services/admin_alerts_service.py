@@ -267,8 +267,11 @@ async def _flush_pending_admin_alerts() -> None:
                 await record_admin_alert_async(session, **item)
             await session.commit()
     except Exception:
-        # Never recursively log inside alert persistence fallback
-        pass
+        # Preserve failed batch so subsequent Admin Hub poll / drain_pending_admin_alerts recovers it cleanly
+        with _LOCK:
+            for item in reversed(batch):
+                if len(_PENDING_DB_ALERTS) < (_PENDING_DB_ALERTS.maxlen or 200):
+                    _PENDING_DB_ALERTS.appendleft(item)
 
 
 def schedule_admin_alert_nonblocking(
@@ -308,7 +311,7 @@ def schedule_admin_alert_nonblocking(
 
     with _LOCK:
         _PENDING_DB_ALERTS.append(payload)
-        if loop and loop.is_running() and not _FLUSH_SCHEDULED:
+        if not os.environ.get("PYTEST_CURRENT_TEST") and loop and loop.is_running() and not _FLUSH_SCHEDULED:
             _FLUSH_SCHEDULED = True
             try:
                 loop.create_task(_flush_pending_admin_alerts())

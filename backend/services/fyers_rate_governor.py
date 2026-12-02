@@ -23,6 +23,15 @@ PRIORITY_INTERACTIVE = 1    # Watchlist bulk quotes, Market Depth, Index tickers
 PRIORITY_BACKGROUND = 2     # Historical candle pagination chunks, Screener sector scans, Audit sync
 
 
+def _consume_future_exception(fut: asyncio.Future) -> None:
+    """Prevent 'Future exception was never retrieved' when callers timeout or detach."""
+    if not fut.cancelled():
+        try:
+            fut.exception()
+        except BaseException:
+            pass
+
+
 class FyersRateGovernor:
     """
     Singleton rate governor coordinating all outbound Fyers REST requests across the application.
@@ -78,13 +87,14 @@ class FyersRateGovernor:
             }
 
     def trigger_backoff(self, duration_seconds: float = 2.0, reason: str = "Rate limit detected") -> None:
-        """Applies adaptive jittered backoff to outbound Fyers REST requests."""
-        jitter = random.uniform(0.1, 0.5)
+        """Applies adaptive jittered backoff to outbound Fyers REST requests (bounded <= 4.0s for queue sanity)."""
+        bounded_dur = min(max(0.1, float(duration_seconds or 0.1)), 4.0)
+        jitter = random.uniform(0.1, 0.4)
         now = time.monotonic()
-        self._backoff_until = max(self._backoff_until, now + duration_seconds + jitter)
+        self._backoff_until = max(self._backoff_until, now + bounded_dur + jitter)
         self._throttled_events += 1
         logger.warning(
-            f"Fyers Rate Governor: Adaptive backoff engaged for {duration_seconds + jitter:.2f}s "
+            f"Fyers Rate Governor: Adaptive backoff engaged for {bounded_dur + jitter:.2f}s "
             f"({reason}). Outbound calls will be smoothly buffered."
         )
 
@@ -116,6 +126,7 @@ class FyersRateGovernor:
 
         # 1. Single-Flight Coalescing: _inflight_lock is never held across sleeps or I/O
         existing_future = None
+        created_future = None
         if coalescing_key:
             async with self._inflight_lock:
                 existing = self._inflight.get(coalescing_key)
@@ -125,22 +136,28 @@ class FyersRateGovernor:
                     existing_future = existing
                 else:
                     loop = asyncio.get_running_loop()
-                    self._inflight[coalescing_key] = loop.create_future()
+                    created_future = loop.create_future()
+                    created_future.add_done_callback(_consume_future_exception)
+                    self._inflight[coalescing_key] = created_future
 
         if existing_future is not None:
             return await asyncio.wait_for(asyncio.shield(existing_future), timeout=timeout)
 
         deadline = time.monotonic() + timeout
         try:
-            # 2. Priority-paced slot acquisition (honors deadline)
-            wait_budget = max(0.5, deadline - time.monotonic())
+            # 2. Priority-paced slot acquisition (strictly honors deadline)
+            wait_budget = deadline - time.monotonic()
+            if wait_budget <= 0:
+                raise asyncio.TimeoutError()
             await asyncio.wait_for(self._acquire_permit(priority), timeout=wait_budget)
 
             # 3. Call execution with single adaptive retry on rate limit
             max_attempts = 2
             result = None
             for attempt in range(max_attempts):
-                rem = max(0.5, deadline - time.monotonic())
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError()
                 try:
                     result = await asyncio.wait_for(coro_fn(), timeout=rem)
                 except Exception as ex:
@@ -148,7 +165,10 @@ class FyersRateGovernor:
                     if "-360" in err_str or "429" in err_str or "rate limit" in err_str or "1015" in err_str:
                         self.trigger_backoff(duration_seconds=2.0, reason=f"Exception: {ex}")
                         if attempt < max_attempts - 1:
-                            await asyncio.wait_for(self._acquire_permit(priority), timeout=max(0.5, deadline - time.monotonic()))
+                            retry_rem = deadline - time.monotonic()
+                            if retry_rem <= 0:
+                                raise asyncio.TimeoutError()
+                            await asyncio.wait_for(self._acquire_permit(priority), timeout=retry_rem)
                             continue
                     raise
 
@@ -159,30 +179,35 @@ class FyersRateGovernor:
                     if code in (-360, 429) or "rate limit" in msg or "1015" in msg:
                         self.trigger_backoff(duration_seconds=2.0, reason=f"Fyers code {code}: {msg}")
                         if attempt < max_attempts - 1:
-                            await asyncio.wait_for(self._acquire_permit(priority), timeout=max(0.5, deadline - time.monotonic()))
+                            retry_rem = deadline - time.monotonic()
+                            if retry_rem <= 0:
+                                raise asyncio.TimeoutError()
+                            await asyncio.wait_for(self._acquire_permit(priority), timeout=retry_rem)
                             continue
 
                 break
 
             self._total_dispatched += 1
 
-            if coalescing_key:
+            if coalescing_key and created_future is not None:
                 async with self._inflight_lock:
-                    fut = self._inflight.pop(coalescing_key, None)
-                    if fut and not fut.done():
-                        fut.set_result(result)
+                    if self._inflight.get(coalescing_key) is created_future:
+                        self._inflight.pop(coalescing_key, None)
+                    if not created_future.done():
+                        created_future.set_result(result)
 
             return result
 
         except BaseException as e:
-            if coalescing_key:
+            if coalescing_key and created_future is not None:
                 async with self._inflight_lock:
-                    fut = self._inflight.pop(coalescing_key, None)
-                    if fut and not fut.done():
+                    if self._inflight.get(coalescing_key) is created_future:
+                        self._inflight.pop(coalescing_key, None)
+                    if not created_future.done():
                         if isinstance(e, Exception):
-                            fut.set_exception(e)
+                            created_future.set_exception(e)
                         else:
-                            fut.cancel()
+                            created_future.cancel()
             raise
 
     def _wake_next_locked(self) -> None:

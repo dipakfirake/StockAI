@@ -339,11 +339,14 @@ async def test_admin_hub_captures_wrong_logs_security_threats_and_blocks_non_adm
         assert hub_after_resolve["open_count"] == 1
 
         # FastAPI ASGITransport check: regular user blocked with HTTP 403; admin succeeds HTTP 200
+        from backend.api.admin import suppress_expected_rbac_audit
+
         app.dependency_overrides[get_db] = lambda: db
         try:
             app.dependency_overrides[get_current_user] = lambda: normal_u
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                r_forbidden = await client.get("/api/admin/alerts-hub")
+                with suppress_expected_rbac_audit():
+                    r_forbidden = await client.get("/api/admin/alerts-hub")
                 assert r_forbidden.status_code == 403
                 r_user_notif = await client.get("/api/notifications")
                 assert r_user_notif.status_code == 200

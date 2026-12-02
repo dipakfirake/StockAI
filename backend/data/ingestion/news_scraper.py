@@ -84,7 +84,8 @@ async def fetch_stock_news(symbol: str) -> list[dict]:
             now = datetime.now(timezone.utc)
 
             for entry in feed.entries:
-                source = getattr(entry, "source", {}).get("title", "Google News")
+                raw_source = getattr(entry, "source", None)
+                source = raw_source.get("title", "Google News") if isinstance(raw_source, dict) else "Google News"
 
                 # 1. Trusted Source Check
                 if not any(trusted.lower() in source.lower() for trusted in TRUSTED_SOURCES):
