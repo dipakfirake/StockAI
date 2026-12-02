@@ -1,12 +1,12 @@
 import { useEffect, useState, useMemo, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { marketApi, paperTradingApi, alertsApi, swingAuditApi } from '../services/api'
+import { marketApi, paperTradingApi, alertsApi, swingAuditApi, scannerApi } from '../services/api'
 import { useAuth } from '../AuthContext'
 import { 
   TrendingUp, TrendingDown, Minus, RefreshCw, Search, Filter, 
   ExternalLink, Briefcase, Bell, CheckCircle2, ShieldAlert, 
   ArrowUpRight, ArrowDownRight, Layers, LayoutGrid, List, Sparkles, AlertCircle, Target, Download,
-  FileSpreadsheet, History, Calendar, X
+  FileSpreadsheet, History, Calendar, X, Activity, ShieldCheck
 } from 'lucide-react'
 import { toast } from '../components/Toast'
 import ZerodhaOrderModal from '../components/ZerodhaOrderModal'
@@ -68,6 +68,13 @@ interface SwingStock {
   position_size_pct?: number
   high_profit_rank_score?: number
   qualitative_summary?: string[]
+  professional_advisory?: {
+    consensus?: string
+    ca_forensic?: { status?: string; notes?: string[] }
+    cfa_valuation?: { status?: string; notes?: string[] }
+    risk_analyst?: { var_95_pct?: number; cvar_95_pct?: number; stress_drawdown_pct?: number; risk_grade?: string }
+    security_analyst?: { clean_clearance?: boolean; status?: string; flags?: string[] }
+  }
   corporate_action?: {
     adjusted?: boolean
     cumulative_factor?: number
@@ -105,6 +112,7 @@ interface ScreenerResponse {
 }
 
 const SECTOR_OPTIONS = [
+  { id: 'ALL_INDIA_STRICT_PRETRIGGER', label: 'Pre-Trigger Best Buy Strict (All India)' },
   { id: 'ALL_INDIA_HIGH_PROFIT', label: 'Best Entry & High Profit (All India)' },
   { id: 'ALL_LIQUID_INDIA', label: 'All NSE & BSE Liquid (Funnel)' },
   { id: 'NIFTY_50', label: 'Nifty 50 (Benchmark 25)' },
@@ -117,12 +125,16 @@ const SECTOR_OPTIONS = [
   { id: 'METAL', label: 'Metals & Mining (7)' },
   { id: 'MID_CAP', label: 'Midcap Growth (10)' },
   { id: 'SMALL_CAP', label: 'Smallcap Momentum (10)' },
+  { id: 'MICRO_CAP', label: 'Microcap Selective (>= ₹1 Cr)' },
 ]
 
 export default function SwingScreenerPage() {
   const navigate = useNavigate()
   const { user } = useAuth()
   const isAdmin = Boolean(user?.is_admin)
+  const [activeCategory, setActiveCategory] = useState<'EQUITY' | 'INTRADAY' | 'FUTURES' | 'OPTIONS'>('EQUITY')
+  const [categoryPayload, setCategoryPayload] = useState<any>(null)
+  const [loadingCategory, setLoadingCategory] = useState(false)
   const [sector, setSector] = useState('NIFTY_50')
   const [activeTab, setActiveTab] = useState<'BUY' | 'SELL' | 'HOLD' | 'ALL'>('BUY')
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({})
@@ -414,6 +426,30 @@ export default function SwingScreenerPage() {
     }
   }, [sector])
 
+  const loadCategoryScanner = async (cat: 'INTRADAY' | 'FUTURES' | 'OPTIONS') => {
+    setLoadingCategory(true)
+    try {
+      const res =
+        cat === 'INTRADAY'
+          ? await scannerApi.getIntraday(12)
+          : cat === 'FUTURES'
+            ? await scannerApi.getFutures(12)
+            : await scannerApi.getOptions(10)
+      setCategoryPayload(res.data || null)
+    } catch (err: any) {
+      toast.error(`Failed to load ${cat} scanner`, err?.response?.data?.detail || err.message)
+      setCategoryPayload(null)
+    } finally {
+      setLoadingCategory(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeCategory !== 'EQUITY') {
+      loadCategoryScanner(activeCategory)
+    }
+  }, [activeCategory])
+
   // Interactive Zerodha-style order modal launcher
   const handleOpenOrderModal = (stock: SwingStock) => {
     setOrderModalStock(stock)
@@ -495,7 +531,7 @@ export default function SwingScreenerPage() {
             onChange={(e) => {
               const nextSec = e.target.value
               setSector(nextSec)
-              if (nextSec === 'ALL_INDIA_HIGH_PROFIT') {
+              if (nextSec === 'ALL_INDIA_HIGH_PROFIT' || nextSec === 'ALL_INDIA_STRICT_PRETRIGGER') {
                 if (topCap === 0) setTopCap(50)
               } else {
                 setBelowBestBuyOnly(false)
@@ -510,17 +546,19 @@ export default function SwingScreenerPage() {
           </select>
 
           <button
-            onClick={() => fetchScreener(true)}
-            disabled={refreshing || loading || scanProgress !== null}
+            onClick={() => activeCategory === 'EQUITY' ? fetchScreener(true) : loadCategoryScanner(activeCategory)}
+            disabled={activeCategory === 'EQUITY' ? (refreshing || loading || scanProgress !== null) : loadingCategory}
             className="btn btn-secondary"
             style={{ gap: 6 }}
-            title="Scan selected sector"
+            title="Scan selected category"
           >
-            <RefreshCw size={14} className={(refreshing || scanProgress !== null) ? 'spin' : ''} />
+            <RefreshCw size={14} className={(refreshing || loadingCategory || scanProgress !== null) ? 'spin' : ''} />
             <span>
-              {(refreshing || scanProgress !== null)
-                ? (scanProgress !== null ? `Scanning ${scanProgress}%` : 'Scanning…')
-                : 'Run Scan'}
+              {activeCategory !== 'EQUITY'
+                ? (loadingCategory ? 'Scanning...' : `Scan ${activeCategory}`)
+                : ((refreshing || scanProgress !== null)
+                  ? (scanProgress !== null ? `Scanning ${scanProgress}%` : 'Scanning...')
+                  : 'Run Scan')}
             </span>
           </button>
 
@@ -559,6 +597,111 @@ export default function SwingScreenerPage() {
           </button>
         </div>
       </div>
+
+      {/* Category Switcher Bar: Equity | Intraday | Futures | Options */}
+      <div className="mobile-scroll-tabs" style={{ display: 'flex', gap: 8, marginBottom: 14, paddingBottom: 2 }}>
+        {([
+          { id: 'EQUITY', label: 'Equity Swing', Icon: TrendingUp },
+          { id: 'INTRADAY', label: 'Intraday', Icon: Sparkles },
+          { id: 'FUTURES', label: 'Futures OI', Icon: Activity },
+          { id: 'OPTIONS', label: 'Options CE / PE', Icon: ShieldCheck },
+        ] as const).map(({ id, label, Icon }) => {
+          const active = activeCategory === id
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveCategory(id)}
+              className={`btn ${active ? 'btn-primary' : 'btn-secondary'} no-shrink`}
+              style={{ gap: 6, fontSize: 12.5, padding: '7px 14px', whiteSpace: 'nowrap' }}
+            >
+              <Icon size={14} />
+              <span>{label}</span>
+            </button>
+          )
+        })}
+      </div>
+
+      {activeCategory !== 'EQUITY' && (
+        <div style={{ marginBottom: 24 }}>
+          {loadingCategory ? (
+            <div className="card" style={{ textAlign: 'center', padding: '48px 20px' }}>
+              <RefreshCw size={28} className="spin" style={{ color: 'var(--color-accent-blue)', marginBottom: 12 }} />
+              <div style={{ fontSize: 15, fontWeight: 600 }}>Evaluating {activeCategory} Models...</div>
+            </div>
+          ) : !categoryPayload || !categoryPayload.items?.length ? (
+            <div className="card" style={{ textAlign: 'center', padding: '40px 20px' }}>
+              <AlertCircle size={28} style={{ color: 'var(--color-neutral)', marginBottom: 8 }} />
+              <div style={{ fontSize: 15, fontWeight: 600 }}>No {activeCategory} signals available right now</div>
+              <button type="button" onClick={() => loadCategoryScanner(activeCategory)} className="btn btn-secondary" style={{ marginTop: 12 }}>
+                Refresh {activeCategory}
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 310px), 1fr))', gap: 14 }}>
+              {categoryPayload.items.map((item: any) => {
+                const act = item.verdict || item.action || 'HOLD'
+                const isBull = act === 'BUY' || act === 'CALL_CE'
+                const isBear = act === 'SELL' || act === 'PUT_PE'
+                const accent = isBull ? 'var(--color-bullish)' : isBear ? 'var(--color-bearish)' : 'var(--color-neutral)'
+                return (
+                  <div key={item.symbol} className="card" style={{ borderTop: `3px solid ${accent}`, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="mono" style={{ fontSize: 15, fontWeight: 700 }}>{String(item.symbol).replace('.NS', '')}</div>
+                        <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
+                          {item.behavioral_regime || item.sub_category} · {item.model_used || (item.models_used || [])[0]}
+                        </div>
+                      </div>
+                      <span className={`badge ${isBull ? 'badge-buy' : isBear ? 'badge-sell' : 'badge-hold'}`}>{act}</span>
+                    </div>
+
+                    {activeCategory === 'INTRADAY' && item.trade_plan && (
+                      <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Entry</div><div>₹{item.trade_plan.entry_price}</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>T1 / T2</div><div style={{ color: 'var(--color-bullish)' }}>₹{item.trade_plan.target_1} / ₹{item.trade_plan.target_2}</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Stop</div><div style={{ color: 'var(--color-bearish)' }}>₹{item.trade_plan.stop_loss}</div></div>
+                      </div>
+                    )}
+
+                    {activeCategory === 'FUTURES' && item.contract_metrics && item.risk_advisor && (
+                      <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>OI Quadrant</div><div>{item.contract_metrics.oi_quadrant}</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>CoC / Basis</div><div>{item.contract_metrics.cost_of_carry_annual_pct}%</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Est. Margin</div><div>₹{Number(item.risk_advisor.estimated_margin_inr || 0).toLocaleString('en-IN')}</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>MTM Reserve</div><div>₹{Number(item.risk_advisor.recommended_mtm_buffer_inr || 0).toLocaleString('en-IN')}</div></div>
+                      </div>
+                    )}
+
+                    {activeCategory === 'OPTIONS' && item.strategy && (
+                      <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>PoP Net Theta</div><div>{item.pop_net_theta_pct}%</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Strategy</div><div style={{ fontSize: 11 }}>{item.strategy.name}</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Net Max Profit</div><div style={{ color: 'var(--color-bullish)' }}>₹{Number(item.strategy.net_max_profit_per_lot_inr || 0).toLocaleString('en-IN')}</div></div>
+                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Net Max Risk</div><div style={{ color: 'var(--color-bearish)' }}>₹{Number(item.strategy.net_max_loss_per_lot_inr || 0).toLocaleString('en-IN')}</div></div>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', gap: 8, marginTop: 'auto' }}>
+                      <button type="button" onClick={() => navigate('/chart', { state: { symbol: item.symbol } })} className="btn btn-ghost" style={{ flex: 1, fontSize: 12 }}>
+                        <ExternalLink size={13} /> Chart
+                      </button>
+                      {activeCategory === 'OPTIONS' && (
+                        <button type="button" onClick={() => navigate('/options', { state: { symbol: item.symbol } })} className="btn btn-secondary" style={{ flex: 1, fontSize: 12 }}>
+                          Chain
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeCategory === 'EQUITY' && (
+      <>
 
       {/* Live Scan Progress Strip (shows real-time worker stage, stock counter & elapsed timer) */}
       {scanProgress !== null && (
@@ -1080,6 +1223,14 @@ export default function SwingScreenerPage() {
                         )}
                         {plan.entry_zone && <div><strong style={{ color: 'var(--color-text-secondary)' }}>Zone:</strong> {plan.entry_zone}</div>}
                         {plan.entry_advice && <div style={{ marginTop: 2 }}>{plan.entry_advice}</div>}
+                        {stock.professional_advisory && (
+                          <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed var(--color-border)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: 4 }}>
+                            <span><strong>CA:</strong> {stock.professional_advisory.ca_forensic?.status || '—'}</span>
+                            <span><strong>CFA:</strong> {stock.professional_advisory.cfa_valuation?.status || '—'}</span>
+                            <span><strong>Risk:</strong> {stock.professional_advisory.risk_analyst?.risk_grade || '—'} (VaR {stock.professional_advisory.risk_analyst?.var_95_pct ?? '—'}%)</span>
+                            <span><strong>Security:</strong> {stock.professional_advisory.security_analyst?.status || '—'}</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1277,6 +1428,8 @@ export default function SwingScreenerPage() {
             </tbody>
           </table>
         </div>
+      )}
+      </>
       )}
 
       {/* 11-Day Swing Audit Archives Modal */}

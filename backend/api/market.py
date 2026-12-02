@@ -547,19 +547,37 @@ async def get_options_chain(
                 "max_pain": spot_price,
             }
         
-        # Inject AI Options Strategy Recommendation
+        # Inject AI Options Strategy Recommendation & Category #4 Options Intelligence (PoP + CE/PE + OI Walls)
         if chain_data.get("chain"):
             try:
-                from backend.services.screener import screener_service
-                ai_insight = await screener_service._analyze_symbol(sym_clean)
-                if isinstance(ai_insight, dict):
-                    action = ai_insight.get("action", "HOLD")
-                    score = float(ai_insight.get("total_score", 50.0))
-                    strategy = options_engine.recommend_strategy(chain_data, action, score, current_vix)
-                    if strategy:
-                        chain_data["ai_strategy"] = strategy
+                from backend.services.options_intelligence import options_intelligence
+                bars = await market_data_service.fetch_candles(sym_clean, "1d", limit=90)
+                opt_intel = options_intelligence.analyze_option_setup(
+                    symbol=sym_clean,
+                    spot_price=spot_price,
+                    candles=bars or [],
+                    vix_level=current_vix,
+                    chain_data=chain_data,
+                )
+                if isinstance(opt_intel, dict):
+                    chain_data["options_intelligence"] = opt_intel
+                    if opt_intel.get("strategy"):
+                        chain_data["ai_strategy"] = opt_intel["strategy"]
             except Exception as e:
-                logger.warning(f"Could not generate AI option strategy for {sym_clean}: {e}")
+                logger.warning(f"Could not generate options intelligence for {sym_clean}: {e}")
+
+            if not chain_data.get("ai_strategy"):
+                try:
+                    from backend.services.screener import screener_service
+                    ai_insight = await screener_service._analyze_symbol(sym_clean)
+                    if isinstance(ai_insight, dict):
+                        action = ai_insight.get("action", "HOLD")
+                        score = float(ai_insight.get("total_score", 50.0))
+                        strategy = options_engine.recommend_strategy(chain_data, action, score, current_vix)
+                        if strategy:
+                            chain_data["ai_strategy"] = strategy
+                except Exception as e:
+                    logger.warning(f"Could not generate fallback AI option strategy for {sym_clean}: {e}")
 
         return chain_data
     except HTTPException:
@@ -567,6 +585,43 @@ async def get_options_chain(
     except Exception as e:
         logger.error(f"Failed to generate options chain for {symbol}: {e}")
         raise HTTPException(status_code=500, detail="Failed to fetch options data")
+
+
+@router.get("/futures/{symbol}")
+async def get_futures_contract_analysis(
+    symbol: str,
+    days_to_expiry: int = 15,
+    current_user=Depends(get_current_user),
+):
+    """Category #3 Futures Basis, Cost-of-Carry, OI Quadrant & MTM Risk Advisory."""
+    from backend.services.futures_engine import futures_engine
+
+    safe_symbol = sanitize_symbol(symbol)
+    sym_clean = safe_symbol
+    if sym_clean in ["NIFTY", "NIFTY50", "NIFTY.NS", "^NSEI"]:
+        sym_clean = "^NSEI"
+    elif sym_clean in ["BANKNIFTY", "NIFTYBANK", "NSEBANK", "^NSEBANK"]:
+        sym_clean = "^NSEBANK"
+    elif not sym_clean.startswith("^") and not sym_clean.endswith(".NS") and not sym_clean.endswith(".BO"):
+        sym_clean = f"{sym_clean}.NS"
+
+    bars = await market_data_service.fetch_candles(sym_clean, "1d", limit=90)
+    if not bars or len(bars) < 55:
+        raise HTTPException(status_code=404, detail=f"Insufficient historical data for {safe_symbol} futures")
+    quote = await market_data_service.fetch_quote(sym_clean)
+    vix_quote = await market_data_service.fetch_quote("^INDIAVIX")
+    vix_val = float(vix_quote["price"]) if vix_quote and vix_quote.get("price") else 15.0
+
+    analysis = futures_engine.analyze_futures_contract(
+        symbol=sym_clean,
+        candles=bars,
+        spot_price=float(quote["price"]) if quote and quote.get("price") else None,
+        days_to_expiry=max(1, min(int(days_to_expiry or 15), 90)),
+        vix_level=vix_val,
+    )
+    if not analysis:
+        raise HTTPException(status_code=404, detail=f"Could not compute futures analytics for {safe_symbol}")
+    return analysis
 
 @router.post("/screener/scan", status_code=202)
 async def start_screener_scan_job(

@@ -20,17 +20,27 @@ from typing import Any, Union
 VALID_CONDITIONS = {
     "PRICE_ABOVE", "PRICE_BELOW",
     "BUY_PROXIMITY", "TARGET_PROXIMITY", "TARGET_HIT",
-    "STOP_LOSS_PROXIMITY", "STOP_LOSS_HIT",
+    "STOP_LOSS_PROXIMITY", "STOP_LOSS_HIT", "SELLING_IS_NEAR",
     "RSI_BELOW", "RSI_ABOVE",
     "MACD_CROSS_UP", "MACD_CROSS_DOWN",
     "SUPERTREND_FLIP", "BB_SQUEEZE", "VOLUME_SURGE", "PATTERN",
 }
+
+VALID_CATEGORIES = {"EQUITY", "INTRADAY", "FUTURES", "OPTIONS"}
+
+
+def _normalize_category(cat: str | None) -> str:
+    clean = str(cat or "EQUITY").strip().upper()
+    if clean not in VALID_CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"Invalid asset_category. Valid: {sorted(VALID_CATEGORIES)}")
+    return clean
 
 
 class CreateAlertRequest(BaseModel):
     symbol: str
     condition_type: str
     condition_value: Union[float, str]
+    asset_category: str = "EQUITY"
     message: str | None = None
     priority: str = "MEDIUM"
     delivery_method: str = "IN_APP"
@@ -39,6 +49,7 @@ class CreateAlertRequest(BaseModel):
 class ScreenerAlertSetupRequest(BaseModel):
     symbol: str
     current_price: float
+    asset_category: str = "EQUITY"
     best_buy_price: float | None = None
     target_price: float | None = None
     stop_loss: float | None = None
@@ -48,6 +59,7 @@ class ScreenerAlertSetupRequest(BaseModel):
 class BulkScreenerAlertItem(BaseModel):
     symbol: str
     current_price: float
+    asset_category: str = "EQUITY"
     best_buy_price: float | None = None
     target_price: float | None = None
     stop_loss: float | None = None
@@ -70,18 +82,21 @@ def _format_cond_value(val: Any) -> Union[float, str]:
 
 @router.get("")
 async def list_alerts(
+    asset_category: str | None = None,
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List all alerts for the current user."""
-    result = await db.execute(
-        select(Alert).where(Alert.user_id == current_user.id).order_by(Alert.created_at.desc())
-    )
+    """List alerts for the current user, optionally isolated by Category #1-#4."""
+    stmt = select(Alert).where(Alert.user_id == current_user.id)
+    if asset_category:
+        stmt = stmt.where(Alert.asset_category == _normalize_category(asset_category))
+    result = await db.execute(stmt.order_by(Alert.created_at.desc()))
     alerts = result.scalars().all()
     return {"alerts": [
         {
             "alert_id": str(a.id),
             "symbol": a.symbol,
+            "asset_category": getattr(a, "asset_category", None) or "EQUITY",
             "condition_type": a.condition_type,
             "condition_value": _format_cond_value(a.condition_value),
             "message": a.message,
@@ -106,10 +121,12 @@ async def create_alert(
         raise HTTPException(status_code=400, detail="priority must be HIGH, MEDIUM, or LOW")
     if request.delivery_method not in {"IN_APP", "EMAIL", "BOTH"}:
         raise HTTPException(status_code=400, detail="delivery_method must be IN_APP, EMAIL, or BOTH")
+    norm_cat = _normalize_category(request.asset_category)
 
     alert = Alert(
         user_id=current_user.id,
         symbol=request.symbol.upper(),
+        asset_category=norm_cat,
         condition_type=request.condition_type,
         condition_value=request.condition_value,
         message=request.message,
@@ -152,6 +169,7 @@ async def setup_screener_coupled_alerts(
     4. Stop Loss Proximity & Breach Alerts (guards against downside losses)
     """
     symbol = request.symbol.upper()
+    norm_cat = _normalize_category(request.asset_category)
     prox_pct = max(0.2, min(5.0, request.proximity_pct))
     created_alerts = []
 
@@ -161,6 +179,7 @@ async def setup_screener_coupled_alerts(
         alert_buy = Alert(
             user_id=current_user.id,
             symbol=symbol,
+            asset_category=norm_cat,
             condition_type="BUY_PROXIMITY",
             condition_value=buy_prox_price,
             message=f"{symbol}: ⚡ PRE-BUY ALERT! Price near ₹{buy_prox_price:.2f} is approaching Best Buy ₹{request.best_buy_price:.2f} from above. Prepare entry order!",
@@ -177,6 +196,7 @@ async def setup_screener_coupled_alerts(
         alert_target_prox = Alert(
             user_id=current_user.id,
             symbol=symbol,
+            asset_category=norm_cat,
             condition_type="TARGET_PROXIMITY",
             condition_value=target_prox_price,
             message=f"{symbol}: 🎯 SELL PRE-ALERT! Price near ₹{target_prox_price:.2f} is within {prox_pct}% of Target ₹{request.target_price:.2f}. Prepare to lock profit!",
@@ -191,6 +211,7 @@ async def setup_screener_coupled_alerts(
         alert_target_hit = Alert(
             user_id=current_user.id,
             symbol=symbol,
+            asset_category=norm_cat,
             condition_type="TARGET_HIT",
             condition_value=round(request.target_price, 2),
             message=f"{symbol}: 🎯 Target Reached at ₹{request.target_price:.2f}! Execute exit plan.",
@@ -207,6 +228,7 @@ async def setup_screener_coupled_alerts(
         alert_sl_prox = Alert(
             user_id=current_user.id,
             symbol=symbol,
+            asset_category=norm_cat,
             condition_type="STOP_LOSS_PROXIMITY",
             condition_value=sl_prox_price,
             message=f"{symbol}: ⚠️ Approaching Stop Loss! Price near ₹{sl_prox_price:.2f} (SL: ₹{request.stop_loss:.2f})",
@@ -220,6 +242,7 @@ async def setup_screener_coupled_alerts(
         alert_sl_hit = Alert(
             user_id=current_user.id,
             symbol=symbol,
+            asset_category=norm_cat,
             condition_type="STOP_LOSS_HIT",
             condition_value=round(request.stop_loss, 2),
             message=f"{symbol}: 🛑 Stop Loss Breached at ₹{request.stop_loss:.2f}! Cut losses immediately.",
@@ -294,6 +317,7 @@ async def setup_screener_bulk_alerts(
 
     for item in request.items:
         symbol = item.symbol.upper()
+        item_cat = _normalize_category(item.asset_category)
         prox_pct = max(0.2, min(5.0, item.proximity_pct))
 
         # 1. Buy Proximity Pre-Alert (triggers before hitting Best Buy zone from above)
@@ -302,6 +326,7 @@ async def setup_screener_bulk_alerts(
             db.add(Alert(
                 user_id=current_user.id,
                 symbol=symbol,
+                asset_category=item_cat,
                 condition_type="BUY_PROXIMITY",
                 condition_value=buy_prox,
                 message=f"{symbol}: ⚡ PRE-BUY ALERT! Price near ₹{buy_prox:.2f} is approaching Best Buy ₹{item.best_buy_price:.2f} from above. Prepare entry order!",
@@ -317,6 +342,7 @@ async def setup_screener_bulk_alerts(
             db.add(Alert(
                 user_id=current_user.id,
                 symbol=symbol,
+                asset_category=item_cat,
                 condition_type="TARGET_PROXIMITY",
                 condition_value=tgt_prox,
                 message=f"{symbol}: 🎯 SELL PRE-ALERT! Price near ₹{tgt_prox:.2f} is within {prox_pct}% of Target ₹{item.target_price:.2f}. Prepare to lock profit!",
@@ -327,6 +353,7 @@ async def setup_screener_bulk_alerts(
             db.add(Alert(
                 user_id=current_user.id,
                 symbol=symbol,
+                asset_category=item_cat,
                 condition_type="TARGET_HIT",
                 condition_value=round(item.target_price, 2),
                 message=f"{symbol}: 🎯 Target Reached at ₹{item.target_price:.2f}!",
@@ -342,6 +369,7 @@ async def setup_screener_bulk_alerts(
             db.add(Alert(
                 user_id=current_user.id,
                 symbol=symbol,
+                asset_category=item_cat,
                 condition_type="STOP_LOSS_PROXIMITY",
                 condition_value=sl_prox,
                 message=f"{symbol}: ⚠️ Approaching Stop Loss! Price near ₹{sl_prox:.2f}",
@@ -352,6 +380,7 @@ async def setup_screener_bulk_alerts(
             db.add(Alert(
                 user_id=current_user.id,
                 symbol=symbol,
+                asset_category=item_cat,
                 condition_type="STOP_LOSS_HIT",
                 condition_value=round(item.stop_loss, 2),
                 message=f"{symbol}: 🛑 Stop Loss Breached at ₹{item.stop_loss:.2f}! Cut losses.",
@@ -621,6 +650,16 @@ async def sync_holdings_alerts(
             pass
 
     return {"synced_count": synced_count, "deactivated_orphans": deactivated_orphans}
+
+
+@router.get("/exit-radar")
+async def get_holdings_exit_radar(
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Evaluate active holdings/open positions for Selling-Is-Near profit booking & risk exit triggers."""
+    from backend.services.exit_radar_service import build_user_exit_radar
+    return await build_user_exit_radar(db, current_user.id)
 
 
 @router.delete("/{alert_id}")

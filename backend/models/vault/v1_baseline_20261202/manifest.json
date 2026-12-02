@@ -1,0 +1,58 @@
+{
+  "created_at": "2026-12-02T12:54:51.109375+00:00",
+  "created_by": "system",
+  "description": "Verified baseline LightGBM + BiLSTM + Transformer + Calibrator snapshot",
+  "file_count": 12,
+  "files": {
+    "dl_training_report.json": {
+      "bytes": 491,
+      "sha256": "bb54f3a3e12a918d94af64f67765d56c0cedebeff9871729f7c3c290dfffe587"
+    },
+    "ensemble_oos_report.json": {
+      "bytes": 2121,
+      "sha256": "edb961dbc9bc0e6ad50262388ad263f0a44b2ff31c4ef8fb643219944ad602ab"
+    },
+    "hgb_prebuy_fill.pkl": {
+      "bytes": 689195,
+      "sha256": "eec693b11e742387989b028616013bd928574548b2295c4f45be0861074c0e6c"
+    },
+    "hgb_t2_given_entry.pkl": {
+      "bytes": 197761,
+      "sha256": "bedd0aee17ce81f93ef12ff6b4cc79be54e6adddb929c35a5087762ff17ed3cd"
+    },
+    "lgb_model.txt": {
+      "bytes": 6562,
+      "sha256": "3fece1f8b1dee015766b6972d4775d21f300a50c833d4a0023c1a81b008fca90"
+    },
+    "lgb_model_largecap.txt": {
+      "bytes": 74424,
+      "sha256": "fd4068bbf87192fc77457104e20b6e54e9952d8ce734c6d48086cf0844192137"
+    },
+    "lgb_model_smallcap.txt": {
+      "bytes": 12711,
+      "sha256": "4eeb2238c05b7e8e80e66097e54984f9d8470e875d90ac63b1c3942413ac959d"
+    },
+    "lstm_model.pt": {
+      "bytes": 5378677,
+      "sha256": "682eec0df66248666e31231b1873e70ccba6ea1eb3a68d33d702f77f55e75284"
+    },
+    "meta_calibrator.pkl": {
+      "bytes": 2709,
+      "sha256": "3aa1a5e82320dbcf9cdb6be1b9edbd5ea3adb81259ac3372fdc143de9b073d26"
+    },
+    "ml_report.json": {
+      "bytes": 798,
+      "sha256": "2a727380f56e4de5a629a25e7b43460dcd6a188b0ddd3ef8a105ee8c015fb081"
+    },
+    "queue_b_params.json": {
+      "bytes": 444,
+      "sha256": "00396c2a1247eff402826fca3ab84d7ff69d1c735082cb6e29ae06f570ed09fe"
+    },
+    "transformer_model.pt": {
+      "bytes": 860803,
+      "sha256": "ffda24305fe2766fcdcbc4ad584fcaf5ea492c934c3e4439ddbc41d59b17405f"
+    }
+  },
+  "tag": "v1_baseline_20261202",
+  "total_bytes": 7226696
+}

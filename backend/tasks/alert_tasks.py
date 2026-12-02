@@ -80,7 +80,7 @@ async def _evaluate_alerts_async():
         PRICE_CONDITIONS = {
             "PRICE_ABOVE", "PRICE_BELOW",
             "BUY_PROXIMITY", "TARGET_PROXIMITY", "TARGET_HIT",
-            "STOP_LOSS_PROXIMITY", "STOP_LOSS_HIT"
+            "STOP_LOSS_PROXIMITY", "STOP_LOSS_HIT", "SELLING_IS_NEAR",
         }
         price_symbols = list({a.symbol for a in alerts if a.condition_type in PRICE_CONDITIONS})
         quotes_map = {}
@@ -163,6 +163,11 @@ async def _evaluate_alerts_async():
                                 if current_value >= cond_val and not downward_drop:
                                     triggered = True
 
+                        elif alert.condition_type == "SELLING_IS_NEAR" and cond_val > 0 and current_value > 0:
+                            # Trigger when price reaches within <= 2% below target threshold (85%+ of target leg)
+                            if (cond_val * 0.98) <= current_value < cond_val:
+                                triggered = True
+                                extra_msg = f" (Within 2% of target ₹{cond_val:.2f} — consider trailing SL / booking profit)"
                         elif alert.condition_type in ("PRICE_ABOVE", "TARGET_HIT") and current_value >= cond_val:
                             triggered = True
                         elif alert.condition_type in ("PRICE_BELOW", "STOP_LOSS_PROXIMITY", "STOP_LOSS_HIT") and current_value <= cond_val:

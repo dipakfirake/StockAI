@@ -55,6 +55,7 @@ const CONDITION_TYPES = [
   { value: 'PRICE_BELOW', label: 'Price Below' },
   { value: 'BUY_PROXIMITY', label: 'Near Buy Price' },
   { value: 'TARGET_PROXIMITY', label: 'Near Target' },
+  { value: 'SELLING_IS_NEAR', label: 'Selling Is Near (Exit Radar)' },
   { value: 'TARGET_HIT', label: 'Target Reached' },
   { value: 'STOP_LOSS_PROXIMITY', label: 'Near Stop Loss' },
   { value: 'STOP_LOSS_HIT', label: 'Stop Loss Hit' },
@@ -64,6 +65,14 @@ const CONDITION_TYPES = [
   { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Down' },
   { value: 'PATTERN', label: 'Candlestick Pattern' },
 ]
+
+const ASSET_CATEGORIES = [
+  { id: 'ALL', label: 'All Categories' },
+  { id: 'EQUITY', label: 'Equity' },
+  { id: 'INTRADAY', label: 'Intraday' },
+  { id: 'FUTURES', label: 'Futures' },
+  { id: 'OPTIONS', label: 'Options' },
+] as const
 
 const PATTERN_TYPES = [
   { value: '1', label: 'Hammer' },
@@ -116,10 +125,13 @@ export default function AlertsPage() {
 
   // Custom / General Alerts
   const [alerts, setAlerts] = useState<any[]>([])
+  const [alertCategoryFilter, setAlertCategoryFilter] = useState<'ALL' | 'EQUITY' | 'INTRADAY' | 'FUTURES' | 'OPTIONS'>('ALL')
+  const [exitRadarSignals, setExitRadarSignals] = useState<any[]>([])
   const [loadingAlerts, setLoadingAlerts] = useState(true)
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({ 
     symbol: '', 
+    asset_category: 'EQUITY' as 'EQUITY' | 'INTRADAY' | 'FUTURES' | 'OPTIONS',
     condition_type: 'PRICE_ABOVE', 
     condition_value: '', 
     message: '', 
@@ -336,9 +348,17 @@ export default function AlertsPage() {
   async function loadHoldingsMonitor(silent = false) {
     if (!silent) setLoadingHoldings(true)
     try {
-      const res = await alertsApi.getHoldingsMonitor()
-      setHoldings(res.data.holdings || [])
-      setHoldingsSummary(res.data.summary || { total_held: 0, targets_approaching: 0, sl_warnings: 0 })
+      const [res, exitRes] = await Promise.allSettled([
+        alertsApi.getHoldingsMonitor(),
+        alertsApi.getExitRadar(),
+      ])
+      if (res.status === 'fulfilled') {
+        setHoldings(res.value.data.holdings || [])
+        setHoldingsSummary(res.value.data.summary || { total_held: 0, targets_approaching: 0, sl_warnings: 0 })
+      }
+      if (exitRes.status === 'fulfilled') {
+        setExitRadarSignals(exitRes.value.data?.exit_alerts || [])
+      }
     } catch (err: any) {
       console.error('Failed to load holdings risk monitor:', err)
     } finally {
@@ -369,6 +389,7 @@ export default function AlertsPage() {
     try {
       await alertsApi.create({
         symbol: form.symbol.toUpperCase(),
+        asset_category: form.asset_category,
         condition_type: form.condition_type,
         condition_value: parseFloat(form.condition_value),
         message: form.message || undefined,
@@ -376,7 +397,7 @@ export default function AlertsPage() {
         delivery_method: form.delivery_method,
       })
       setShowForm(false)
-      setForm({ symbol: '', condition_type: 'PRICE_ABOVE', condition_value: '', message: '', priority: 'MEDIUM', delivery_method: 'IN_APP' })
+      setForm({ symbol: '', asset_category: 'EQUITY', condition_type: 'PRICE_ABOVE', condition_value: '', message: '', priority: 'MEDIUM', delivery_method: 'IN_APP' })
       toast.success('Alert Created', `${form.condition_type} for ${form.symbol.toUpperCase()}`)
       await loadAlerts()
     } catch (err: any) {
@@ -424,23 +445,31 @@ export default function AlertsPage() {
     }
   }
 
+  // Category filter helper
+  const categoryAlerts = useMemo(() => {
+    if (alertCategoryFilter === 'ALL') return alerts
+    return alerts.filter(a => (a.asset_category || 'EQUITY').toUpperCase() === alertCategoryFilter)
+  }, [alerts, alertCategoryFilter])
+
   // Filter Radar alerts (Proximity and Screener pre-alerts)
   const radarAlerts = useMemo(() => {
-    return alerts.filter(a => 
+    return categoryAlerts.filter(a => 
       a.condition_type.includes('PROXIMITY') || 
       a.condition_type.includes('TARGET') || 
-      a.condition_type.includes('STOP_LOSS')
+      a.condition_type.includes('STOP_LOSS') ||
+      a.condition_type === 'SELLING_IS_NEAR'
     )
-  }, [alerts])
+  }, [categoryAlerts])
 
   // Custom technical alerts
   const customAlerts = useMemo(() => {
-    return alerts.filter(a => 
+    return categoryAlerts.filter(a => 
       !a.condition_type.includes('PROXIMITY') && 
       !a.condition_type.includes('TARGET') && 
-      !a.condition_type.includes('STOP_LOSS')
+      !a.condition_type.includes('STOP_LOSS') &&
+      a.condition_type !== 'SELLING_IS_NEAR'
     )
-  }, [alerts])
+  }, [categoryAlerts])
 
   return (
     <div style={{ maxWidth: 1300, margin: '0 auto', paddingBottom: 60 }}>
@@ -639,6 +668,15 @@ export default function AlertsPage() {
               />
             </div>
             <div>
+              <label style={{ fontSize: 12, color: 'var(--color-text-muted)', marginBottom: 4, display: 'block' }}>Category</label>
+              <select className="input" value={form.asset_category} onChange={e => setForm({ ...form, asset_category: e.target.value as typeof form.asset_category })}>
+                <option value="EQUITY">Equity</option>
+                <option value="INTRADAY">Intraday</option>
+                <option value="FUTURES">Futures</option>
+                <option value="OPTIONS">Options</option>
+              </select>
+            </div>
+            <div>
               <label style={{ fontSize: 12, color: 'var(--color-text-muted)', marginBottom: 4, display: 'block' }}>Priority</label>
               <select className="input" value={form.priority} onChange={e => setForm({ ...form, priority: e.target.value as typeof form.priority })}>
                 <option value="LOW">Low — In-App</option><option value="MEDIUM">Medium — In-App</option><option value="HIGH">High — Email Eligible</option>
@@ -676,6 +714,23 @@ export default function AlertsPage() {
               <button type="button" className="btn btn-ghost" onClick={() => setShowForm(false)}>Cancel</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Category Filter Pills for Isolated Alert Views */}
+      {(activeTab === 'RADAR' || activeTab === 'CUSTOM') && (
+        <div className="mobile-scroll-tabs" style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
+          {ASSET_CATEGORIES.map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setAlertCategoryFilter(cat.id)}
+              className={`btn ${alertCategoryFilter === cat.id ? 'btn-primary' : 'btn-secondary'} no-shrink`}
+              style={{ fontSize: 12, padding: '5px 12px', whiteSpace: 'nowrap' }}
+            >
+              {cat.label}
+            </button>
+          ))}
         </div>
       )}
 
@@ -1148,6 +1203,29 @@ export default function AlertsPage() {
       {/* TAB 1: HOLDINGS GUARD */}
       {activeTab === 'HOLDINGS' && (
         <div>
+          {exitRadarSignals.length > 0 && (
+            <div className="card" style={{ marginBottom: 16, borderLeft: '4px solid #f59e0b', padding: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, fontSize: 14, fontWeight: 700 }}>
+                <AlertTriangle size={16} style={{ color: '#f59e0b' }} />
+                <span>Selling Is Near — Profit Booking &amp; Exit Warnings ({exitRadarSignals.length})</span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {exitRadarSignals.map((sig: any, idx: number) => (
+                  <div key={`${sig.symbol}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '8px 10px', borderRadius: 6, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong className="mono">{sig.symbol}</strong>
+                        <span className={`badge ${sig.urgency === 'HIGH' ? 'badge-sell' : 'badge-watch'}`} style={{ fontSize: 10 }}>{sig.urgency}</span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>LTP ₹{sig.cmp}</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 2 }}>{sig.message}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Compact 3-Metric Strip */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))', gap: 10, marginBottom: 16 }}>
             <div className="card" style={{ padding: '12px 14px', borderLeft: '3px solid var(--color-accent-blue)' }}>

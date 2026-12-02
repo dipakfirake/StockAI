@@ -1,0 +1,32 @@
+{
+  "splits": "Train<=2024-06 (incl COVID2020 & Inflation2022) | 1m Purge | BlindOOS=2024-08..2026",
+  "sub_categories": {
+    "ce": {
+      "artifact": "lgb_options_ce.txt",
+      "train_samples": 31475,
+      "oos_samples": 10222,
+      "trees": 75,
+      "oos_auc": 0.4884,
+      "oos_brier": 0.245,
+      "oos_pos_rate": 0.4121
+    },
+    "pe": {
+      "artifact": "lgb_options_pe.txt",
+      "train_samples": 31475,
+      "oos_samples": 10222,
+      "trees": 75,
+      "oos_auc": 0.4825,
+      "oos_brier": 0.2452,
+      "oos_pos_rate": 0.4121
+    },
+    "vol": {
+      "artifact": "lgb_options_vol.txt",
+      "train_samples": 31475,
+      "oos_samples": 10222,
+      "trees": 75,
+      "oos_auc": 0.6857,
+      "oos_brier": 0.2182,
+      "oos_pos_rate": 0.6149
+    }
+  }
+}

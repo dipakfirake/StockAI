@@ -72,6 +72,10 @@ SECTOR_UNIVERSES: dict[str, list[str]] = {
     "SMALL_CAP": [
         "SUZLON.NS", "CDSL.NS", "BSE.NS", "ANGELONE.NS", "MAZDOCK.NS",
         "KAYNES.NS", "KALYANKJIL.NS", "RBLBANK.NS", "BSOFT.NS", "ZENTEC.NS"
+    ],
+    "MICRO_CAP": [
+        "HFCL.NS", "RAILTEL.NS", "RITES.NS", "SOUTHBANK.NS", "UJJIVANSFB.NS",
+        "MMTC.NS", "IFCI.NS", "JKTYRE.NS", "GPPL.NS", "GABRIEL.NS",
     ]
 }
 
@@ -89,8 +93,10 @@ SECTOR_DISPLAY_NAMES: dict[str, str] = {
     "METAL": "Metals & Mining",
     "MID_CAP": "Midcap Growth",
     "SMALL_CAP": "Smallcap Momentum",
+    "MICRO_CAP": "Microcap High-Beta (Liquid Floor)",
     "ALL_LIQUID_INDIA": "All NSE & BSE Liquid Funnel",
     "ALL_INDIA_HIGH_PROFIT": "Best Entry & High Profit (All India)",
+    "ALL_INDIA_STRICT_PRETRIGGER": "Strict Pre-Trigger Only (All India)",
 }
 
 
@@ -217,7 +223,7 @@ class ScreenerService:
         pace_seconds: float = 0.05,
     ) -> dict:
         """Execute a claimed screener job with throttled monotonic Redis progress updates."""
-        default_est = 50 if norm_sector == "ALL_INDIA_HIGH_PROFIT" else (45 if norm_sector == "ALL_LIQUID_INDIA" else len(NIFTY_UNIVERSE))
+        default_est = 50 if norm_sector in ("ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER") else (45 if norm_sector == "ALL_LIQUID_INDIA" else len(NIFTY_UNIVERSE))
         total_syms = len(symbols) if symbols else default_est
         started_iso = ScreenerService._now_iso()
         job_state: dict[str, Any] = {
@@ -367,9 +373,9 @@ class ScreenerService:
         snapshot so the browser never waits on stalled Celery queues or 60s proxies.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
-        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT")
+        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER")
         symbols = None if is_full_market_funnel else SECTOR_UNIVERSES.get(norm_sector, NIFTY_UNIVERSE)
-        est_total = 50 if norm_sector == "ALL_INDIA_HIGH_PROFIT" else (45 if is_full_market_funnel else len(symbols or []))
+        est_total = 50 if norm_sector in ("ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER") else (45 if is_full_market_funnel else len(symbols or []))
 
         # Fast-path: if fresh cache already exists and caller did not ask to force refresh, return immediately
         if not force_refresh:
@@ -609,9 +615,10 @@ class ScreenerService:
         rate limits & event loop never choke.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
-        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT") and not symbols
+        is_high_profit_sector = norm_sector in ("ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER")
+        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER") and not symbols
         if not symbols:
-            if norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT"):
+            if norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER"):
                 # Keep initial placeholder estimate compact while Stage 1-2 funnel shortlists top candidates
                 symbols = []
             else:
@@ -669,16 +676,20 @@ class ScreenerService:
             target_symbols = list(symbols)
 
             if is_full_market_funnel:
-                funnel_cap = 50 if norm_sector == "ALL_INDIA_HIGH_PROFIT" else 45
+                funnel_cap = 50 if is_high_profit_sector else 45
                 stage_label = (
-                    "Screening NSE+BSE Best-Entry & High-Profit Funnel"
-                    if norm_sector == "ALL_INDIA_HIGH_PROFIT"
-                    else "Running Stage 1-2 NSE+BSE Bhavcopy funnel"
+                    "Screening NSE+BSE Strict Pre-Trigger Best-Entry Funnel"
+                    if norm_sector == "ALL_INDIA_STRICT_PRETRIGGER"
+                    else (
+                        "Screening NSE+BSE Best-Entry & High-Profit Funnel"
+                        if is_high_profit_sector
+                        else "Running Stage 1-2 NSE+BSE Bhavcopy funnel"
+                    )
                 )
                 await _notify_progress(0, funnel_cap, stage=stage_label, pct=8)
                 try:
                     from backend.data.ingestion.bhavcopy_service import bhavcopy_service
-                    funnel_mode = "HIGH_PROFIT_NEAR_BEST_BUY" if norm_sector == "ALL_INDIA_HIGH_PROFIT" else "LIQUID_MOMENTUM"
+                    funnel_mode = "HIGH_PROFIT_NEAR_BEST_BUY" if is_high_profit_sector else "LIQUID_MOMENTUM"
                     shortlisted, prefetched_candles_map = await asyncio.wait_for(
                         bhavcopy_service.run_local_vectorized_funnel(limit=funnel_cap, mode=funnel_mode),
                         timeout=10.0,
@@ -774,22 +785,94 @@ class ScreenerService:
                     all_results.append(res)
 
             # Categorize into explicit trading lists
+            from backend.services.market_funnel import (
+                FunnelTracker,
+                assess_macro_stress_regime,
+                classify_best_buy_eligibility,
+            )
+
+            tracker = FunnelTracker()
+            tracker.record("universe_scanned", len(target_symbols))
+            tracker.record("valid_enriched", len(all_results))
+
+            n_close = float(nifty_indicators.get("close") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
+            n_ema20 = float(nifty_indicators.get("ema_21") or nifty_indicators.get("ema_20") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
+            n_ema50 = float(nifty_indicators.get("ema_50") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
+            n_vix = 15.0
+            above_50_cnt = sum(
+                1 for r in all_results
+                if float((r.get("indicators") or {}).get("ema_50") or 0.0) > 0
+                and float((r.get("trade_plan") or {}).get("current_price") or 0.0) > float((r.get("indicators") or {}).get("ema_50") or 0.0)
+            )
+            with_ema50_cnt = sum(1 for r in all_results if float((r.get("indicators") or {}).get("ema_50") or 0.0) > 0)
+            breadth_pct = (above_50_cnt / with_ema50_cnt * 100.0) if with_ema50_cnt >= 5 else None
+            macro_info = assess_macro_stress_regime(
+                nifty_close=n_close,
+                nifty_ema20=n_ema20,
+                nifty_ema50=n_ema50,
+                vix_level=n_vix,
+                breadth_above_ema50_pct=breadth_pct,
+            )
+            tracker.macro_regime = macro_info
+
+            for r in all_results:
+                cs = str(r.get("cap_segment") or "SMALL_CAP").upper()
+                if cs in tracker.cap_counts:
+                    tracker.cap_counts[cs] += 1
+
             buy_stocks = [r for r in all_results if r.get("action") == "BUY"]
             sell_stocks = [r for r in all_results if r.get("action") == "SELL"]
             hold_stocks = [r for r in all_results if r.get("action") == "HOLD"]
+            tracker.record("raw_buy_signals", len(buy_stocks))
 
-            if norm_sector == "ALL_INDIA_HIGH_PROFIT":
-                # Keep healthy setups anchored near/below Best Buy (reject broken setups trading below Stop Loss)
+            if is_high_profit_sector:
+                strict_pretrigger_mode = (norm_sector == "ALL_INDIA_STRICT_PRETRIGGER")
+
+                # Reject broken trades below Stop Loss; in STRICT_PRETRIGGER also strictly filter out chased/low-payoff picks
                 def _is_healthy_best_buy_setup(item: dict) -> bool:
                     tp = item.get("trade_plan") or {}
-                    cmp_p = float(tp.get("current_price") or 0.0)
+                    cmp_p = float(tp.get("current_price") or item.get("current_price") or 0.0)
                     sl_p = float(tp.get("stop_loss") or 0.0)
-                    return cmp_p <= 0 or sl_p <= 0 or cmp_p > sl_p
+                    bb_p = float(tp.get("best_buy_price") or 0.0)
+                    tgt_p = float(tp.get("target_price") or 0.0)
+                    ev_p = float(tp.get("expected_value_pct") or 0.0)
+                    if cmp_p > 0 and sl_p > 0 and cmp_p <= sl_p:
+                        return False
+                    if item.get("action") == "BUY" and cmp_p > 0 and bb_p > 0 and tgt_p > 0 and sl_p > 0:
+                        decision = classify_best_buy_eligibility(
+                            current_price=cmp_p,
+                            best_buy_price=bb_p,
+                            target_price=tgt_p,
+                            stop_loss=sl_p,
+                            entry_type=str(tp.get("entry_type") or ""),
+                            expected_value_pct=ev_p,
+                            min_breakout_upside_pct=12.0 if strict_pretrigger_mode else 10.0,
+                            min_discount_upside_pct=9.0 if strict_pretrigger_mode else 8.0,
+                            strict_no_chase=True,
+                        )
+                        tp["best_buy_eligibility_mode"] = decision.mode
+                        tp["best_buy_eligible"] = decision.eligible
+                        tp["best_buy_eligibility_reason"] = decision.reason
+                        if strict_pretrigger_mode and not decision.eligible:
+                            return False
+                    return True
 
-                buy_stocks = [r for r in buy_stocks if _is_healthy_best_buy_setup(r)]
+                if macro_info.get("crash_lock_active"):
+                    buy_stocks = []
+                    tracker.zero_stock_reason = macro_info.get("zero_stock_reason")
+                else:
+                    buy_stocks = [r for r in buy_stocks if _is_healthy_best_buy_setup(r)]
+                    if not buy_stocks:
+                        tracker.zero_stock_reason = (
+                            "Zero BUY picks qualified strict Pre-Trigger Best Buy & Risk-Reward constraints today; cash preserved."
+                        )
+
+                tracker.record("strict_pretrigger_final", len(buy_stocks))
                 buy_stocks.sort(
                     key=lambda x: (
                         bool(x.get("is_below_best_buy")),
+                        bool((x.get("trade_plan") or {}).get("best_buy_eligible")),
+                        str((x.get("trade_plan") or {}).get("best_buy_eligibility_mode") or "") == "BREAKOUT_TRIGGER",
                         float(x.get("high_profit_rank_score") or x.get("total_score") or 0.0),
                     ),
                     reverse=True,
@@ -808,7 +891,12 @@ class ScreenerService:
                 )[:50]
                 top_setups = [r for r in all_results if float(r.get("total_score", 0) or 0) >= 65][:50]
             else:
-                buy_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                if macro_info.get("crash_lock_active"):
+                    buy_stocks = []
+                    tracker.zero_stock_reason = macro_info.get("zero_stock_reason")
+                else:
+                    buy_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                tracker.record("strict_pretrigger_final", len(buy_stocks))
                 sell_stocks.sort(key=lambda x: x.get("total_score", 0))
                 hold_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
                 all_results.sort(key=lambda x: x.get("total_score", 0), reverse=True)
@@ -818,6 +906,7 @@ class ScreenerService:
             buy_rrs = [r["trade_plan"]["reward_to_risk"] for r in buy_stocks if r.get("trade_plan") and r["trade_plan"].get("reward_to_risk")]
             sell_drops = [r["trade_plan"]["expected_gain_pct"] for r in sell_stocks if r.get("trade_plan") and r["trade_plan"].get("expected_gain_pct")]
             below_best_buy_count = sum(1 for r in all_results if r.get("is_below_best_buy"))
+            funnel_meta = tracker.to_summary()
 
             summary = {
                 "total_scanned": len(target_symbols),
@@ -826,13 +915,18 @@ class ScreenerService:
                 "sell_count": len(sell_stocks),
                 "hold_count": len(hold_stocks),
                 "below_best_buy_count": below_best_buy_count,
-                "rank_mode": "HIGH_PROFIT_NEAR_BEST_BUY" if norm_sector == "ALL_INDIA_HIGH_PROFIT" else "STANDARD_CONVICTION",
+                "rank_mode": "HIGH_PROFIT_NEAR_BEST_BUY" if is_high_profit_sector else "STANDARD_CONVICTION",
                 "avg_buy_gain_pct": round(float(np.mean(buy_gains)), 2) if buy_gains else 0.0,
                 "avg_buy_rr": round(float(np.mean(buy_rrs)), 2) if buy_rrs else 0.0,
                 "avg_sell_drop_pct": round(float(np.mean(sell_drops)), 2) if sell_drops else 0.0,
                 "market_breadth": "BULLISH" if len(buy_stocks) > len(sell_stocks) else ("BEARISH" if len(sell_stocks) > len(buy_stocks) else "NEUTRAL"),
                 "top_buy_pick": buy_stocks[0]["symbol"] if buy_stocks else None,
                 "top_sell_pick": sell_stocks[0]["symbol"] if sell_stocks else None,
+                "macro_regime": funnel_meta["macro_regime"],
+                "crash_lock_active": funnel_meta["crash_lock_active"],
+                "zero_stock_reason": funnel_meta["zero_stock_reason"],
+                "funnel_stages": funnel_meta["stages"],
+                "cap_breakdown": funnel_meta["cap_breakdown"],
             }
 
             output = {
@@ -1213,14 +1307,10 @@ class ScreenerService:
             ebitda = _safe_float(info.get("ebitda", 0))
             if ebitda > 0: fund_score += 5
 
-            # Market Cap Segmentation & Fast Growth Classification
+            # Market Cap Segmentation (4-tier unified resolver) & Fast Growth Classification
+            from backend.services.ai_engine import resolve_cap_segment
             market_cap_val = _safe_float(info.get("market_cap", 0))
-            if market_cap_val >= 200000000000.0:  # >= ₹20,000 Cr
-                cap_segment = "LARGE_CAP"
-            elif market_cap_val >= 50000000000.0:  # ₹5,000 - ₹20,000 Cr
-                cap_segment = "MID_CAP"
-            else:
-                cap_segment = "SMALL_CAP"
+            cap_segment = resolve_cap_segment(symbol, market_cap_val)
 
             is_fast_growth = (rev_growth >= 0.15 and roe >= 0.14 and debt_eq < 1.2)
             if is_fast_growth:
@@ -1275,6 +1365,7 @@ class ScreenerService:
                 sector=resolved_sec,
                 ml_feature_vector=ml_feat_vec,
                 require_liquidity_check=bool(avg_to_meta_val is not None),
+                info=info,
             )
 
             raw_conviction = float(committee["institutional_score"])
@@ -1403,9 +1494,27 @@ class ScreenerService:
             if total_score >= buy_threshold and buy_veto_reason is None:
                 action = "BUY"
                 # Determine "Best Price to Buy" (Optimal Entry Zone) vs Current Market Price
+                # Support BOTH Pre-Breakout Trigger (Best Buy > CMP, e.g. CMP 400 -> Trigger 415 -> +12% Target)
+                # AND Shallow Confluence Dip (CMP <= Best Buy or approaching 21-EMA support)
                 ref_support = ema_21 if ema_21 > 0 else (bb_mid if bb_mid > 0 else current_price - (0.5 * atr_safe))
-                
-                if current_price > ref_support + (0.25 * atr_safe):
+                is_coiled_pre_breakout = (
+                    swing_high_safe > current_price * 1.005
+                    and current_price >= swing_high_safe * 0.935
+                    and (swing_high_safe - current_price) <= max(1.8 * atr_safe, current_price * 0.06)
+                    and ema_21 > 0
+                    and current_price >= ema_21 * 0.995
+                    and current_price <= ref_support + (0.65 * atr_safe)
+                )
+
+                if is_coiled_pre_breakout or (swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99):
+                    entry_type = "BREAKOUT_CONFIRMATION"
+                    optimal_entry_price = round(max(current_price * 1.005, swing_high_safe + (0.10 * atr_safe)), 2)
+                    entry_zone = f"Above ₹{optimal_entry_price:.2f} (Pre-Breakout Trigger)"
+                    entry_advice = (
+                        f"Coiled below resistance ₹{swing_high_safe:.2f} (CMP ₹{current_price:.2f}). "
+                        f"Place Trigger/GTT BUY above Best Buy ₹{optimal_entry_price:.2f} on confirmed volume breakout."
+                    )
+                elif current_price > ref_support + (0.25 * atr_safe):
                     entry_type = "PULLBACK_DIP_BUY"
                     confluence_px = float(committee.get("confluence_best_buy") or 0.0)
                     raw_dip = current_price - (0.25 * atr_safe)
@@ -1414,11 +1523,6 @@ class ScreenerService:
                     optimal_entry_price = round(min(current_price - 0.08 * atr_safe, max(ref_support, raw_dip)), 2)
                     entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Shallow Dip to 21-EMA Support)"
                     entry_advice = f"Pre-Buy Limit Entry: CMP ₹{current_price:.2f} approaching Best Buy ₹{optimal_entry_price:.2f} (POC ₹{committee['poc']:.2f}, 21-EMA support). Set Limit/GTT buy to maximize T2 R:R."
-                elif swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99:
-                    entry_type = "BREAKOUT_CONFIRMATION"
-                    optimal_entry_price = round(swing_high_safe + (0.10 * atr_safe), 2)
-                    entry_zone = f"Above ₹{optimal_entry_price:.2f} (Confirmed Breakout)"
-                    entry_advice = f"Testing key resistance at ₹{swing_high_safe:.2f}. Enter on confirmed volume breakout above ₹{optimal_entry_price:.2f}."
                 else:
                     entry_type = "SUPPORT_ACCUMULATION"
                     optimal_entry_price = round(current_price, 2)
@@ -1685,6 +1789,19 @@ class ScreenerService:
             trade_plan_payload["best_buy_reach_prob"] = risk_final["best_buy_reach_prob"]
             trade_plan_payload["t2_hit_prob_at_best_buy"] = committee["t2_hit_prob_at_best_buy"]
 
+            from backend.services.market_funnel import classify_best_buy_eligibility
+            bb_eval = classify_best_buy_eligibility(
+                current_price=current_price,
+                best_buy_price=optimal_entry_price,
+                target_price=target,
+                stop_loss=stop_loss,
+                entry_type=entry_type,
+                expected_value_pct=float(risk_final["expected_value_pct"]),
+            )
+            trade_plan_payload["best_buy_eligibility_mode"] = bb_eval.mode
+            trade_plan_payload["best_buy_eligible"] = bb_eval.eligible
+            trade_plan_payload["best_buy_eligibility_reason"] = bb_eval.reason
+
             high_profit_rank_score = round(
                 min(24.0, max(0.0, gain_pct * 1.35))
                 + min(12.0, max(0.0, cmp_gain_pct * 0.75))
@@ -1732,6 +1849,7 @@ class ScreenerService:
                 "high_profit_rank_score": high_profit_rank_score,
                 "qualitative_summary": qualitative_summary,
                 "agent_committee": committee["agent_opinions"],
+                "professional_advisory": committee.get("professional_advisory"),
                 "corporate_action": corp_meta,
                 "scores": {
                     "technical": round(tech_raw, 1),

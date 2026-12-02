@@ -195,6 +195,12 @@ async def create_db_tables():
                     IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'candles') THEN
                         CREATE INDEX IF NOT EXISTS ix_candles_tf_ts_symbol ON candles (timeframe, timestamp, symbol);
                     END IF;
+
+                    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'alerts') THEN
+                        ALTER TABLE alerts ADD COLUMN IF NOT EXISTS asset_category VARCHAR(20) DEFAULT 'EQUITY';
+                        UPDATE alerts SET asset_category = 'EQUITY' WHERE asset_category IS NULL;
+                        CREATE INDEX IF NOT EXISTS ix_alerts_asset_category ON alerts (asset_category);
+                    END IF;
                 END $$;
             """))
 

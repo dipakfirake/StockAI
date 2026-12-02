@@ -188,8 +188,13 @@ export const watchlistApi = {
 
 // ===== Alert endpoints =====
 export const alertsApi = {
-  list: () => swrFetch('alerts:list', () => api.get('/alerts'), { ttlMs: 10000 }),
-  create: (data: { symbol: string; condition_type: string; condition_value: number; message?: string; priority?: 'HIGH' | 'MEDIUM' | 'LOW'; delivery_method?: 'IN_APP' | 'EMAIL' | 'BOTH' }) =>
+  list: (assetCategory?: string) =>
+    swrFetch(
+      `alerts:list:${assetCategory || 'ALL'}`,
+      () => api.get('/alerts', { ...(assetCategory && assetCategory !== 'ALL' ? { params: { asset_category: assetCategory } } : {}) }),
+      { ttlMs: 10000 },
+    ),
+  create: (data: { symbol: string; condition_type: string; condition_value: number; asset_category?: 'EQUITY' | 'INTRADAY' | 'FUTURES' | 'OPTIONS'; message?: string; priority?: 'HIGH' | 'MEDIUM' | 'LOW'; delivery_method?: 'IN_APP' | 'EMAIL' | 'BOTH' }) =>
     api.post('/alerts', data).then((res) => {
       invalidateSwrCache('alerts:')
       return res
@@ -197,6 +202,7 @@ export const alertsApi = {
   screenerSetup: (data: {
     symbol: string;
     current_price: number;
+    asset_category?: 'EQUITY' | 'INTRADAY' | 'FUTURES' | 'OPTIONS';
     best_buy_price?: number;
     target_price?: number;
     stop_loss?: number;
@@ -207,6 +213,7 @@ export const alertsApi = {
       return res
     }),
   getHoldingsMonitor: () => api.get('/alerts/holdings-monitor'),
+  getExitRadar: () => api.get('/alerts/exit-radar'),
   syncHoldings: () =>
     api.post('/alerts/holdings-sync').then((res) => {
       invalidateSwrCache('alerts:')
@@ -225,6 +232,7 @@ export const alertsApi = {
   bulkScreenerSetup: (items: Array<{
     symbol: string;
     current_price: number;
+    asset_category?: 'EQUITY' | 'INTRADAY' | 'FUTURES' | 'OPTIONS';
     best_buy_price?: number;
     target_price?: number;
     stop_loss?: number;
@@ -332,6 +340,8 @@ export const marketApi = {
       () => api.get(`/market/options/${encodeSymbol(symbol)}`),
       { ttlMs: 15000 },
     ),
+  getFutures: (symbol: string, daysToExpiry = 15) =>
+    api.get(`/market/futures/${encodeSymbol(symbol)}`, { params: { days_to_expiry: daysToExpiry } }),
   getScreener: (sector?: string, forceRefresh = false) =>
     swrFetch(
       `market:screener:${sector || 'DEFAULT'}`,
@@ -444,6 +454,10 @@ export const adminApi = {
   getDrStatus: () => api.get('/admin/dr/status'),
   createDrBackup: () => api.post('/admin/dr/backup'),
   verifyDrBackup: () => api.post('/admin/dr/verify'),
+  getModelVaultStatus: () => api.get('/admin/models/status'),
+  verifyModelVault: (tag: string) => api.post(`/admin/models/verify/${encodeURIComponent(tag)}`),
+  backupModelVault: (tag: string, notes = '') => api.post('/admin/models/backup', { tag, notes }),
+  rollbackModelVault: (tag: string) => api.post('/admin/models/rollback', { tag }),
 }
 
 // ===== Sentinel Watchdog endpoints =====
@@ -531,6 +545,12 @@ export const swingAuditApi = {
     ),
   rolloverCycle: (squareOffRemaining: boolean = true) =>
     api.post('/swing-audit/cycle/rollover', null, { params: { square_off_remaining: squareOffRemaining } }),
+}
+
+export const scannerApi = {
+  getIntraday: (limit = 12) => api.get('/scanner/intraday', { params: { limit } }),
+  getFutures: (limit = 12) => api.get('/scanner/futures', { params: { limit } }),
+  getOptions: (limit = 10) => api.get('/scanner/options', { params: { limit } }),
 }
 
 /**

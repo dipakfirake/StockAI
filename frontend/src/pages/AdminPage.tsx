@@ -424,6 +424,55 @@ export default function AdminPage() {
 
   const [drStatus, setDrStatus] = useState<any>(null);
   const [drBusy, setDrBusy] = useState<'backup' | 'verify' | null>(null);
+  const [modelVault, setModelVault] = useState<any>(null);
+  const [vaultBusy, setVaultBusy] = useState<string | null>(null);
+  const [newVaultTag, setNewVaultTag] = useState('v1.5_manual_snapshot');
+
+  const fetchModelVault = async () => {
+    try {
+      const res = await adminApi.getModelVaultStatus();
+      setModelVault(res.data || null);
+    } catch {
+      // Optional vault panel
+    }
+  };
+
+  const handleBackupModelVault = async () => {
+    const cleanTag = newVaultTag.trim();
+    if (!cleanTag) return;
+    setVaultBusy('backup');
+    try {
+      const res = await adminApi.backupModelVault(cleanTag, 'Admin UI snapshot');
+      toast.success('Model Snapshot Saved', `${res.data?.tag || cleanTag} (${res.data?.file_count ?? 0} weights verified)`);
+      await fetchModelVault();
+    } catch (err: any) {
+      if (isStepUpRequiredError(err)) {
+        setPendingStepUpAction({ title: 'Verify Authenticator for Model Backup', run: handleBackupModelVault });
+      } else {
+        toast.error('Model Backup Failed', err?.response?.data?.detail || err.message);
+      }
+    } finally {
+      setVaultBusy(null);
+    }
+  };
+
+  const handleRollbackModelVault = async (tag: string) => {
+    if (!confirm(`Roll back live ML models to vault snapshot "${tag}"? Current weights are auto-saved before swapping.`)) return;
+    setVaultBusy(tag);
+    try {
+      const res = await adminApi.rollbackModelVault(tag);
+      toast.success('Model Rollback Complete', `Restored ${tag} (${res.data?.restored_files?.length ?? 0} files hot-reloaded)`);
+      await fetchModelVault();
+    } catch (err: any) {
+      if (isStepUpRequiredError(err)) {
+        setPendingStepUpAction({ title: `Verify Authenticator to Rollback (${tag})`, run: () => handleRollbackModelVault(tag) });
+      } else {
+        toast.error('Model Rollback Failed', err?.response?.data?.detail || err.message);
+      }
+    } finally {
+      setVaultBusy(null);
+    }
+  };
 
   const fetchDrStatus = async () => {
     try {
@@ -432,6 +481,7 @@ export default function AdminPage() {
     } catch {
       // Optional DR card
     }
+    fetchModelVault();
   };
 
   const handleCreateDrBackup = async () => {
@@ -3152,6 +3202,69 @@ export default function AdminPage() {
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* CARD 5: CATEGORY MODEL VAULT & INSTANT ROLLBACK */}
+          <div
+            className="card"
+            style={{
+              padding: 24,
+              borderRadius: 12,
+              background: 'rgba(15, 23, 42, 0.6)',
+              border: '1px solid rgba(56, 189, 248, 0.3)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, color: '#f8fafc', display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Lock size={20} color="#38bdf8" />
+                  Category ML Model Vault &amp; Instant Rollback
+                </h3>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 4 }}>
+                  SHA-256 verified weights across Equity, Intraday, Futures &amp; Options with pre-rollback safety snapshots.
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  type="text"
+                  className="input"
+                  value={newVaultTag}
+                  onChange={(e) => setNewVaultTag(e.target.value)}
+                  placeholder="snapshot tag"
+                  style={{ width: 170, fontSize: '0.8rem', padding: '6px 10px' }}
+                />
+                <button
+                  type="button"
+                  onClick={handleBackupModelVault}
+                  disabled={vaultBusy !== null}
+                  className="btn btn-primary"
+                  style={{ fontSize: '0.8rem', padding: '7px 14px' }}
+                >
+                  <Download size={14} /> {vaultBusy === 'backup' ? 'Archiving...' : 'Snapshot Weights'}
+                </button>
+              </div>
+            </div>
+
+            {modelVault?.backups?.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {modelVault.backups.slice(0, 6).map((b: any) => (
+                  <div key={b.tag} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '10px 12px', borderRadius: 8, background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.06)' }}>
+                    <div className="mono" style={{ fontSize: '0.8rem' }}>
+                      <strong style={{ color: '#f8fafc' }}>{b.tag}</strong> · {b.file_count} files · {b.created_at_utc}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRollbackModelVault(b.tag)}
+                      disabled={vaultBusy !== null}
+                      className="btn btn-secondary"
+                      style={{ fontSize: '0.75rem', padding: '5px 10px' }}
+                    >
+                      {vaultBusy === b.tag ? 'Restoring...' : 'Rollback'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -96,6 +96,8 @@ class QuantCommittee:
         sector: str = "",
         ml_feature_vector: Optional[np.ndarray] = None,
         require_liquidity_check: bool = False,
+        info: Optional[Dict[str, Any]] = None,
+        corp_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         qb = load_queue_b_params()
         opinions: List[AgentOpinion] = []
@@ -278,6 +280,22 @@ class QuantCommittee:
             metrics={"sector_multiplier": sec_mult, "ml_edge_score": round(ml_edge_score, 1)},
         ))
 
+        from backend.services.agents.advisory_panel import AdvisoryPanel
+
+        professional_advisory = AdvisoryPanel.evaluate(
+            info=info,
+            candles=candles,
+            current_price=current_price,
+            indicators=indicators or {},
+            hygiene_tradable=hygiene.is_tradable,
+            hygiene_veto=hygiene.veto_reason,
+            hygiene_metrics=hygiene.metrics,
+            cap_segment=cap_segment,
+            macro_regime=regime_label,
+            delivery_pct=deliv_val,
+            corp_meta=corp_meta,
+        )
+
         return {
             "hygiene": hygiene,
             "regime_label": regime_label,
@@ -301,6 +319,7 @@ class QuantCommittee:
                 {"agent": op.agent, "verdict": op.verdict, "score": op.score, "summary": op.summary}
                 for op in opinions
             ],
+            "professional_advisory": professional_advisory,
         }
 
     @staticmethod

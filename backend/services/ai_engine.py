@@ -31,9 +31,11 @@ from backend.services.ml.feature_engineering import (
 
 logger = get_logger(__name__)
 
-MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "models")
+MODEL_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
 MODEL_LARGE_PATH = os.path.join(MODEL_DIR, "lgb_model_largecap.txt")
+MODEL_MID_PATH = os.path.join(MODEL_DIR, "lgb_model_midcap.txt")
 MODEL_SMALL_PATH = os.path.join(MODEL_DIR, "lgb_model_smallcap.txt")
+MODEL_MICRO_PATH = os.path.join(MODEL_DIR, "lgb_model_microcap.txt")
 
 # Legacy 17-feature list kept for backward compat when loading old models
 LEGACY_FEATURES = [
@@ -62,6 +64,38 @@ LARGE_CAP_SYMBOLS = {
     "SIEMENS.NS", "ABB.NS", "HAVELLS.NS", "DLF.NS", "GAIL.NS", "INDIGO.NS"
 }
 
+MID_CAP_SYMBOLS = {
+    "DIXON.NS", "POLYCAB.NS", "PERSISTENT.NS", "CUMMINSIND.NS", "FEDERALBNK.NS",
+    "ASTRAL.NS", "VOLTAS.NS", "ASHOKLEY.NS", "INDHOTEL.NS", "BHARATFORG.NS",
+    "COFORGE.NS", "SUPREMEIND.NS", "TATACOMM.NS", "GODREJPROP.NS", "OBEROIRLTY.NS",
+    "AUROPHARMA.NS", "LUPIN.NS", "BALKRISIND.NS", "COLPAL.NS", "MPHASIS.NS",
+    "MAXHEALTH.NS", "ABCAPITAL.NS", "DALBHARAT.NS", "PIIND.NS", "PAGEIND.NS",
+    "JUBLFOOD.NS", "TORNTPOWER.NS", "APOLLOTYRE.NS", "IDFCFIRSTB.NS", "SRF.NS",
+    "TVSMOTOR.NS", "DABUR.NS", "GODREJCP.NS", "MARICO.NS", "TORNTPHARM.NS",
+    "SUNDARMFIN.NS", "FORTIS.NS", "IPCALAB.NS", "BIOCON.NS", "TATAPOWER.NS",
+    "NHPC.NS", "RECLTD.NS", "PFC.NS", "NMDC.NS", "SAIL.NS", "PRESTIGE.NS",
+    "KPITTECH.NS", "TATAELXSI.NS", "BERGEPAINT.NS", "PETRONET.NS", "BRIGADE.NS",
+}
+
+
+def resolve_cap_segment(symbol: str = "", market_cap: float = 0.0) -> str:
+    """Resolve canonical 4-tier market cap bucket: LARGE_CAP, MID_CAP, SMALL_CAP, or MICRO_CAP."""
+    norm_sym = (symbol or "").strip().upper()
+    if market_cap and market_cap > 0:
+        if market_cap >= 200_000_000_000.0:  # >= ₹20,000 Cr
+            return "LARGE_CAP"
+        if market_cap >= 50_000_000_000.0:   # ₹5,000–₹20,000 Cr
+            return "MID_CAP"
+        if market_cap >= 5_000_000_000.0:    # ₹500–₹5,000 Cr
+            return "SMALL_CAP"
+        return "MICRO_CAP"                   # < ₹500 Cr
+
+    if norm_sym in LARGE_CAP_SYMBOLS:
+        return "LARGE_CAP"
+    if norm_sym in MID_CAP_SYMBOLS:
+        return "MID_CAP"
+    return "SMALL_CAP"
+
 
 class AIEngineService:
     def __init__(self):
@@ -71,33 +105,29 @@ class AIEngineService:
         self._load_models()
 
     def _load_models(self):
-        """Load LightGBM models; DL models load themselves via their own singletons."""
+        """Load 4-cap LightGBM models (large, mid, small, micro); DL models load via singletons."""
         try:
-            if os.path.exists(MODEL_LARGE_PATH):
-                m = lgb.Booster(model_file=MODEL_LARGE_PATH)
-                self.models["large"] = m
-                n_feat = m.num_feature()
-                self._model_features["large"] = FEATURE_NAMES if n_feat == N_FEATURES else LEGACY_FEATURES
-                try:
-                    import shap
-                    self.explainers["large"] = shap.TreeExplainer(m)
-                except Exception:
-                    pass
-
-            if os.path.exists(MODEL_SMALL_PATH):
-                m = lgb.Booster(model_file=MODEL_SMALL_PATH)
-                self.models["small"] = m
-                n_feat = m.num_feature()
-                self._model_features["small"] = FEATURE_NAMES if n_feat == N_FEATURES else LEGACY_FEATURES
-                try:
-                    import shap
-                    self.explainers["small"] = shap.TreeExplainer(m)
-                except Exception:
-                    pass
+            cap_paths = (
+                ("large", MODEL_LARGE_PATH),
+                ("mid", MODEL_MID_PATH),
+                ("small", MODEL_SMALL_PATH),
+                ("micro", MODEL_MICRO_PATH),
+            )
+            for cap_key, model_path in cap_paths:
+                if os.path.exists(model_path):
+                    m = lgb.Booster(model_file=model_path)
+                    self.models[cap_key] = m
+                    n_feat = m.num_feature()
+                    self._model_features[cap_key] = FEATURE_NAMES if n_feat == N_FEATURES else LEGACY_FEATURES
+                    try:
+                        import shap
+                        self.explainers[cap_key] = shap.TreeExplainer(m)
+                    except Exception:
+                        pass
 
             logger.info(
-                "Loaded %d LightGBM model(s). LSTM ready=%s, Transformer ready=%s.",
-                len(self.models), lstm_predictor.is_ready(), transformer_predictor.is_ready()
+                "Loaded %d LightGBM model(s) %s. LSTM ready=%s, Transformer ready=%s.",
+                len(self.models), sorted(self.models.keys()), lstm_predictor.is_ready(), transformer_predictor.is_ready()
             )
         except Exception as e:
             logger.error("Failed to load LightGBM models: %s", e)
@@ -108,6 +138,14 @@ class AIEngineService:
         self._model_features = {}
         self._load_models()
         calibrator.load()
+        try:
+            lstm_predictor.reload()
+        except Exception as exc:
+            logger.debug("LSTM reload note: %s", exc)
+        try:
+            transformer_predictor.reload()
+        except Exception as exc:
+            logger.debug("Transformer reload note: %s", exc)
         lstm_predictor.reload()
         transformer_predictor.reload()
 
@@ -140,15 +178,16 @@ class AIEngineService:
             Standardised AI score dict with probabilities, direction, confidence, and specialized strategy.
         """
         # Auto-reload if models appeared on disk after startup
-        if not self.models and (
-            os.path.exists(MODEL_LARGE_PATH) or os.path.exists(MODEL_SMALL_PATH)
+        if not self.models and any(
+            os.path.exists(p) for p in (MODEL_LARGE_PATH, MODEL_MID_PATH, MODEL_SMALL_PATH, MODEL_MICRO_PATH)
         ):
             self._load_models()
 
         mode_upper = trading_mode.upper() if trading_mode else "SWING"
         funds = fundamentals or {}
         
-        # 1. Resolve Market Cap & Strategy Segment
+        # 1. Resolve Market Cap & Strategy Segment across all 4 cap tiers
+        resolved_cap = resolve_cap_segment(symbol, market_cap)
         resolved_segment = segment.upper() if segment and segment.upper() != "AUTO" else "AUTO"
         if resolved_segment == "AUTO":
             rg = float(funds.get("revenue_growth") or 0.0)
@@ -156,12 +195,8 @@ class AIEngineService:
             de_val = float(funds.get("debt_to_equity") or 0.0)
             if rg >= 0.15 and roe_val >= 0.14 and de_val < 1.2:
                 resolved_segment = "FAST_GROWTH"
-            elif symbol in LARGE_CAP_SYMBOLS or market_cap >= 200_000_000_000:
-                resolved_segment = "LARGE_CAP"
-            elif market_cap >= 50_000_000_000:
-                resolved_segment = "MID_CAP"
             else:
-                resolved_segment = "SMALL_CAP"
+                resolved_segment = resolved_cap
 
         try:
             # Normalize any unadjusted split/bonus jumps in candle sequences before DL models execute
@@ -290,12 +325,28 @@ class AIEngineService:
         segment: str = "AUTO",
         feature_vec_override: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, list[dict]]:
-        """Run LightGBM inference with segment routing. Returns (probs_3class, shap_explanations)."""
-        model_key = "small"
-        if segment in ("LARGE_CAP", "MID_CAP") or symbol in LARGE_CAP_SYMBOLS or market_cap > 500_000_000_000:
-            model_key = "large"
+        """Run 4-cap LightGBM inference with segment routing. Returns (probs_3class, shap_explanations)."""
+        seg_upper = (segment or "AUTO").upper()
+        cap_key_default = {
+            "LARGE_CAP": "large",
+            "MID_CAP": "mid",
+            "SMALL_CAP": "small",
+            "MICRO_CAP": "micro",
+        }.get(seg_upper)
 
-        model = self.models.get(model_key) or self.models.get("large") or self.models.get("small")
+        if cap_key_default is None:
+            resolved = resolve_cap_segment(symbol, market_cap)
+            cap_key_default = {"LARGE_CAP": "large", "MID_CAP": "mid", "SMALL_CAP": "small", "MICRO_CAP": "micro"}.get(resolved, "small")
+
+        fallback_order = {
+            "large": ("large", "mid", "small", "micro"),
+            "mid": ("mid", "small", "large", "micro"),
+            "small": ("small", "mid", "micro", "large"),
+            "micro": ("micro", "small", "mid", "large"),
+        }.get(cap_key_default, ("small", "large"))
+
+        model_key = next((k for k in fallback_order if k in self.models), None)
+        model = self.models.get(model_key) if model_key else None
         if model is None:
             return None, []
 

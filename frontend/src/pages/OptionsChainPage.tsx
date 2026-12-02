@@ -137,10 +137,25 @@ export default function OptionsChainPage() {
             <div className="card" style={{ padding: 16, borderLeft: '4px solid var(--color-primary)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
                 <div>
-                  <h3 style={{ margin: 0, fontSize: 16, color: 'var(--color-primary)' }}>Suggested Strategy: {data.ai_strategy.name}</h3>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <h3 style={{ margin: 0, fontSize: 16, color: 'var(--color-primary)' }}>Suggested Strategy: {data.ai_strategy.name}</h3>
+                    {data.options_intelligence?.verdict && (
+                      <span className={`badge ${data.options_intelligence.verdict === 'CALL_CE' ? 'badge-buy' : data.options_intelligence.verdict === 'PUT_PE' ? 'badge-sell' : 'badge-hold'}`}>
+                        {data.options_intelligence.verdict}
+                      </span>
+                    )}
+                  </div>
                   <p style={{ margin: '4px 0 0 0', fontSize: 13, color: 'var(--color-text-muted)' }}>{data.ai_strategy.reasoning}</p>
                 </div>
               </div>
+              {data.options_intelligence && (
+                <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: 10, padding: 10, marginBottom: 14, borderRadius: 6, background: 'var(--color-bg-secondary)', fontSize: 12 }}>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>PoP Net Theta</div><strong>{data.options_intelligence.pop_net_theta_pct}%</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Call OI Wall</div><strong>{data.options_intelligence.chain_intelligence?.call_resistance_wall}</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Put OI Wall</div><strong>{data.options_intelligence.chain_intelligence?.put_support_wall}</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>IV Rank / Daily Theta</div><strong>{data.options_intelligence.chain_intelligence?.iv_rank}% · ₹{data.options_intelligence.greeks_atm?.theta_per_lot_inr}</strong></div>
+                </div>
+              )}
               <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', marginBottom: 14 }}>
                 <div>
                   <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)' }}>Max Profit · 1 Lot</div>

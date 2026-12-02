@@ -246,3 +246,144 @@ async def get_institutional_zones(
         zones = await smc_engine.generate_daily_watchlist(liquid_universe)
         
     return {"status": "success", "zones": zones}
+
+
+@router.get("/intraday")
+async def scan_intraday_category(
+    limit: int = 12,
+    current_user=Depends(get_current_user),
+):
+    """
+    Category #2 Intraday Dual-Regime Scanner (`TREND_BURST` vs `STEADY_REVERSION`).
+    Uses 1 batched bulk quote call across top liquid equities, then fetches bounded
+    15m bars (<= 12 symbols) respecting Fyers/Yahoo free-tier rate limits cleanly.
+    """
+    from backend.services.ml.intraday_engine import INTRADAY_ELIGIBLE_UNIVERSE, intraday_engine
+
+    capped = max(1, min(int(limit or 12), 12))
+    universe = INTRADAY_ELIGIBLE_UNIVERSE[:35]
+    quotes = await market_data_service.fetch_quotes_bulk(universe)
+
+    # Prioritize liquid movers with meaningful intraday range / momentum before fetching 15m bars
+    ranked = sorted(
+        universe,
+        key=lambda s: abs(float((quotes.get(s) or {}).get("change_pct") or 0.0)),
+        reverse=True,
+    )[:capped]
+
+    async def _eval_one(sym: str):
+        bars = await market_data_service.fetch_candles(sym, "15m", limit=45)
+        return intraday_engine.analyze_intraday_symbol(sym, bars or [])
+
+    raw = await asyncio.gather(*[_eval_one(s) for s in ranked], return_exceptions=True)
+    items = [r for r in raw if isinstance(r, dict)]
+    items.sort(key=lambda x: (x["action"] != "HOLD", x["confidence"]), reverse=True)
+
+    return {
+        "category": "INTRADAY",
+        "universe_checked": len(universe),
+        "scanned": len(ranked),
+        "items": items,
+        "buy_picks": [x for x in items if x["action"] == "BUY"],
+        "sell_picks": [x for x in items if x["action"] == "SELL"],
+    }
+
+
+@router.get("/futures")
+async def scan_futures_category(
+    limit: int = 12,
+    current_user=Depends(get_current_user),
+):
+    """
+    Category #3 Futures Scanner (`INDEX_FUTURES` vs `STOCK_FUTURES`).
+    Uses 1 batched bulk quote call across F&O underlyings, then bounded daily candle enrichment.
+    """
+    from backend.services.futures_engine import (
+        INDEX_FUTURES_UNIVERSE,
+        STOCK_FUTURES_UNIVERSE,
+        futures_engine,
+    )
+
+    capped = max(1, min(int(limit or 12), 14))
+    universe = INDEX_FUTURES_UNIVERSE[:2] + STOCK_FUTURES_UNIVERSE[:24]
+    quotes = await market_data_service.fetch_quotes_bulk(universe)
+    vix_q = quotes.get("^INDIAVIX") if isinstance(quotes, dict) else None
+    vix_val = float((vix_q or {}).get("price") or 15.0)
+
+    picked = sorted(
+        universe,
+        key=lambda s: (s.startswith("^"), abs(float((quotes.get(s) or {}).get("change_pct") or 0.0))),
+        reverse=True,
+    )[:capped]
+
+    async def _eval_fut(sym: str):
+        bars = await market_data_service.fetch_candles(sym, "1d", limit=90)
+        q = quotes.get(sym) or {}
+        return futures_engine.analyze_futures_contract(
+            symbol=sym,
+            candles=bars or [],
+            spot_price=float(q.get("price") or 0.0) or None,
+            vix_level=vix_val,
+        )
+
+    raw = await asyncio.gather(*[_eval_fut(s) for s in picked], return_exceptions=True)
+    items = [r for r in raw if isinstance(r, dict)]
+    items.sort(key=lambda x: (x["action"] != "HOLD", x["confidence"]), reverse=True)
+    return {
+        "category": "FUTURES",
+        "universe_checked": len(universe),
+        "scanned": len(picked),
+        "items": items,
+        "buy_picks": [x for x in items if x["action"] == "BUY"],
+        "sell_picks": [x for x in items if x["action"] == "SELL"],
+    }
+
+
+@router.get("/options")
+async def scan_options_category(
+    limit: int = 10,
+    current_user=Depends(get_current_user),
+):
+    """
+    Category #4 Dedicated Options Scanner (`CALL_CE` / `PUT_PE` / `VOLATILITY_REGIME`).
+    Runs 1 batched quote fetch across ~F&O universe, then bounded daily volatility + Black-Scholes PoP analysis.
+    """
+    from backend.services.options_intelligence import OPTION_ELIGIBLE_UNIVERSE, options_intelligence
+
+    capped = max(1, min(int(limit or 10), 12))
+    universe = OPTION_ELIGIBLE_UNIVERSE[:26]
+    quotes = await market_data_service.fetch_quotes_bulk(universe)
+    vix_q = quotes.get("^INDIAVIX") if isinstance(quotes, dict) else None
+    vix_val = float((vix_q or {}).get("price") or 14.5)
+
+    picked = sorted(
+        universe,
+        key=lambda s: (s.startswith("^"), abs(float((quotes.get(s) or {}).get("change_pct") or 0.0))),
+        reverse=True,
+    )[:capped]
+
+    async def _eval_opt(sym: str):
+        bars = await market_data_service.fetch_candles(sym, "1d", limit=90)
+        q = quotes.get(sym) or {}
+        spot = float(q.get("price") or (bars[-1].get("close") if bars else 0.0) or 0.0)
+        if spot <= 0:
+            return None
+        return options_intelligence.analyze_option_setup(
+            symbol=sym,
+            spot_price=spot,
+            candles=bars or [],
+            vix_level=vix_val,
+        )
+
+    raw = await asyncio.gather(*[_eval_opt(s) for s in picked], return_exceptions=True)
+    items = [r for r in raw if isinstance(r, dict)]
+    items.sort(key=lambda x: (x["verdict"] not in ("NEUTRAL", "NO_TRADE_THETA_SHIELD", "NO_TRADE_FNO_BAN"), x["pop_net_theta_pct"]), reverse=True)
+    return {
+        "category": "OPTIONS",
+        "universe_checked": len(universe),
+        "scanned": len(picked),
+        "vix_level": round(vix_val, 2),
+        "items": items,
+        "call_ce_picks": [x for x in items if x["verdict"] == "CALL_CE"],
+        "put_pe_picks": [x for x in items if x["verdict"] == "PUT_PE"],
+    }

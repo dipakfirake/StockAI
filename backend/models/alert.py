@@ -15,6 +15,7 @@ class Alert(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     symbol: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    asset_category: Mapped[str] = mapped_column(String(20), default="EQUITY", index=True)
     condition_type: Mapped[str] = mapped_column(String(50), nullable=False)
     # Supported: PRICE_ABOVE, PRICE_BELOW, RSI_BELOW, RSI_ABOVE, MACD_CROSS_UP, MACD_CROSS_DOWN
     condition_value: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False)
