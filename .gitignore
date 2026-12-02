@@ -58,6 +58,7 @@ backups/
 *.backup.json.gz*
 
 # Security, Keys, Credentials & Dumps (Never upload to Git)
+backend/models/training_cache/
 *.key
 *.pem
 id_rsa*

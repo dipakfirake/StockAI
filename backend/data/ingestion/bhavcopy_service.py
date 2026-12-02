@@ -685,14 +685,21 @@ class BhavcopyService:
                     # Reject deep broken downtrends (falling knives); require primary trend or base stabilization
                     if last_c < ema200 * 0.94 or last_c < ema50 * 0.92:
                         continue
-                    # Reject corrupted / unadjusted split-drop / extreme-spike charts from polluting Top 50
+                    # Run unified DataIntegrityGate (median liquidity, circuit lock, MAD volatility, spike check)
+                    from backend.services.data_integrity import assess_ohlcv_integrity
+                    hygiene = assess_ohlcv_integrity(
+                        candles,
+                        symbol=sym,
+                        avg_turnover_cr=meta["avg_turnover_cr"],
+                        require_liquidity_check=True,
+                    )
+                    if not hygiene.is_tradable:
+                        continue
+
                     tr_slice = highs[-15:] - lows[-15:]
                     atr_est = max(float(np.mean(tr_slice)) if len(tr_slice) > 0 else last_c * 0.02, last_c * 0.015)
-                    atr_pct_est = (atr_est / last_c) if last_c > 0 else 1.0
                     swing_hi = float(np.max(highs[-20:])) if len(highs) >= 20 else last_c * 1.05
                     swing_lo = float(np.min(lows[-20:])) if len(lows) >= 20 else last_c * 0.95
-                    if atr_pct_est > 0.14 or swing_hi > last_c * 2.2 or swing_lo < last_c * 0.45:
-                        continue
 
                     atr_safe = min(atr_est, last_c * 0.06)
                     swing_hi_safe = min(swing_hi, last_c * 1.45)
@@ -705,14 +712,16 @@ class BhavcopyService:
                     score = 35.0
                     if ema50 > ema200:
                         score += 14.0
-                    # Highest reward when CMP is at or slightly below Best Buy (discount entry zone!)
+                    # Highest reward when CMP is at, below, or approaching Best Buy (+0.3..+3.5% Pre-Buy zone)
                     if -3.5 <= dist_best_buy_pct <= 0.0:
                         score += 24.0
                     elif 0.0 < dist_best_buy_pct <= 1.2:
                         score += 17.0
+                    elif 1.2 < dist_best_buy_pct <= 3.5:
+                        score += 11.0
                     elif -6.0 <= dist_best_buy_pct < -3.5:
                         score += 8.0
-                    elif dist_best_buy_pct > 4.0:
+                    elif dist_best_buy_pct > 4.5:
                         score -= 10.0
 
                     # Upside target potential headroom

@@ -21,7 +21,7 @@ import lightgbm as lgb
 
 from backend.core.logging_config import get_logger
 from backend.services.ml.calibration import calibrator
-from backend.services.ml.ensemble import ensemble_predictor
+from backend.services.ml.ensemble import compute_uncertainty_metrics, ensemble_predictor
 from backend.services.ml.lstm_model import lstm_predictor
 from backend.services.ml.transformer_model import transformer_predictor
 from backend.services.ml.feature_engineering import (
@@ -107,6 +107,7 @@ class AIEngineService:
         self.explainers = {}
         self._model_features = {}
         self._load_models()
+        calibrator.load()
         lstm_predictor.reload()
         transformer_predictor.reload()
 
@@ -175,18 +176,29 @@ class AIEngineService:
                 except Exception:
                     eval_candles = candles
 
-            # ── Step 1: LightGBM tabular prediction ──────────────────────────────
-            lgb_probs, explanations = self._lgb_predict(
-                indicators, symbol, market_cap, compute_shap, segment=resolved_segment
-            )
-
-            # ── Step 2: DL sequence predictions (if candles provided) ─────────────
+            # ── Step 1 & 2: Compute 48-feature vector + run DL sequence & LightGBM ─
             lstm_probs = None
             transformer_probs = None
+            latest_feat_vec = None
+            vix_norm_val = 0.0
             if eval_candles and len(eval_candles) >= SEQUENCE_LENGTH + 50:
-                lstm_probs, transformer_probs = self._dl_predict(eval_candles)
+                lstm_probs, transformer_probs, latest_feat_vec = self._dl_predict_with_features(
+                    eval_candles,
+                    delivery_pct=float(funds["delivery_pct"]) if funds.get("delivery_pct") is not None else None,
+                )
+                if latest_feat_vec is not None and len(latest_feat_vec) >= 48:
+                    vix_norm_val = float(latest_feat_vec[43])  # vix_norm index in FEATURE_NAMES
 
-            # ── Step 3: Ensemble ──────────────────────────────────────────────────
+            lgb_probs, explanations = self._lgb_predict(
+                indicators,
+                symbol,
+                market_cap,
+                compute_shap,
+                segment=resolved_segment,
+                feature_vec_override=latest_feat_vec,
+            )
+
+            # ── Step 3: Ensemble + Uncertainty ────────────────────────────────────
             model_keys = []
             if lgb_probs is not None:
                 model_keys.append("lgb")
@@ -198,7 +210,13 @@ class AIEngineService:
             if not model_keys:
                 res = self._neutral_response(symbol, indicators)
             else:
-                ensemble_probs = ensemble_predictor.predict(lgb_probs, lstm_probs, transformer_probs)
+                ensemble_probs = ensemble_predictor.predict(
+                    lgb_probs,
+                    lstm_probs,
+                    transformer_probs,
+                    vix_norm=vix_norm_val,
+                )
+                uncertainty = compute_uncertainty_metrics(lgb_probs, lstm_probs, transformer_probs, ensemble_probs)
                 
                 # Mode-specific probability calibration
                 if mode_upper == "INTRADAY":
@@ -212,7 +230,15 @@ class AIEngineService:
                     total = p_buy + p_sell + p_hold
                     ensemble_probs = np.array([p_sell / total, p_hold / total, p_buy / total], dtype=np.float32)
 
-                res = ensemble_predictor.format_result(symbol, ensemble_probs, model_keys, explanations)
+                res = ensemble_predictor.format_result(
+                    symbol,
+                    ensemble_probs,
+                    model_keys,
+                    explanations,
+                    uncertainty=uncertainty,
+                )
+                if latest_feat_vec is not None:
+                    res["latest_feature_vector"] = [round(float(v), 5) for v in latest_feat_vec]
 
             # ── Step 4: Inject Specialized Mode & Segment Metadata ───────────────
             res["trading_mode"] = mode_upper
@@ -262,6 +288,7 @@ class AIEngineService:
         market_cap: float,
         compute_shap: bool,
         segment: str = "AUTO",
+        feature_vec_override: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, list[dict]]:
         """Run LightGBM inference with segment routing. Returns (probs_3class, shap_explanations)."""
         model_key = "small"
@@ -278,7 +305,10 @@ class AIEngineService:
             return None, []
 
         try:
-            fv = self._build_feature_vector(indicators, feat_list)
+            if feature_vec_override is not None and len(feature_vec_override) == len(feat_list) and len(feat_list) == N_FEATURES:
+                fv = [float(x) for x in feature_vec_override]
+            else:
+                fv = self._build_feature_vector(indicators, feat_list)
             X = pd.DataFrame([fv], columns=feat_list)
 
             raw = model.predict(X)
@@ -396,13 +426,30 @@ class AIEngineService:
             "candle_range_atr": 1.0,
             "macro_shock_proxy": _f(indicators.get("macro_shock_proxy", 0.0)),
             "catalyst_trend_score": float(((price > ema9) + (ema9 > ema21) + (ema21 > ema50) + (ema50 > sma200)) / 2.0 - 1.0),
+            "garman_klass_vol_14": float(np.clip(atr / price, 0.005, 0.20)),
+            "amihud_illiquidity": float(np.log1p(0.01 / max((price * vol) / 1e7, 0.05))),
+            "choppiness_14": _f(indicators.get("choppiness_14", 0.0)),
+            "mad_vol_ratio": _f(indicators.get("mad_vol_ratio", 0.0)),
+            "beta_60d": _f(indicators.get("beta_60d", 1.0), 1.0),
+            "idiosyncratic_alpha_20d": _f(indicators.get("rs_momentum_20d", 0.0)),
+            "nifty_trend_regime": _f(indicators.get("nifty_trend_regime", 0.0)),
+            "vix_norm": _f(indicators.get("vix_norm", 0.0)),
+            "vix_change_5d": _f(indicators.get("vix_change_5d", 0.0)),
+            "downside_dev_20d": float(np.clip((atr / price) * 0.7, 0.005, 0.20)),
+            "obv_price_divergence": _f(indicators.get("obv_price_divergence", 0.0)),
+            "delivery_conviction_z": _f(indicators.get("delivery_conviction_z", 0.0)),
         }
         return [feat_map.get(f, 0.0) for f in feat_list]
 
-    def _dl_predict(self, candles: list[dict]) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """Build sequence from candles and run LSTM + Transformer inference."""
+    def _dl_predict_with_features(
+        self,
+        candles: list[dict],
+        delivery_pct: float | None = None,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Build 48-feature sequence from candles and run LSTM + Transformer + latest tabular vector."""
         lstm_probs = None
         transformer_probs = None
+        latest_vec = None
 
         try:
             df = pd.DataFrame(candles)
@@ -415,10 +462,12 @@ class AIEngineService:
                 df = df.dropna(subset=["Date"])
                 df = df.set_index("Date")
 
-            df_feat = engineer_features(df)
+            df_feat = engineer_features(df, delivery_pct=delivery_pct)
             last_seq = build_latest_sequence(df_feat)
             if last_seq is None:
-                return None, None
+                return None, None, None
+
+            latest_vec = last_seq[-1].copy()
 
             if lstm_predictor.is_ready():
                 lstm_probs = lstm_predictor.predict_proba(last_seq)
@@ -429,7 +478,12 @@ class AIEngineService:
         except Exception as e:
             logger.debug("DL sequence prediction failed: %s", e)
 
-        return lstm_probs, transformer_probs
+        return lstm_probs, transformer_probs, latest_vec
+
+    def _dl_predict(self, candles: list[dict]) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Backward-compatible wrapper returning (lstm_probs, transformer_probs)."""
+        l_p, t_p, _ = self._dl_predict_with_features(candles)
+        return l_p, t_p
 
     def _neutral_response(self, symbol: str, indicators: dict = None) -> dict:
         """Z-score math formula emergency fallback when no models are loaded."""

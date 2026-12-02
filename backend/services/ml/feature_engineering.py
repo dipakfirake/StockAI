@@ -52,9 +52,13 @@ FEATURE_NAMES = [
     # Universal Scale-Invariant & Macro Constraints (6)
     "atr_norm_return_5d", "atr_norm_return_20d", "log_turnover",
     "candle_range_atr", "macro_shock_proxy", "catalyst_trend_score",
+    # Institutional Microstructure, Beta-Neutral Alpha, Regime & Delivery Conviction (12)
+    "garman_klass_vol_14", "amihud_illiquidity", "choppiness_14", "mad_vol_ratio",
+    "beta_60d", "idiosyncratic_alpha_20d", "nifty_trend_regime", "vix_norm",
+    "vix_change_5d", "downside_dev_20d", "obv_price_divergence", "delivery_conviction_z",
 ]
 
-N_FEATURES = len(FEATURE_NAMES)  # 36
+N_FEATURES = len(FEATURE_NAMES)  # 48
 SEQUENCE_LENGTH = 60              # bars of history fed to LSTM/Transformer
 
 
@@ -118,17 +122,15 @@ def normalize_ohlcv_df_corporate_actions(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def engineer_features(df: pd.DataFrame, nifty_df: pd.DataFrame | None = None) -> pd.DataFrame:
+def engineer_features(
+    df: pd.DataFrame,
+    nifty_df: pd.DataFrame | None = None,
+    vix_df: pd.DataFrame | None = None,
+    delivery_pct: float | None = None,
+) -> pd.DataFrame:
     """
-    Generate 36 scale-independent, normalized technical features from OHLCV data.
-
-    Args:
-        df: DataFrame with columns Open, High, Low, Close, Volume.
-            Index should be DatetimeIndex, or a 'Date' column should exist.
-        nifty_df: Optional Nifty 50 DataFrame with 'nifty_return_20d' column for RS momentum.
-
-    Returns:
-        DataFrame with all 36 features added (original OHLCV preserved).
+    Generate 48 scale-independent, normalized technical, microstructure, macro-regime,
+    and institutional conviction features from OHLCV data (strictly causal — no bfill leakage).
     """
     df = normalize_ohlcv_df_corporate_actions(df.copy())
 
@@ -249,7 +251,7 @@ def engineer_features(df: pd.DataFrame, nifty_df: pd.DataFrame | None = None) ->
     # D) Macro Volatility Shock Proxy: Measures regime shifts (wars, inflation surges, oil hikes)
     # Detects sudden regime cluster jumps: 14d ATR expanding relative to 60d ATR
     atr_60_raw = AverageTrueRange(high=high, low=low, close=close, window=60).average_true_range()
-    atr_60 = atr_60_raw.bfill().fillna(atr)
+    atr_60 = atr_60_raw.ffill().fillna(atr)
     df["macro_shock_proxy"] = ((atr / (atr_60 + 1e-8)) - 1.0).clip(-3.0, 5.0)
 
     # E) Structural Positive Catalyst Trend Alignment Score
@@ -260,12 +262,264 @@ def engineer_features(df: pd.DataFrame, nifty_df: pd.DataFrame | None = None) ->
     c4 = (ema50 > sma200).astype(float)
     df["catalyst_trend_score"] = ((c1 + c2 + c3 + c4) / 2.0 - 1.0).clip(-1.0, 1.0)
 
-    # Defensive fill on computed features to ensure no NaNs in leading warm-up bars
+    # ── 8. Institutional Microstructure, Beta-Neutral Alpha & Regime (12) ────
+    safe_open = df["Open"].clip(lower=1e-6)
+    safe_low = low.clip(lower=1e-6)
+    ratio_hl = (high / safe_low).clip(lower=1.0, upper=4.0)
+    ratio_co = (close / safe_open).clip(lower=0.25, upper=4.0)
+    gk_var = (0.5 * (np.log(ratio_hl) ** 2) - (2.0 * np.log(2.0) - 1.0) * (np.log(ratio_co) ** 2)).clip(lower=0.0)
+    df["garman_klass_vol_14"] = np.sqrt(gk_var.rolling(window=14, min_periods=3).mean().fillna(0.0)).clip(0.0, 0.25)
+
+    daily_ret = close.pct_change().fillna(0.0)
+    turnover_cr = (turnover / 1e7).clip(lower=0.05)
+    df["amihud_illiquidity"] = np.log1p(daily_ret.abs() / turnover_cr).rolling(window=14, min_periods=3).mean().fillna(0.0).clip(0.0, 3.0)
+
+    tr_series = np.maximum(
+        high - low,
+        np.maximum((high - prev_close).abs(), (low - prev_close).abs()),
+    ).fillna(high - low)
+    tr_sum14 = tr_series.rolling(window=14, min_periods=5).sum()
+    rng14 = (high.rolling(window=14, min_periods=5).max() - low.rolling(window=14, min_periods=5).min()).clip(lower=1e-6)
+    chop14 = 100.0 * np.log10((tr_sum14 / rng14).clip(lower=1.0)) / np.log10(14.0)
+    df["choppiness_14"] = ((chop14 - 50.0) / 25.0).fillna(0.0).clip(-1.5, 1.5)
+
+    med_tr20 = tr_series.rolling(window=20, min_periods=5).median().clip(lower=1e-6)
+    df["mad_vol_ratio"] = ((atr / (1.4826 * med_tr20)) - 1.0).fillna(0.0).clip(-1.0, 5.0)
+
+    # Nifty Beta-Neutral Alpha & Regime Alignment (strictly causal ffill)
+    if nifty_df is not None and not nifty_df.empty:
+        n_close_col = "Close" if "Close" in nifty_df.columns else ("close" if "close" in nifty_df.columns else None)
+        if n_close_col is not None:
+            n_close = nifty_df[n_close_col].reindex(df.index, method="ffill").astype(float)
+            n_ret1 = n_close.pct_change().fillna(0.0)
+            n_ret20 = (n_close / n_close.shift(20) - 1.0).fillna(0.0)
+            cov60 = daily_ret.rolling(window=60, min_periods=20).cov(n_ret1)
+            var60 = n_ret1.rolling(window=60, min_periods=20).var().clip(lower=1e-8)
+            beta = (cov60 / var60).fillna(1.0).clip(-1.0, 3.0)
+            df["beta_60d"] = beta
+            df["idiosyncratic_alpha_20d"] = (df["price_return_20d"].fillna(0.0) - (beta * n_ret20)).clip(-1.0, 1.0)
+            n_ema20 = n_close.ewm(span=20, adjust=False).mean()
+            n_ema50 = n_close.ewm(span=50, adjust=False).mean()
+            df["nifty_trend_regime"] = ((n_ema20 - n_ema50) / (n_ema50 + 1e-8)).fillna(0.0).clip(-0.3, 0.3)
+        elif "nifty_return_20d" in nifty_df.columns:
+            n_ret20 = nifty_df["nifty_return_20d"].reindex(df.index, method="ffill").fillna(0.0)
+            df["beta_60d"] = 1.0
+            df["idiosyncratic_alpha_20d"] = (df["price_return_20d"].fillna(0.0) - n_ret20).clip(-1.0, 1.0)
+            df["nifty_trend_regime"] = (n_ret20 * 1.5).clip(-0.3, 0.3)
+        else:
+            df["beta_60d"] = 1.0
+            df["idiosyncratic_alpha_20d"] = df["price_return_20d"].fillna(0.0).clip(-1.0, 1.0)
+            df["nifty_trend_regime"] = 0.0
+    else:
+        df["beta_60d"] = 1.0
+        df["idiosyncratic_alpha_20d"] = df["price_return_20d"].fillna(0.0).clip(-1.0, 1.0)
+        df["nifty_trend_regime"] = 0.0
+
+    # India VIX Macro Fear Regime (causal alignment, neutral 15.0 fallback)
+    if vix_df is not None and not vix_df.empty:
+        v_col = "Close" if "Close" in vix_df.columns else ("close" if "close" in vix_df.columns else None)
+        if v_col is not None:
+            v_series = vix_df[v_col].reindex(df.index, method="ffill").astype(float)
+            df["vix_norm"] = ((v_series - 15.0) / 10.0).fillna(0.0).clip(-1.5, 4.0)
+            df["vix_change_5d"] = v_series.pct_change(5).fillna(0.0).clip(-1.0, 2.0)
+        else:
+            df["vix_norm"] = 0.0
+            df["vix_change_5d"] = 0.0
+    else:
+        df["vix_norm"] = 0.0
+        df["vix_change_5d"] = 0.0
+
+    neg_ret = np.minimum(daily_ret, 0.0)
+    df["downside_dev_20d"] = np.sqrt((neg_ret ** 2).rolling(window=20, min_periods=5).mean().fillna(0.0)).clip(0.0, 0.25)
+
+    obv_chg10 = obv.diff(10) / (obv.rolling(window=20, min_periods=5).std() + 1e-6)
+    px_chg10 = close.diff(10) / (atr * 3.16 + 1e-6)
+    df["obv_price_divergence"] = (np.tanh(obv_chg10.fillna(0.0)) - np.tanh(px_chg10.fillna(0.0))).clip(-2.0, 2.0)
+
+    if delivery_pct is not None and np.isfinite(float(delivery_pct)):
+        deliv_z = (float(delivery_pct) - 45.0) / 20.0
+        up_bias = np.where(close >= prev_close.fillna(close), 1.0, -0.5)
+        df["delivery_conviction_z"] = np.clip(deliv_z * up_bias, -2.0, 2.0)
+    elif "delivery_pct" in df.columns:
+        deliv_series = df["delivery_pct"].astype(float).ffill().fillna(45.0)
+        up_bias = np.where(close >= prev_close.fillna(close), 1.0, -0.5)
+        df["delivery_conviction_z"] = (((deliv_series - 45.0) / 20.0) * up_bias).clip(-2.0, 2.0)
+    else:
+        up_vol = volume.where(close >= prev_close.fillna(close), 0.0).rolling(window=10, min_periods=3).sum()
+        tot_vol = (volume.rolling(window=10, min_periods=3).sum() + 1e-6)
+        df["delivery_conviction_z"] = (((up_vol / tot_vol) - 0.5) * 2.5).fillna(0.0).clip(-2.0, 2.0)
+
+    # Strictly causal forward fill + zero fill (never bfill, preventing lookahead leakage)
     for col in FEATURE_NAMES:
         if col in df.columns:
-            df[col] = df[col].bfill().ffill().fillna(0.0)
+            df[col] = df[col].replace([np.inf, -np.inf], np.nan).ffill().fillna(0.0)
 
     return df
+
+
+def compute_triple_barrier_path_labels(
+    df: pd.DataFrame,
+    horizon: int = 11,
+    k_profit: float = 2.0,
+    k_sl: float = 1.2,
+    cost_pct: float = 0.0020,
+    min_sl_pct: float = 0.020,
+    max_sl_pct: float = 0.080,
+    min_pt_pct: float = 0.040,
+    max_pt_pct: float = 0.180,
+) -> pd.DataFrame:
+    """
+    Exact path-dependent High/Low Triple-Barrier labeling (simulates real 11-day Swing trades
+    after brokerage/STT cost_pct=0.20%, treating same-bar ambiguous touches conservatively as SL-first).
+
+    Outputs columns:
+      - target: 2 = BUY (Upper PT hit before SL), 0 = SELL (Lower downside hit before upside), 1 = HOLD
+      - fwd_return: realized path-dependent return net of cost_pct
+      - dyn_threshold: PT distance used
+    """
+    out = df.copy()
+    closes = out["Close"].to_numpy(dtype=np.float64)
+    highs = out["High"].to_numpy(dtype=np.float64)
+    lows = out["Low"].to_numpy(dtype=np.float64)
+    if "atr_pct" in out.columns:
+        atr_pcts = out["atr_pct"].to_numpy(dtype=np.float64)
+    else:
+        atr_s = AverageTrueRange(high=out["High"], low=out["Low"], close=out["Close"], window=14).average_true_range()
+        atr_pcts = (atr_s / (out["Close"] + 1e-8)).fillna(0.025).to_numpy(dtype=np.float64)
+
+    n = len(closes)
+    targets = np.ones(n, dtype=np.int64)
+    fwd_rets = np.zeros(n, dtype=np.float64)
+    pt_dists = np.clip(k_profit * np.maximum(atr_pcts, 0.015), min_pt_pct, max_pt_pct)
+    sl_dists = np.clip(k_sl * np.maximum(atr_pcts, 0.015), min_sl_pct, max_sl_pct)
+
+    for i in range(n - 1):
+        entry = closes[i]
+        if entry <= 0.0:
+            continue
+        pt_pct = max(pt_dists[i], 2.0 * sl_dists[i])
+        pt_pct = min(pt_pct, max_pt_pct)
+        sl_pct = sl_dists[i]
+
+        up_barrier = entry * (1.0 + pt_pct + cost_pct)
+        dn_barrier = entry * (1.0 - sl_pct)
+        short_pt = entry * (1.0 - pt_pct - cost_pct)
+
+        end_idx = min(n, i + 1 + horizon)
+        outcome = 1
+        realized = (closes[min(n - 1, i + horizon)] / entry - 1.0) - cost_pct
+
+        # Long simulation first, conservative SL-first tie break on same bar
+        long_hit_up = False
+        long_stopped = False
+        for j in range(i + 1, end_idx):
+            hit_sl = lows[j] <= dn_barrier
+            hit_up = highs[j] >= up_barrier
+            if hit_sl:
+                long_stopped = True
+                realized = -sl_pct - cost_pct
+                break
+            if hit_up:
+                long_hit_up = True
+                realized = pt_pct
+                break
+
+        if long_hit_up:
+            outcome = 2
+        else:
+            # Check clean bearish breakdown (short PT before long upside stop)
+            for j in range(i + 1, end_idx):
+                hit_bear_sl = highs[j] >= entry * (1.0 + sl_pct)
+                hit_bear_pt = lows[j] <= short_pt
+                if hit_bear_sl:
+                    break
+                if hit_bear_pt:
+                    outcome = 0
+                    realized = -pt_pct
+                    break
+
+        targets[i] = outcome
+        fwd_rets[i] = realized
+
+    # Tail horizon rows cannot be verified -> mark NaN in fwd_return so training ignores end bars cleanly
+    if horizon > 0 and n > horizon:
+        fwd_rets[-horizon:] = np.nan
+
+    out["dyn_threshold"] = pt_dists
+    out["fwd_return"] = fwd_rets
+    out["target"] = targets
+    return out
+
+
+def compute_pre_buy_limit_labels(
+    df: pd.DataFrame,
+    fill_window: int = 4,
+    hold_horizon: int = 11,
+    cost_pct: float = 0.0020,
+) -> pd.DataFrame:
+    """
+    Two-Stage Predictive Limit-Order Labels:
+      1. pullback_fill (0/1): Did CMP pull back into the structural Best Buy limit price
+         within [t+1 .. t+fill_window] sessions?
+      2. t2_given_best_buy (0/1, NaN when not filled): Conditioned on filling at Best Buy,
+         did Target T2 (>= 2.0:1 R:R) hit strictly BEFORE Stop Loss within hold_horizon bars?
+    """
+    out = df.copy()
+    opens = out["Open"].to_numpy(dtype=np.float64)
+    highs = out["High"].to_numpy(dtype=np.float64)
+    lows = out["Low"].to_numpy(dtype=np.float64)
+    closes = out["Close"].to_numpy(dtype=np.float64)
+    ema21 = EMAIndicator(close=out["Close"], window=21).ema_indicator().ffill().fillna(out["Close"]).to_numpy(dtype=np.float64)
+    if "atr_pct" in out.columns:
+        atr_pcts = out["atr_pct"].to_numpy(dtype=np.float64)
+    else:
+        atr_s = AverageTrueRange(high=out["High"], low=out["Low"], close=out["Close"], window=14).average_true_range()
+        atr_pcts = (atr_s / (out["Close"] + 1e-8)).fillna(0.025).to_numpy(dtype=np.float64)
+
+    n = len(closes)
+    pullback_fill = np.full(n, np.nan, dtype=np.float64)
+    t2_given_best_buy = np.full(n, np.nan, dtype=np.float64)
+
+    for i in range(n - (fill_window + hold_horizon)):
+        c = closes[i]
+        a_pct = float(np.clip(atr_pcts[i], 0.015, 0.06))
+        if c <= 0.0:
+            continue
+        atr_px = c * a_pct
+        best_buy = min(c, max(ema21[i], c - 0.65 * atr_px))
+        if best_buy <= 0.0:
+            continue
+
+        fill_idx = -1
+        for f in range(i + 1, i + 1 + fill_window):
+            if lows[f] <= best_buy * 1.004:
+                fill_idx = f
+                break
+
+        if fill_idx < 0:
+            pullback_fill[i] = 0.0
+            continue
+
+        pullback_fill[i] = 1.0
+        entry_px = min(opens[fill_idx], best_buy) if opens[fill_idx] > 0 else best_buy
+        sl_pct = float(np.clip(1.5 * a_pct, 0.020, 0.085))
+        t2_pct = float(np.clip(max(2.05 * sl_pct, 2.8 * a_pct), 0.045, 0.18))
+        sl_px = entry_px * (1.0 - sl_pct)
+        t2_px = entry_px * (1.0 + t2_pct + cost_pct)
+
+        won_t2 = 0.0
+        for h_idx in range(fill_idx + 1, min(n, fill_idx + 1 + hold_horizon)):
+            if lows[h_idx] <= sl_px:
+                won_t2 = 0.0
+                break
+            if highs[h_idx] >= t2_px:
+                won_t2 = 1.0
+                break
+        t2_given_best_buy[i] = won_t2
+
+    out["pullback_fill"] = pullback_fill
+    out["t2_given_best_buy"] = t2_given_best_buy
+    return out
 
 
 def compute_target_volatility_adaptive(

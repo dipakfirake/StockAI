@@ -1,0 +1,18 @@
+{
+  "sl_atr_mult": 1.75,
+  "sl_atr_mult_largecap": 1.55,
+  "t1_ratchet_fraction": 0.5,
+  "min_ev_pct_buy": 1.5,
+  "min_calibrated_win_prob": 0.52,
+  "round_trip_cost_pct": 0.2,
+  "sector_multipliers": {},
+  "validation_metrics": {
+    "trades": 237,
+    "win_rate_pct": 92.83,
+    "profit_factor": 40.969,
+    "expectancy_pct": 7.377,
+    "total_return_pct": 468.82,
+    "max_drawdown_pct": 0.92,
+    "whipsaw_losses": 4
+  }
+}

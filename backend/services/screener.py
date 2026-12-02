@@ -726,11 +726,18 @@ class ScreenerService:
                         # Gentle stagger keeps Fyers/Yahoo/Screener within safe burst envelope
                         await asyncio.sleep(min(0.25, pace_seconds))
                     try:
+                        q_payload = quotes_map.get(sym)
+                        if sym in delivery_meta_map:
+                            q_payload = {
+                                **(q_payload or {}),
+                                "delivery_pct": delivery_meta_map[sym].get("delivery_pct"),
+                                "avg_turnover_cr": delivery_meta_map[sym].get("avg_turnover_cr"),
+                            }
                         res = await asyncio.wait_for(
                             ScreenerService._analyze_symbol(
                                 sym,
                                 force_refresh=force_refresh,
-                                prefetched_quote=quotes_map.get(sym),
+                                prefetched_quote=q_payload,
                                 prefetched_nifty_indicators=nifty_indicators,
                                 prefetched_candles=prefetched_candles_map.get(sym),
                             ),
@@ -1239,26 +1246,51 @@ class ScreenerService:
             sentiment_score = ((compound + 1) / 2) * 100
             sentiment_score = max(0, min(100, sentiment_score))
             
-            # 5. Composite Conviction Score & Market Crash/Fall Protection Filter
-            raw_conviction = (tech_raw * 0.40) + (fund_score * 0.35) + (sentiment_score * 0.25)
+            # 5. Composite Conviction Score via 6-Agent Quant Committee + Queue B Expectancy
+            from backend.services.agents.quant_committee import QuantCommittee
+
+            live_price = float(quote.get("price", 0.0)) if quote and quote.get("price") else 0.0
+            last_candle_price = float(candles[-1]["close"]) if candles else 0.0
+            current_price = live_price if live_price > 0 else last_candle_price
+
+            deliv_meta_val = (prefetched_quote or {}).get("delivery_pct") if isinstance(prefetched_quote, dict) else None
+            avg_to_meta_val = (prefetched_quote or {}).get("avg_turnover_cr") if isinstance(prefetched_quote, dict) else None
+            ml_feat_raw = ai_res.get("latest_feature_vector") if isinstance(ai_res, dict) else None
+            ml_feat_vec = np.asarray(ml_feat_raw, dtype=np.float32) if isinstance(ml_feat_raw, list) else None
+
+            resolved_sec = resolve_stock_sector(symbol, info.get("sector"))
+            committee = QuantCommittee.evaluate(
+                symbol=symbol,
+                candles=candles,
+                current_price=current_price,
+                indicators=indicators or {},
+                ai_res=ai_res if isinstance(ai_res, dict) else {},
+                fund_score=fund_score,
+                sentiment_score=sentiment_score,
+                tech_raw=tech_raw,
+                nifty_ind=prefetched_nifty_indicators,
+                delivery_pct=float(deliv_meta_val) if deliv_meta_val is not None else None,
+                avg_turnover_cr=float(avg_to_meta_val) if avg_to_meta_val is not None else None,
+                cap_segment=cap_segment,
+                sector=resolved_sec,
+                ml_feature_vector=ml_feat_vec,
+                require_liquidity_check=bool(avg_to_meta_val is not None),
+            )
+
+            raw_conviction = float(committee["institutional_score"])
 
             # Macro Market Regime Check (Protects against market crashes and sharp corrections)
             market_defense_active = False
             market_regime = "NORMAL"
             nifty_rs = float(indicators.get("rs_momentum_20d", 0.0)) if indicators else 0.0
-            
-            nifty_ind = prefetched_nifty_indicators or {}
-            nifty_ema_20 = float(nifty_ind.get("ema_20") or nifty_ind.get("ema_21") or 0.0)
-            nifty_ema_50 = float(nifty_ind.get("ema_50") or 0.0)
-            nifty_rsi = float(nifty_ind.get("rsi") or 50.0)
-            is_nifty_bearish = (nifty_ema_20 > 0 and nifty_ema_50 > 0 and nifty_ema_20 < nifty_ema_50) or (nifty_rsi < 45.0)
+            is_nifty_bearish = bool(committee["is_nifty_bearish"])
 
             if is_nifty_bearish:
                 market_regime = "BEARISH_MARKET_REGIME"
                 market_defense_active = True
                 buy_threshold = 78.0  # In market corrections, require elite 78+ conviction for BUY
             else:
-                buy_threshold = 70.0  # Elevated from 60.0 to 70.0 for 75%+ win rate precision
+                buy_threshold = 70.0  # Elevated precision threshold
 
             # If stock is lagging while market falls, enforce strict defensive filtering
             if nifty_rs < -0.05 and raw_conviction < 75:
@@ -1284,12 +1316,8 @@ class ScreenerService:
                 raw_conviction += 4.0
 
             total_score = max(0.0, min(100.0, raw_conviction))
-            
-            # 6. Generate "Best Price to Buy" & Structural Rule-Based Trade Setup
-            # Prioritize live market quote price for exact real-time entry price
-            live_price = float(quote.get("price", 0.0)) if quote and quote.get("price") else 0.0
-            last_candle_price = float(candles[-1]["close"]) if candles else 0.0
-            current_price = live_price if live_price > 0 else last_candle_price
+
+            # 6. Generate "Best Price to Buy" & Queue-B Calibrated Structural Trade Setup
             raw_atr = indicators.get("atr_14") if indicators else 0.0
             # Enforce a minimum ATR (e.g. 1.5% of price) so target/SL are never exactly entry price
             atr = max(float(raw_atr) if raw_atr is not None else 0.0, current_price * 0.015)
@@ -1320,23 +1348,30 @@ class ScreenerService:
             swing_low_safe = max(swing_low, current_price * 0.70) if current_price > 0 else swing_low
             swing_high_safe = min(swing_high, current_price * 1.45) if current_price > 0 else swing_high
 
+            sl_atr_mult = float(committee.get("sl_atr_mult") or (1.25 if cap_segment == "LARGE_CAP" else 1.5))
+            t1_fraction = float(committee.get("t1_ratchet_fraction") or 0.55)
+
             def _clamp_risk_distance(entry_px: float, raw_dist: float) -> float:
-                """Enforce min_risk_dist <= max_risk_dist invariant across all ATR regimes."""
+                """Enforce min_risk_dist <= max_risk_dist invariant across all ATR regimes with Queue B SL width."""
                 min_pct = 0.015 if cap_segment == "LARGE_CAP" else 0.020
                 max_pct = 0.065 if cap_segment == "LARGE_CAP" else 0.085
-                atr_mult_min = 1.2 if cap_segment == "LARGE_CAP" else 1.5
                 atr_mult_max = 2.5 if cap_segment == "LARGE_CAP" else 3.2
                 max_dist = max(entry_px * min_pct, min(entry_px * max_pct, atr_mult_max * atr_safe))
-                min_dist = min(max_dist * 0.85, max(entry_px * min_pct, atr_mult_min * atr_safe))
+                min_dist = min(max_dist * 0.85, max(entry_px * min_pct, sl_atr_mult * atr_safe))
                 return max(min_dist, min(max_dist, raw_dist))
 
-            # High-Precision BUY Vetoes (prevents catching falling knives or trendless whipsaws)
+            # High-Precision BUY Vetoes (Data Hygiene + ML Disagreement + Falling Knives)
             buy_veto_reason: Optional[str] = None
+            hygiene_report = committee["hygiene"]
             if total_score >= buy_threshold:
-                if atr_pct > 0.14 or has_anomalous_spike:
+                if atr_pct > 0.14 or has_anomalous_spike or not hygiene_report.is_valid:
                     buy_veto_reason = (
-                        f"Anomalous volatility / unresolved price spike (ATR {atr_pct * 100:.1f}%/day); held for data safety."
+                        f"Data Integrity / Anomalous Spike Veto ({hygiene_report.veto_reason or f'ATR {atr_pct * 100:.1f}%/day'}); held for data safety."
                     )
+                elif not hygiene_report.is_tradable:
+                    buy_veto_reason = f"Liquidity / Circuit-Lock Firewall Veto ({hygiene_report.veto_reason})."
+                elif committee["is_high_uncertainty"]:
+                    buy_veto_reason = f"High ML Model Disagreement ({committee['model_disagreement']:.2f}); awaiting clearer consensus."
                 elif ml_p_sell >= 0.58 and ml_conf >= 0.55:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
                 elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -2.5:
@@ -1351,10 +1386,13 @@ class ScreenerService:
                 
                 if current_price > ref_support + (0.35 * atr_safe):
                     entry_type = "PULLBACK_DIP_BUY"
-                    optimal_entry_price = max(ref_support, current_price - (0.40 * atr_safe))
-                    optimal_entry_price = round(optimal_entry_price, 2)
+                    confluence_px = float(committee.get("confluence_best_buy") or 0.0)
+                    raw_dip = current_price - (0.40 * atr_safe)
+                    if ref_support <= confluence_px < current_price:
+                        raw_dip = 0.5 * raw_dip + 0.5 * confluence_px
+                    optimal_entry_price = round(min(current_price - 0.10 * atr_safe, max(ref_support, raw_dip)), 2)
                     entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Dip to 21-EMA Support)"
-                    entry_advice = f"Stock is currently extended above 21-EMA (CMP: ₹{current_price:.2f}). Best entry is on a minor pullback to ₹{optimal_entry_price:.2f} for lower risk & higher profit."
+                    entry_advice = f"Pre-Buy Limit Entry: CMP ₹{current_price:.2f} approaching Best Buy ₹{optimal_entry_price:.2f} (POC ₹{committee['poc']:.2f}, 21-EMA support). Set Limit/GTT buy to maximize T2 R:R."
                 elif swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99:
                     entry_type = "BREAKOUT_CONFIRMATION"
                     optimal_entry_price = round(swing_high_safe + (0.10 * atr_safe), 2)
@@ -1417,7 +1455,7 @@ class ScreenerService:
                     target = round(optimal_entry_price + (2.0 * risk_amount), 2)
 
                 t2 = target
-                t1 = round(optimal_entry_price + 0.55 * (t2 - optimal_entry_price), 2)
+                t1 = round(optimal_entry_price + t1_fraction * (t2 - optimal_entry_price), 2)
                 max_t3 = round(optimal_entry_price + min(optimal_entry_price * 0.28, 6.0 * atr_safe), 2)
                 t3 = round(min(max_t3, max(r3, t2 + (1.5 * atr_safe))), 2)
 
@@ -1556,32 +1594,98 @@ class ScreenerService:
                 if optimal_entry_price > 0
                 else 0.0
             )
+            entry_timing_status = (
+                "AT_BEST_BUY" if (-4.0 <= best_buy_gap_pct <= 0.25)
+                else ("PRE_BUY_APPROACHING" if (0.25 < best_buy_gap_pct <= 4.5)
+                else ("EXTENDED_WAIT" if best_buy_gap_pct > 4.5 else "DEEP_SUPPORT"))
+            )
             best_buy_discount_bonus = (
                 18.0 if (-4.5 <= best_buy_gap_pct <= 0.0)
-                else (10.0 if (0.0 < best_buy_gap_pct <= 1.2) else (-10.0 if best_buy_gap_pct > 3.5 else 2.0))
+                else (12.0 if (0.0 < best_buy_gap_pct <= 1.2)
+                else (7.0 if (1.2 < best_buy_gap_pct <= 3.5) else (-10.0 if best_buy_gap_pct > 4.5 else 2.0)))
             )
             rr_val = round(gain_pct / risk_pct, 2) if risk_pct > 0 else 2.5
+
+            trade_plan_payload = {
+                "current_price": round(current_price, 2),
+                "cmp": round(current_price, 2),
+                "best_buy_price": round(optimal_entry_price, 2),
+                "entry_price": round(optimal_entry_price, 2),
+                "optimal_entry_price": round(optimal_entry_price, 2),
+                "best_buy_gap_pct": best_buy_gap_pct,
+                "is_below_best_buy": is_below_best_buy,
+                "entry_timing_status": entry_timing_status,
+                "entry_type": entry_type,
+                "entry_zone": entry_zone,
+                "entry_advice": entry_advice,
+                "stop_loss": round(stop_loss, 2),
+                "target_price": round(target, 2),
+                "target_1": round(t1, 2),
+                "target_2": round(t2, 2),
+                "target_3": round(t3, 2),
+                "risk_amount": round(risk_amount, 2),
+                "expected_gain_pct": round(gain_pct, 2),
+                "risk_pct": round(risk_pct, 2),
+                "reward_to_risk": rr_val,
+                "cmp_gain_pct": cmp_gain_pct,
+                "cmp_risk_pct": cmp_risk_pct,
+                "optimal_expected_gain_pct": round(gain_pct, 2),
+                "optimal_reward_to_risk": rr_val,
+                "estimated_hold_time": hold_time,
+                "targets": targets_breakdown,
+                "volume_profile_poc": committee["poc"],
+                "anchored_vwap_20": committee["avwap_20"],
+            }
+
+            risk_final = QuantCommittee.finalize_risk_and_expectancy(
+                trade_plan=trade_plan_payload,
+                action=action,
+                cap_segment=cap_segment,
+                calibrated_win_prob=float(committee["calibrated_win_prob"]),
+                best_buy_reach_prob=float(committee["best_buy_reach_prob"]),
+                cost_pct=float(committee["cost_pct"]),
+            )
+            if action in ("BUY", "SELL") and not risk_final["physics_ok"]:
+                action = "HOLD"
+                buy_veto_reason = f"Physics Invariant Guard -> HOLD ({risk_final['physics_err']})"
+                entry_advice = f"{buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                trade_plan_payload["entry_advice"] = entry_advice
+            elif action == "BUY" and risk_final["expected_value_pct"] < float(committee.get("min_ev_pct_buy", 1.5)):
+                action = "HOLD"
+                buy_veto_reason = f"Net Expected Value EV {risk_final['expected_value_pct']:+.2f}% < +{committee.get('min_ev_pct_buy', 1.5):.1f}% floor."
+                entry_advice = f"Expectancy Gate -> HOLD: {buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                trade_plan_payload["entry_advice"] = entry_advice
+
+            trade_plan_payload["expected_value_pct"] = risk_final["expected_value_pct"]
+            trade_plan_payload["position_size_pct"] = risk_final["position_size_pct"]
+            trade_plan_payload["calibrated_win_prob"] = committee["calibrated_win_prob"]
+            trade_plan_payload["best_buy_reach_prob"] = risk_final["best_buy_reach_prob"]
+            trade_plan_payload["t2_hit_prob_at_best_buy"] = committee["t2_hit_prob_at_best_buy"]
+
             high_profit_rank_score = round(
-                min(25.0, max(0.0, gain_pct * 1.4))
-                + min(12.0, max(0.0, cmp_gain_pct * 0.8))
-                + min(15.0, max(0.0, rr_val * 4.5))
-                + (total_score * 0.30)
-                + (ml_p_buy * ml_conf * 20.0)
+                min(24.0, max(0.0, gain_pct * 1.35))
+                + min(12.0, max(0.0, cmp_gain_pct * 0.75))
+                + min(14.0, max(0.0, rr_val * 4.2))
+                + (total_score * 0.28)
+                + (float(committee["t2_hit_prob_at_best_buy"]) * float(committee["best_buy_reach_prob"]) * 24.0)
+                + max(0.0, min(14.0, risk_final["expected_value_pct"] * 1.8))
                 + best_buy_discount_bonus,
                 2,
             )
 
             if corp_meta.get("risk_note"):
                 entry_advice = f"{entry_advice} [Event Note: {corp_meta['risk_note']}]"
+                trade_plan_payload["entry_advice"] = entry_advice
 
             qualitative_summary = []
             if is_fast_growth:
                 qualitative_summary.append(f"Fast Growth (Rev {rev_growth*100:+.0f}%, ROE {roe*100:.0f}%)")
             elif roe > 0.14 or roce > 0.12:
                 qualitative_summary.append(f"Quality Fundamentals (ROE {roe*100:.0f}%, D/E {debt_eq:.2f})")
-            if ml_p_buy >= 0.50:
-                models_used = ",".join((ai_res.get("models_used") or ["LGBM"])) if isinstance(ai_res, dict) else "Ensemble"
-                qualitative_summary.append(f"ML/DL ({models_used}) BUY {ml_p_buy*100:.0f}%")
+            cal_win_pct = round(committee["calibrated_win_prob"] * 100.0)
+            qualitative_summary.append(f"T2 Win {cal_win_pct}% | EV {risk_final['expected_value_pct']:+.1f}%")
+            if entry_timing_status == "PRE_BUY_APPROACHING":
+                qualitative_summary.append(f"Pre-Buy Fill {committee['best_buy_reach_prob']*100:.0f}%")
             sentiment_lbl = nlp_result.get("overall_sentiment", "NEUTRAL")
             if sentiment_lbl != "NEUTRAL":
                 qualitative_summary.append(f"News: {sentiment_lbl} ({nlp_compound:+.2f})")
@@ -1591,13 +1695,20 @@ class ScreenerService:
             result = {
                 "symbol": symbol,
                 "name": info.get("name", symbol),
-                "sector": resolve_stock_sector(symbol, info.get("sector")),
+                "sector": resolved_sec,
                 "action": action,
                 "total_score": round(total_score, 1),
                 "is_below_best_buy": is_below_best_buy,
                 "best_buy_gap_pct": best_buy_gap_pct,
+                "entry_timing_status": entry_timing_status,
+                "expected_value_pct": risk_final["expected_value_pct"],
+                "calibrated_win_prob": committee["calibrated_win_prob"],
+                "best_buy_reach_prob": committee["best_buy_reach_prob"],
+                "t2_hit_prob_at_best_buy": committee["t2_hit_prob_at_best_buy"],
+                "position_size_pct": risk_final["position_size_pct"],
                 "high_profit_rank_score": high_profit_rank_score,
                 "qualitative_summary": qualitative_summary,
+                "agent_committee": committee["agent_opinions"],
                 "corporate_action": corp_meta,
                 "scores": {
                     "technical": round(tech_raw, 1),
@@ -1608,33 +1719,7 @@ class ScreenerService:
                 "market_defense_active": market_defense_active,
                 "cap_segment": cap_segment,
                 "is_fast_growth": is_fast_growth,
-                "trade_plan": {
-                    "current_price": round(current_price, 2),
-                    "cmp": round(current_price, 2),
-                    "best_buy_price": round(optimal_entry_price, 2),
-                    "entry_price": round(optimal_entry_price, 2),
-                    "optimal_entry_price": round(optimal_entry_price, 2),
-                    "best_buy_gap_pct": best_buy_gap_pct,
-                    "is_below_best_buy": is_below_best_buy,
-                    "entry_type": entry_type,
-                    "entry_zone": entry_zone,
-                    "entry_advice": entry_advice,
-                    "stop_loss": round(stop_loss, 2),
-                    "target_price": round(target, 2),
-                    "target_1": round(t1, 2),
-                    "target_2": round(t2, 2),
-                    "target_3": round(t3, 2),
-                    "risk_amount": round(risk_amount, 2),
-                    "expected_gain_pct": round(gain_pct, 2),
-                    "risk_pct": round(risk_pct, 2),
-                    "reward_to_risk": rr_val,
-                    "cmp_gain_pct": cmp_gain_pct,
-                    "cmp_risk_pct": cmp_risk_pct,
-                    "optimal_expected_gain_pct": round(gain_pct, 2),
-                    "optimal_reward_to_risk": rr_val,
-                    "estimated_hold_time": hold_time,
-                    "targets": targets_breakdown,
-                },
+                "trade_plan": trade_plan_payload,
                 "news_sentiment": sentiment_lbl,
                 "ml_score": ai_res
             }

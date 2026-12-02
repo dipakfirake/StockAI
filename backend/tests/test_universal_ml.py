@@ -52,12 +52,16 @@ def _generate_synthetic_ohlcv(n_bars: int = 150, volatility: float = 0.015, base
 
 
 def test_feature_registry_consistency():
-    assert len(FEATURE_NAMES) == 36
-    assert N_FEATURES == 36
+    assert len(FEATURE_NAMES) == 48
+    assert N_FEATURES == 48
     assert "atr_norm_return_5d" in FEATURE_NAMES
     assert "log_turnover" in FEATURE_NAMES
     assert "macro_shock_proxy" in FEATURE_NAMES
     assert "catalyst_trend_score" in FEATURE_NAMES
+    assert "garman_klass_vol_14" in FEATURE_NAMES
+    assert "amihud_illiquidity" in FEATURE_NAMES
+    assert "idiosyncratic_alpha_20d" in FEATURE_NAMES
+    assert "delivery_conviction_z" in FEATURE_NAMES
 
 
 def test_feature_engineering_pipeline():

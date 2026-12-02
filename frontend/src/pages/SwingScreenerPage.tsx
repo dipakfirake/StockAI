@@ -60,6 +60,12 @@ interface SwingStock {
   is_fast_growth?: boolean
   is_below_best_buy?: boolean
   best_buy_gap_pct?: number
+  entry_timing_status?: string
+  expected_value_pct?: number
+  calibrated_win_prob?: number
+  best_buy_reach_prob?: number
+  t2_hit_prob_at_best_buy?: number
+  position_size_pct?: number
   high_profit_rank_score?: number
   qualitative_summary?: string[]
   corporate_action?: {
@@ -926,6 +932,11 @@ export default function SwingScreenerPage() {
                           AT / BELOW BEST BUY
                         </span>
                       )}
+                      {!(stock.is_below_best_buy || (ltpVal > 0 && bestBuyVal > 0 && ltpVal <= bestBuyVal)) && stock.entry_timing_status === 'PRE_BUY_APPROACHING' && (
+                        <span style={{ fontSize: 10, background: 'rgba(59, 130, 246, 0.14)', color: 'var(--color-accent-blue)', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
+                          APPROACHING BEST BUY
+                        </span>
+                      )}
                       {stock.corporate_action?.badges && stock.corporate_action.badges.length > 0 && (
                         <span
                           title={stock.corporate_action.risk_note || stock.corporate_action.badges.join(' | ')}
@@ -1035,9 +1046,14 @@ export default function SwingScreenerPage() {
                       </div>
                     )}
 
-                    {/* Expandable Strategy Advice */}
-                    {isExpanded && (plan.entry_zone || plan.entry_advice) && (
-                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--color-border)', fontSize: 11, color: 'var(--color-text-muted)', lineHeight: 1.4 }}>
+                    {/* Expandable Strategy Advice & Quant Committee Metrics */}
+                    {isExpanded && (plan.entry_zone || plan.entry_advice || stock.expected_value_pct !== undefined) && (
+                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--color-border)', fontSize: 11, color: 'var(--color-text-muted)', lineHeight: 1.45 }}>
+                        {stock.expected_value_pct !== undefined && (
+                          <div className="mono" style={{ color: 'var(--color-text-secondary)', marginBottom: 4 }}>
+                            T2 Win: {((stock.t2_hit_prob_at_best_buy ?? stock.calibrated_win_prob ?? 0) * 100).toFixed(0)}% | Pre-Buy Fill: {((stock.best_buy_reach_prob ?? 0) * 100).toFixed(0)}% | Net EV: {stock.expected_value_pct >= 0 ? '+' : ''}{stock.expected_value_pct.toFixed(2)}% | Size: {(stock.position_size_pct ?? 5).toFixed(1)}%
+                          </div>
+                        )}
                         {plan.entry_zone && <div><strong style={{ color: 'var(--color-text-secondary)' }}>Zone:</strong> {plan.entry_zone}</div>}
                         {plan.entry_advice && <div style={{ marginTop: 2 }}>{plan.entry_advice}</div>}
                       </div>
