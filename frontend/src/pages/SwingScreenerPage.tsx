@@ -269,21 +269,17 @@ export default function SwingScreenerPage() {
 
   const applyScreenerResult = (payload: ScreenerResponse) => {
     setData(payload)
-    // Auto-select a populated tab when active tab is empty (e.g. down market days showing 0 BUY / 7 HOLD)
+    // Auto-select BUY whenever a scan produces BUY setups so users are never stuck on a prior empty-BUY HOLD tab
     const buyLen = payload?.buy_stocks?.length ?? 0
     const sellLen = payload?.sell_stocks?.length ?? 0
     const holdLen = payload?.hold_stocks?.length ?? 0
     const allLen = payload?.all_results?.length ?? 0
     if (allLen > 0) {
-      setActiveTab(prev => {
-        if (prev === 'BUY' && buyLen === 0) {
-          if (holdLen > 0 && sellLen === 0) return 'HOLD'
-          if (sellLen > 0 && holdLen === 0) return 'SELL'
-          return 'ALL'
-        }
-        if (prev === 'SELL' && sellLen === 0) return buyLen > 0 ? 'BUY' : 'ALL'
-        if (prev === 'HOLD' && holdLen === 0) return buyLen > 0 ? 'BUY' : 'ALL'
-        return prev
+      setActiveTab(() => {
+        if (buyLen > 0) return 'BUY'
+        if (sellLen > 0 && holdLen === 0) return 'SELL'
+        if (holdLen > 0) return 'HOLD'
+        return 'ALL'
       })
     }
   }
@@ -1220,6 +1216,13 @@ export default function SwingScreenerPage() {
                             T{i+1}: <strong style={{ color: 'var(--color-text-primary)' }}>₹{tgt.price}</strong> (+{tgt.gain_pct}%)
                           </span>
                         ))}
+                      </div>
+                    )}
+
+                    {/* Concise Veto / Hold Explanation on Card Surface */}
+                    {isHold && !isExpanded && plan.entry_advice && (plan.entry_advice.startsWith('Precision Veto') || plan.entry_advice.startsWith('Expectancy Gate')) && (
+                      <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed var(--color-border)', fontSize: 10.5, color: 'var(--color-text-muted)' }}>
+                        {plan.entry_advice.split('.')[0]}
                       </div>
                     )}
 

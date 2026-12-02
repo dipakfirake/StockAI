@@ -6597,3 +6597,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend: `tsc && vite build` (`2,003` modules, **`13.77s`**), `vitest --run` (**`6` files, `31 passed`**), `eslint` (**exit code 0**).
 - **Next Safe Step:**
   - User commits & pushes local updates + `v1.6_calibrated_signals_20261202` (`git push origin main`) and runs Oracle Cloud rebuild/restart (`frontend`, `backend`, `celery_worker`, `celery_beat`).
+
+---
+
+### Session Entry 136
+- **Timestamp:** 2026-12-02 21:05 IST
+- **User Prompt:** Live screener showed `HOLD` cards even when `ALL_INDIA_STRICT_PRETRIGGER` had `7 BUY` and `ALL_INDIA_HIGH_PROFIT` had `20 BUY`, while `NIFTY_50` only completed `10 / 25` symbols (`0 BUY`).
+- **Root Causes & Fixes Implemented:**
+  1. **Tab-Lock Bug & Hidden Veto Reason ([SwingScreenerPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/SwingScreenerPage.tsx)):** `applyScreenerResult()` trapped users on the `HOLD` tab whenever a prior sector had `0 BUY`, even after scanning a new sector with `7` or `20` `BUY` picks (`holdLen > 0`). Now auto-switches to `'BUY'` whenever `buyLen > 0`, and surfaces the first sentence of `Precision Veto` / `Expectancy Gate` reasons right on collapsed `HOLD` cards.
+  2. **`NIFTY_50` `10/25` Timeout & `-1.8%` Pullback Over-Veto ([screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py)):** Increased `_run_one` sector timeout from `14.0s` (`Semaphore(5)`) to `24.0s` (`Semaphore(4)` for `<= 30` symbols; `16.0s` funnel) so valid leaders like `HDFCBANK` (`BUY 87.2`) and `ICICIBANK` (`BUY 91.4`) finish reliably, and shifted the intraday selloff veto from `-1.8%` to `-3.8%` (`-2.8%` below `21-EMA`) while keeping the closing-low falling-knife guard (`BHARTIARTL -2.3%` near day low, `TCS -3.9%`).
+- **Verification Evidence:**
+  - `py_compile` + **Backend `pytest` (`16` suites):** **`88 passed, 0 failed in 102.86s`** (`1` pre-existing benign mock-coroutine `RuntimeWarning` in unrelated `test_settings_env_write_ebusy_in_place_fallback`).
+  - **Frontend:** `tsc && vite build` (`2,003` modules, **`15.30s`**), `vitest --run` (**`6` files, `31 passed`**), `eslint` (**`0` errors, exit code 0**).
+- **Next Safe Step:**
+  - User commits local edits (`screener.py`, `SwingScreenerPage.tsx`, docs), pushes `git push origin main`, pulls & rebuilds/restarts `frontend`, `backend`, `celery_worker`, `celery_beat` on Oracle Cloud, flushes `screener*` Redis keys, and hard-refreshes `/screener`.

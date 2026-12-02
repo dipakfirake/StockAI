@@ -726,9 +726,10 @@ class ScreenerService:
 
             await _notify_progress(0, len(target_symbols), stage=f"Scanning {len(target_symbols)} symbols", pct=20)
 
-            # 3. Paced bounded concurrency (max 5 upstream workers in flight, 14s per-symbol watchdog)
-            sem = asyncio.Semaphore(5)
+            # 3. Paced bounded concurrency (4 workers + higher per-symbol budget for sector scans prevents timeouts)
+            sem = asyncio.Semaphore(4)
             completed_count = 0
+            symbol_timeout = 24.0 if len(target_symbols) <= 30 else 16.0
 
             async def _run_one(idx: int, sym: str):
                 nonlocal completed_count
@@ -752,14 +753,14 @@ class ScreenerService:
                                 prefetched_nifty_indicators=nifty_indicators,
                                 prefetched_candles=prefetched_candles_map.get(sym),
                             ),
-                            timeout=14.0,
+                            timeout=symbol_timeout,
                         )
                         if isinstance(res, dict) and sym in delivery_meta_map:
                             res["delivery_pct"] = delivery_meta_map[sym].get("delivery_pct")
                             res["avg_turnover_cr"] = delivery_meta_map[sym].get("avg_turnover_cr")
                         return res
                     except asyncio.TimeoutError:
-                        logger.warning(f"Screener symbol watchdog timeout (14s) for {sym}; skipping cleanly.")
+                        logger.warning(f"Screener symbol watchdog timeout ({symbol_timeout:.0f}s) for {sym}; skipping cleanly.")
                         return {"symbol": sym, "error": "Symbol timeout"}
                     finally:
                         completed_count += 1
@@ -1477,8 +1478,8 @@ class ScreenerService:
                     buy_veto_reason = f"Exhaustion / weak momentum filter (RSI {rsi_val:.1f} outside 44–74 swing zone)."
                 elif ema_21 > 0 and (current_price - ema_21) > 2.5 * atr_safe:
                     buy_veto_reason = f"Over-extended above 21-EMA (CMP ₹{current_price:.2f} > +2.5x ATR above ₹{ema_21:.2f}); await pullback."
-                elif daily_chg_pct <= -1.8:
-                    buy_veto_reason = f"Intraday selloff filter ({daily_chg_pct:+.1f}% today); await stabilization."
+                elif daily_chg_pct <= (-2.8 if (ema_21 > 0 and current_price < ema_21) else -3.8):
+                    buy_veto_reason = f"Steep intraday selloff filter ({daily_chg_pct:+.1f}% today); await stabilization."
                 elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -1.5 and candles:
                     # Falling-knife red candle filter: block BUY if closing near bottom 25% of today's session range
                     last_bar = candles[-1] if isinstance(candles[-1], dict) else {}
