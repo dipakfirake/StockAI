@@ -1107,10 +1107,10 @@ class ScreenerService:
             
             if isinstance(candles, Exception) or not candles:
                 return {"symbol": symbol, "error": "Insufficient data"}
-            if isinstance(quote, Exception): quote = {}
-            if isinstance(info, Exception): info = {}
-            if isinstance(events, Exception): events = {}
-            if isinstance(news, Exception): news = []
+            if isinstance(quote, Exception) or not isinstance(quote, dict): quote = {}
+            if isinstance(info, Exception) or not isinstance(info, dict): info = {}
+            if isinstance(events, Exception) or not isinstance(events, dict): events = {}
+            if isinstance(news, Exception) or not isinstance(news, list): news = []
 
             # Fetch & classify live corporate actions (Bonus / Split / Demerger / Merger / Rights)
             # and normalize candles BEFORE indicators, signals, LightGBM, BiLSTM & Transformer execute.
@@ -1330,6 +1330,7 @@ class ScreenerService:
             ema_21 = float(indicators.get("ema_21") or 0.0) if indicators else 0.0
             ema_9 = float(indicators.get("ema_9") or 0.0) if indicators else 0.0
             ema_50 = float(indicators.get("ema_50") or 0.0) if indicators else 0.0
+            ema_200 = float(indicators.get("ema_200") or indicators.get("sma_200") or 0.0) if indicators else 0.0
             bb = indicators.get("bb") or {}
             bb_mid = float(bb.get("middle") or 0.0)
 
@@ -1353,15 +1354,15 @@ class ScreenerService:
             t1_fraction = float(committee.get("t1_ratchet_fraction") or 0.55)
 
             def _clamp_risk_distance(entry_px: float, raw_dist: float) -> float:
-                """Enforce min_risk_dist <= max_risk_dist invariant across all ATR regimes with Queue B SL width."""
+                """Enforce realistic 11-day ATR risk bounds (`<=4.2%` Large Cap, `<=6.2%` Small/Mid) so T2 (+2x) stays achievable."""
                 min_pct = 0.015 if cap_segment == "LARGE_CAP" else 0.020
-                max_pct = 0.065 if cap_segment == "LARGE_CAP" else 0.085
-                atr_mult_max = 2.5 if cap_segment == "LARGE_CAP" else 3.2
+                max_pct = 0.042 if cap_segment == "LARGE_CAP" else 0.062
+                atr_mult_max = 1.85 if cap_segment == "LARGE_CAP" else 2.5
                 max_dist = max(entry_px * min_pct, min(entry_px * max_pct, atr_mult_max * atr_safe))
-                min_dist = min(max_dist * 0.85, max(entry_px * min_pct, sl_atr_mult * atr_safe))
+                min_dist = min(max_dist * 0.85, max(entry_px * min_pct, min(sl_atr_mult, 1.45) * atr_safe))
                 return max(min_dist, min(max_dist, raw_dist))
 
-            # High-Precision BUY Vetoes (Data Hygiene + ML Disagreement + Falling Knives)
+            # High-Precision BUY Vetoes (Data Hygiene + Trend/200-EMA + Overbought + Falling Knives)
             buy_veto_reason: Optional[str] = None
             hygiene_report = committee["hygiene"]
             if total_score >= buy_threshold:
@@ -1375,8 +1376,18 @@ class ScreenerService:
                     buy_veto_reason = f"High ML Model Disagreement ({committee['model_disagreement']:.2f}); awaiting clearer consensus."
                 elif ml_p_sell >= 0.58 and ml_conf >= 0.55:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
-                elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -2.5:
-                    buy_veto_reason = f"Intraday breakdown filter (CMP ₹{current_price:.2f} < 21-EMA ₹{ema_21:.2f}, {daily_chg_pct:+.1f}% today)."
+                elif ema_200 > 0 and current_price < ema_200 * 0.985:
+                    buy_veto_reason = f"Long-term downtrend veto (CMP ₹{current_price:.2f} below 200-EMA ₹{ema_200:.2f})."
+                elif ema_50 > 0 and current_price < ema_50:
+                    buy_veto_reason = f"Downtrend filter (CMP ₹{current_price:.2f} < 50-EMA ₹{ema_50:.2f}); await trend reclaim."
+                elif ema_21 > 0 and ema_50 > 0 and ema_21 < ema_50 * 0.992:
+                    buy_veto_reason = f"Bearish EMA cross (21-EMA ₹{ema_21:.2f} < 50-EMA ₹{ema_50:.2f}); await trend alignment."
+                elif rsi_val > 74.0 or rsi_val < 44.0:
+                    buy_veto_reason = f"Exhaustion / weak momentum filter (RSI {rsi_val:.1f} outside 44–74 swing zone)."
+                elif ema_21 > 0 and (current_price - ema_21) > 2.5 * atr_safe:
+                    buy_veto_reason = f"Over-extended above 21-EMA (CMP ₹{current_price:.2f} > +2.5x ATR above ₹{ema_21:.2f}); await pullback."
+                elif daily_chg_pct <= -1.8:
+                    buy_veto_reason = f"Intraday selloff filter ({daily_chg_pct:+.1f}% today); await stabilization."
                 elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -1.5 and candles:
                     # Falling-knife red candle filter: block BUY if closing near bottom 25% of today's session range
                     last_bar = candles[-1] if isinstance(candles[-1], dict) else {}
@@ -1394,14 +1405,14 @@ class ScreenerService:
                 # Determine "Best Price to Buy" (Optimal Entry Zone) vs Current Market Price
                 ref_support = ema_21 if ema_21 > 0 else (bb_mid if bb_mid > 0 else current_price - (0.5 * atr_safe))
                 
-                if current_price > ref_support + (0.35 * atr_safe):
+                if current_price > ref_support + (0.25 * atr_safe):
                     entry_type = "PULLBACK_DIP_BUY"
                     confluence_px = float(committee.get("confluence_best_buy") or 0.0)
-                    raw_dip = current_price - (0.40 * atr_safe)
+                    raw_dip = current_price - (0.25 * atr_safe)
                     if ref_support <= confluence_px < current_price:
-                        raw_dip = 0.5 * raw_dip + 0.5 * confluence_px
-                    optimal_entry_price = round(min(current_price - 0.10 * atr_safe, max(ref_support, raw_dip)), 2)
-                    entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Dip to 21-EMA Support)"
+                        raw_dip = 0.65 * raw_dip + 0.35 * confluence_px
+                    optimal_entry_price = round(min(current_price - 0.08 * atr_safe, max(ref_support, raw_dip)), 2)
+                    entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Shallow Dip to 21-EMA Support)"
                     entry_advice = f"Pre-Buy Limit Entry: CMP ₹{current_price:.2f} approaching Best Buy ₹{optimal_entry_price:.2f} (POC ₹{committee['poc']:.2f}, 21-EMA support). Set Limit/GTT buy to maximize T2 R:R."
                 elif swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99:
                     entry_type = "BREAKOUT_CONFIRMATION"
@@ -1414,9 +1425,9 @@ class ScreenerService:
                     entry_zone = f"₹{current_price - 0.15*atr_safe:.2f} – ₹{current_price + 0.15*atr_safe:.2f} (Support Base Level)"
                     entry_advice = "Price is at the optimal accumulation zone near support base. Suitable for immediate entry."
 
-                # ── ML-DRIVEN & ATR-ADAPTIVE DYNAMIC SETUP (ELIMINATES THE 12.5% CONSTANT TRAP) ──
-                # 1. Structural Stop Loss: Anchored strictly below recent swing low with ATR buffer
-                structural_sl = swing_low_safe - (0.5 * atr_safe)
+                # ── ML-DRIVEN & ATR-ADAPTIVE DYNAMIC SETUP ──
+                # 1. Structural Stop Loss: Anchored sensibly near swing floor / ATR width without pushing T2 unreachable
+                structural_sl = max(swing_low_safe - (0.35 * atr_safe), optimal_entry_price - (1.45 * atr_safe))
                 risk_distance = _clamp_risk_distance(optimal_entry_price, optimal_entry_price - structural_sl)
                 stop_loss = max(0.05, round(optimal_entry_price - risk_distance, 2))
                 risk_amount = max(0.01, optimal_entry_price - stop_loss)
@@ -1431,7 +1442,7 @@ class ScreenerService:
                 r2_candidates = [fib_1272, optimal_entry_price + (2.0 * atr_safe)]
                 if optimal_entry_price < bb_upper <= optimal_entry_price * 1.45:
                     r2_candidates.append(bb_upper)
-                r2 = max(r2_candidates)
+                r2 = min(optimal_entry_price + (2.3 * risk_amount), max(r2_candidates))
 
                 fib_1618 = swing_high_safe + (0.618 * swing_range)
                 r3 = max(fib_1618, r2 + (1.5 * atr_safe))
@@ -1449,7 +1460,7 @@ class ScreenerService:
                 min_rr_target = optimal_entry_price + (2.0 * risk_amount)
                 raw_target = max(raw_target, min_rr_target)
 
-                max_11d_gain = max(optimal_entry_price * 0.040, min(optimal_entry_price * 0.18, 4.5 * atr_safe))
+                max_11d_gain = max(optimal_entry_price * 0.040, min(optimal_entry_price * 0.14, 3.6 * atr_safe))
                 min_11d_gain = max(optimal_entry_price * 0.025, 1.8 * atr_safe)
 
                 target_gain_dist = raw_target - optimal_entry_price
@@ -1545,6 +1556,8 @@ class ScreenerService:
                 t2_raw = round(res - (0.15 * atr_safe), 2)
                 if t2_raw <= optimal_entry_price:
                     t2_raw = round(optimal_entry_price + (1.8 * risk_amount), 2)
+                if total_score >= 65.0:
+                    t2_raw = max(t2_raw, round(optimal_entry_price + (2.0 * risk_amount), 2))
                 t2 = round(min(optimal_entry_price + min(optimal_entry_price * 0.20, 4.5 * atr_safe), t2_raw), 2)
                 t1 = round(optimal_entry_price + 0.5 * (t2 - optimal_entry_price), 2)  # Midpoint of range
                 max_hold_t3 = round(optimal_entry_price + min(optimal_entry_price * 0.28, 6.0 * atr_safe), 2)

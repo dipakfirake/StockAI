@@ -34,11 +34,7 @@ def candles_to_df(candles: list[dict]) -> pd.DataFrame:
         return pd.DataFrame()
     df = pd.DataFrame(candles)
     if "timestamp" in df.columns:
-        ts_series = pd.to_datetime(df["timestamp"], format="mixed", errors="coerce")
-        if ts_series.dtype == object:
-            # Mixed naive + tz-aware timestamps occur when a live market tip (IST/UTC aware)
-            # is merged with naive historical candles; normalize via UTC before sorting.
-            ts_series = pd.to_datetime(df["timestamp"], format="mixed", utc=True, errors="coerce")
+        ts_series = pd.to_datetime(df["timestamp"], format="mixed", utc=True, errors="coerce")
         df["timestamp"] = ts_series
         df = df.dropna(subset=["timestamp"])
         df = df.set_index("timestamp").sort_index()
