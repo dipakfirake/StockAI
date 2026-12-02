@@ -158,6 +158,20 @@ def _overlay_live_quote_on_insight(
     payload["as_of"] = quote["timestamp"]
     if isinstance(payload.get("candles"), list) and payload["candles"]:
         payload["candles"] = market_data_service.synchronize_candle_tip(payload["candles"], quote)
+    st = payload.get("swing_trade")
+    if isinstance(st, dict) and isinstance(st.get("trade_plan"), dict):
+        tp = dict(st["trade_plan"])
+        tp["current_price"] = round(live_price, 2)
+        tp["cmp"] = round(live_price, 2)
+        t_px = float(tp.get("target_price") or 0.0)
+        s_px = float(tp.get("stop_loss") or 0.0)
+        if t_px > 0 and live_price > 0:
+            tp["cmp_gain_pct"] = round(abs(t_px - live_price) / live_price * 100.0, 2)
+        if s_px > 0 and live_price > 0:
+            tp["cmp_risk_pct"] = round(abs(live_price - s_px) / live_price * 100.0, 2)
+        st = dict(st)
+        st["trade_plan"] = tp
+        payload["swing_trade"] = st
     return payload
 
 
@@ -193,22 +207,21 @@ async def get_stock_insight(
                 if isinstance(rechecked, dict) and rechecked.get("candles"):
                     return rechecked
 
-            # Fetch optimal 500 candles (~2 years of daily data), enough for SMA200 and all indicators in 1 fast call
+            # Fetch optimal 500 candles (~2 years of daily data), quote, news & events first so swing analysis
+            # uses the exact same live CMP & daily candle history rendered on ChartPage.
             fetch_limit = 500
 
             results = await asyncio.gather(
                 market_data_service.fetch_quote(safe_symbol),
                 market_data_service.fetch_candles(safe_symbol, safe_tf, limit=fetch_limit),
                 fetch_stock_news(safe_symbol),
-                screener_service._analyze_symbol(safe_symbol),
                 market_data_service.fetch_corporate_events(safe_symbol),
                 return_exceptions=True,
             )
             quote = results[0] if not isinstance(results[0], Exception) else None
             candles = results[1] if (not isinstance(results[1], Exception) and isinstance(results[1], list)) else []
             news = results[2] if (not isinstance(results[2], Exception) and isinstance(results[2], list)) else []
-            swing_trade = results[3] if (not isinstance(results[3], Exception) and isinstance(results[3], dict)) else {}
-            events = results[4] if (not isinstance(results[4], Exception) and isinstance(results[4], dict)) else {}
+            events = results[3] if (not isinstance(results[3], Exception) and isinstance(results[3], dict)) else {}
 
             if not quote or not isinstance(quote, dict):
                 if candles and len(candles) > 0:
@@ -226,6 +239,17 @@ async def get_stock_insight(
 
             # Synchronize candle tip with live quote to ensure latest bar and indicators reflect CMP
             candles = market_data_service.synchronize_candle_tip(candles, quote)
+
+            try:
+                swing_res = await screener_service._analyze_symbol(
+                    safe_symbol,
+                    force_refresh=bool(force_refresh),
+                    prefetched_quote=quote if isinstance(quote, dict) else None,
+                    prefetched_candles=candles[-250:] if (safe_tf == "1d" and len(candles) >= 30) else None,
+                )
+                swing_trade = swing_res if isinstance(swing_res, dict) else {}
+            except Exception:
+                swing_trade = {}
 
             price = float(quote.get("price", 0.0))
 

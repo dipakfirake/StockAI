@@ -296,15 +296,21 @@ async def build_screener_proximity_radar(
         verdict = "TOP_ANALYZER_VERIFIED" if is_verified else "STANDARD_SETUP"
         verdict_label = "✓ Top Analyzer Verified" if is_verified else "⚡ Standard Setup"
 
-        # 5. Strict Stage + ±Proximity Filter
+        # 5. Strict One-Way Stage + Proximity Filter
+        #    PRE_BUY: 0.5% < distance_pct <= prox (strictly approaching Best Buy from above)
+        #    AT_BEST_BUY: -0.5% <= distance_pct <= +0.5%
+        #    BELOW_BUY: distance_pct < -0.5% (explicit discount filter, excluded from default ALL)
+        #    ALL: At Best Buy OR Pre-Buy (0%..+prox% above Best Buy) OR Sell Pre-Alert (no bidirectional -prox% leaks!)
         if norm_stage == "PRE_BUY":
             matches_stage = is_pre_buy
         elif norm_stage == "SELL_PRE_ALERT":
             matches_stage = is_near_target
         elif norm_stage == "AT_BEST_BUY":
             matches_stage = is_at_best_buy
+        elif norm_stage == "BELOW_BUY":
+            matches_stage = distance_pct < -0.5
         else:  # "ALL"
-            matches_stage = (abs_dist <= prox) or is_near_target
+            matches_stage = is_at_best_buy or is_pre_buy or is_near_target
 
         if not matches_stage:
             continue

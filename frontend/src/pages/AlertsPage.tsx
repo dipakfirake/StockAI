@@ -43,10 +43,11 @@ const PROXIMITY_FILTERS = [
 ]
 
 const STAGE_FILTERS = [
-  { value: 'ALL', label: 'All Setups' },
-  { value: 'PRE_BUY', label: 'Pre-Buy Watch' },
+  { value: 'ALL', label: 'All Pre-Entry Setups' },
+  { value: 'PRE_BUY', label: 'Pre-Buy Watch (+%)' },
   { value: 'SELL_PRE_ALERT', label: 'Near Target' },
   { value: 'AT_BEST_BUY', label: 'At Best Buy Zone' },
+  { value: 'BELOW_BUY', label: 'Below Best Buy (Discount)' },
 ]
 
 const CONDITION_TYPES = [
@@ -784,7 +785,7 @@ export default function AlertsPage() {
 
             {!loadingRadar && (!radarData?.candidates || radarData.candidates.length === 0) && (
               <div className="empty-state" style={{ padding: '36px 16px' }}>
-                No setups found for {radarSector} within ±{radarProximityPct}%.
+                No setups found for {radarSector} within +{radarProximityPct}% before Best Buy.
               </div>
             )}
 

@@ -1693,7 +1693,7 @@ class ScreenerService:
             elif roe > 0.14 or roce > 0.12:
                 qualitative_summary.append(f"Quality Fundamentals (ROE {roe*100:.0f}%, D/E {debt_eq:.2f})")
             cal_win_pct = round(committee["calibrated_win_prob"] * 100.0)
-            qualitative_summary.append(f"T2 Win {cal_win_pct}% | EV {risk_final['expected_value_pct']:+.1f}%")
+            qualitative_summary.append(f"Win Prob {cal_win_pct}% | EV {risk_final['expected_value_pct']:+.1f}%")
             if entry_timing_status == "PRE_BUY_APPROACHING":
                 qualitative_summary.append(f"Pre-Buy Fill {committee['best_buy_reach_prob']*100:.0f}%")
             sentiment_lbl = nlp_result.get("overall_sentiment", "NEUTRAL")

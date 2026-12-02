@@ -210,6 +210,8 @@ export default function ChartPage() {
   const reconnectTimerRef = useRef<number | null>(null)
   const reconnectAttemptsRef = useRef<number>(0)
   const wsRef = useRef<WebSocket | null>(null)
+  const activeSymbolRef = useRef<string>(symbol)
+  const loadRequestIdRef = useRef<number>(0)
 
   const [signals, setSignals] = useState<Signal[]>([])
   const [aiScore, setAiScore] = useState<AIScore | null>(null)
@@ -309,13 +311,26 @@ export default function ChartPage() {
     }
   }, [location.state, location.pathname])
 
-  // Bug Fix: Clear selectedPattern & stale quote/info when symbol changes so old stock price never flashes
+  // Bug Fix: Clear ALL symbol-derived state immediately on symbol switch so old stock metrics never bleed into the new stock
   useEffect(() => {
+    activeSymbolRef.current = symbol
+    loadRequestIdRef.current += 1
     setSelectedPattern(null)
     setQuote(null)
     quoteRef.current = null
     setInfo(null)
     setSwingTrade(null)
+    setRawCandles([])
+    setPatterns([])
+    setSignals([])
+    setAiScore(null)
+    setRisk(null)
+    setEvents(null)
+    setIndicators(null)
+    setSentiment(null)
+    setVolumeProfile(null)
+    lastCandleRef.current = null
+    lastVolumeRef.current = null
     lastWsTickTimeRef.current = 0
     lastFreshWsTickTimeRef.current = 0
     lastWsPayloadSigRef.current = ''
@@ -385,7 +400,12 @@ export default function ChartPage() {
         return null;
       }
     } else {
-      action = (swingTrade?.action === 'BUY' || swingTrade?.action === 'SELL') ? swingTrade.action : (isBullish ? 'BUY' : isBearish ? 'SELL' : 'WATCH');
+      const swingDir = swingTrade?.action
+      if ((swingDir === 'BUY' && isBearish) || (swingDir === 'SELL' && isBullish)) {
+        action = 'WAIT';
+      } else {
+        action = (swingDir === 'BUY' || swingDir === 'SELL') ? swingDir : (isBullish ? 'BUY' : isBearish ? 'SELL' : 'WATCH');
+      }
     }
     
     return {
@@ -1097,23 +1117,30 @@ export default function ChartPage() {
 
   // Load Volume Profile
   useEffect(() => {
+    const reqSym = symbol
     if (showVolumeProfile) {
       stocksApi.getVolumeProfile(symbol, timeframe)
-        .then(res => setVolumeProfile(res.data))
+        .then(res => {
+          if (activeSymbolRef.current === reqSym) setVolumeProfile(res.data)
+        })
         .catch(err => console.error('VP load error:', err))
     }
   }, [symbol, timeframe, showVolumeProfile])
 
   async function loadChartData() {
+    const reqSym = symbol
+    const reqId = ++loadRequestIdRef.current
     setLoading(true)
     setAuditTracked(false)
     setUserBoughtThis(false)
     try {
       const [insightRes, sentimentRes, infoRes] = await Promise.allSettled([
-        stocksApi.getInsight(symbol, timeframe, anchorDate),
-        aiApi.sentiment(symbol),
-        stocksApi.getInfo(symbol),
+        stocksApi.getInsight(reqSym, timeframe, anchorDate),
+        aiApi.sentiment(reqSym),
+        stocksApi.getInfo(reqSym),
       ])
+
+      if (reqId !== loadRequestIdRef.current || activeSymbolRef.current !== reqSym) return
 
       if (insightRes.status === 'fulfilled') {
         const insight = insightRes.value.data
@@ -1138,7 +1165,7 @@ export default function ChartPage() {
     } catch (err) {
       console.error('Chart load error:', err)
     } finally {
-      setLoading(false)
+      if (reqId === loadRequestIdRef.current) setLoading(false)
     }
   }
 
@@ -1206,7 +1233,9 @@ export default function ChartPage() {
       if (isWsConnectedRef.current && Date.now() - lastFreshWsTickTimeRef.current < 8000) return
 
       try {
-        const res = await stocksApi.getQuote(symbol)
+        const reqSym = symbol
+        const res = await stocksApi.getQuote(reqSym)
+        if (activeSymbolRef.current !== reqSym) return
         if (res.data && res.data.price > 0) {
           const newPrice = Number(res.data.price)
           quoteRef.current = res.data
@@ -2223,6 +2252,9 @@ export default function ChartPage() {
           inline={true}
           onDepthTick={(depth) => {
             if (!depth?.is_realtime || !(depth.ltp > 0)) return
+            const cleanSym = symbol.replace(/\.NS$/, '').replace(/\.BO$/, '').toUpperCase()
+            const depthSym = String(depth.symbol || '').replace(/\.NS$/, '').replace(/\.BO$/, '').toUpperCase()
+            if (depthSym && depthSym !== cleanSym) return
             const livePrice = Number(depth.ltp)
             const prevPrice = Number(quoteRef.current?.price || 0)
             if (prevPrice === livePrice) return

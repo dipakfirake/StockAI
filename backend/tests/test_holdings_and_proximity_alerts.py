@@ -142,6 +142,7 @@ async def test_proximity_alerts_evaluation_task():
     mock_db.commit = AsyncMock()
 
     with patch("backend.core.database.AsyncSessionLocal", return_value=mock_db), \
+         patch("backend.services.market_data.market_data_service.fetch_quotes_bulk", new_callable=AsyncMock, return_value={}), \
          patch("backend.services.market_data.market_data_service.fetch_quote", new_callable=AsyncMock) as mock_quote, \
          patch("backend.api.websocket.broadcast_alert", new_callable=AsyncMock) as mock_broadcast:
 

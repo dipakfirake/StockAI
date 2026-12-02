@@ -4,17 +4,19 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sess
 from sqlalchemy.orm import DeclarativeBase
 from backend.core.config import settings
 
+import os
 import sys
 from sqlalchemy.pool import NullPool
 
 is_celery = "celery" in sys.argv[0] or "celery" in sys.modules
+is_pytest = "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 engine_kwargs = {
     "echo": settings.DEBUG,
     "pool_pre_ping": True,
     "pool_recycle": 300,
 }
-if is_celery:
+if is_celery or is_pytest:
     engine_kwargs["poolclass"] = NullPool
 else:
     engine_kwargs["pool_size"] = settings.DATABASE_POOL_SIZE

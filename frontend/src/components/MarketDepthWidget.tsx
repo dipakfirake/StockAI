@@ -60,24 +60,28 @@ export default function MarketDepthWidget({
   const [previewPracticeDepth, setPreviewPracticeDepth] = useState<boolean>(false);
   const timerRef = useRef<number | null>(null);
   const consecutiveErrorsRef = useRef<number>(0);
+  const activeSymbolRef = useRef<string>(symbol);
 
   const cleanSymbol = (s: string) =>
     s.replace('.NS', '').replace('.BO', '').replace('^', '').toUpperCase();
 
   const fetchDepth = async (isManual = false) => {
-    if (!symbol) return;
+    const targetSym = symbol;
+    if (!targetSym) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       if (isManual) setRefreshing(false);
       return;
     }
     if (isManual) setRefreshing(true);
     try {
-      const res = await stocksApi.getDepth(symbol);
+      const res = await stocksApi.getDepth(targetSym);
+      if (activeSymbolRef.current !== targetSym) return;
       setDepth(res.data);
       onDepthTick?.(res.data);
       setError(null);
       consecutiveErrorsRef.current = 0;
     } catch (err: any) {
+      if (activeSymbolRef.current !== targetSym) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       consecutiveErrorsRef.current += 1;
       setError(err?.response?.data?.detail || 'Failed to load market depth');
@@ -105,6 +109,9 @@ export default function MarketDepthWidget({
   }, [symbol]);
 
   useEffect(() => {
+    activeSymbolRef.current = symbol;
+    setDepth(null);
+    setError(null);
     setLoading(true);
     fetchDepth();
 

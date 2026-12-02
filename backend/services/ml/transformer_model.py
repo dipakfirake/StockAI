@@ -107,7 +107,9 @@ class StockTransformer(_ModuleBase):
             norm_first=True,  # Pre-LN for better training stability
         )
         self.transformer_encoder = nn.TransformerEncoder(
-            encoder_layer, num_layers=num_encoder_layers
+            encoder_layer,
+            num_layers=num_encoder_layers,
+            enable_nested_tensor=False,
         )
 
         # Classification head (reads the CLS token)

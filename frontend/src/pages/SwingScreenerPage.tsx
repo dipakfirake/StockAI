@@ -1075,7 +1075,7 @@ export default function SwingScreenerPage() {
                       <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--color-border)', fontSize: 11, color: 'var(--color-text-muted)', lineHeight: 1.45 }}>
                         {stock.expected_value_pct !== undefined && (
                           <div className="mono" style={{ color: 'var(--color-text-secondary)', marginBottom: 4 }}>
-                            T2 Win: {((stock.t2_hit_prob_at_best_buy ?? stock.calibrated_win_prob ?? 0) * 100).toFixed(0)}% | Pre-Buy Fill: {((stock.best_buy_reach_prob ?? 0) * 100).toFixed(0)}% | Net EV: {stock.expected_value_pct >= 0 ? '+' : ''}{stock.expected_value_pct.toFixed(2)}% | Size: {(stock.position_size_pct ?? 5).toFixed(1)}%
+                            Win Prob: {((stock.calibrated_win_prob ?? 0) * 100).toFixed(0)}% | Direct T2 Hit: {((stock.t2_hit_prob_at_best_buy ?? stock.calibrated_win_prob ?? 0) * 100).toFixed(0)}% | Pre-Buy Fill: {((stock.best_buy_reach_prob ?? 0) * 100).toFixed(0)}% | Net EV: {stock.expected_value_pct >= 0 ? '+' : ''}{stock.expected_value_pct.toFixed(2)}% | Size: {(stock.position_size_pct ?? 5).toFixed(1)}%
                           </div>
                         )}
                         {plan.entry_zone && <div><strong style={{ color: 'var(--color-text-secondary)' }}>Zone:</strong> {plan.entry_zone}</div>}

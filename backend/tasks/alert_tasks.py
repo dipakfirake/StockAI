@@ -113,7 +113,7 @@ async def _evaluate_alerts_async():
                         msg_str = alert.message or ""
 
                         if alert.condition_type == "BUY_PROXIMITY":
-                            # Pre-Buy Alert: triggers strictly BEFORE the stock hits Best Buy from above
+                            # Pre-Buy Alert: triggers strictly BEFORE Best Buy, pulling down from above
                             best_buy_bound = None
                             match = re.search(r"(?:Best Buy|Target Entry):?\s*₹\s*([\d\.]+)", msg_str, re.IGNORECASE)
                             if match:
@@ -122,16 +122,24 @@ async def _evaluate_alerts_async():
                                 except Exception:
                                     pass
 
+                            prev_c = float(quote.get("prev_close") or quote.get("previous_close") or 0.0)
+                            open_p = float(quote.get("open") or 0.0)
+                            upward_surge = False
+                            if prev_c > 0 and open_p > 0:
+                                upward_surge = current_value > max(prev_c, open_p) * 1.002
+                            elif prev_c > 0:
+                                upward_surge = current_value > prev_c * 1.002
+
                             if best_buy_bound is not None:
-                                # Pre-Buy corridor: price descending from above into [best_buy, buy_prox]
-                                if best_buy_bound <= current_value <= cond_val:
+                                # Strict Pre-Buy corridor: strictly above Best Buy (or equal if target=prox) and <= ceiling, not rallying away
+                                if best_buy_bound < current_value <= cond_val and not upward_surge:
                                     triggered = True
                             else:
-                                if current_value <= cond_val:
+                                if current_value <= cond_val and not upward_surge:
                                     triggered = True
 
                         elif alert.condition_type == "TARGET_PROXIMITY":
-                            # Sell Pre-Alert: triggers when price approaches Target from below before hitting it
+                            # Sell Pre-Alert: triggers strictly approaching Target from below (not breaking down away)
                             target_bound = None
                             tgt_match = re.search(r"Target:?\s*₹\s*([\d\.]+)", msg_str, re.IGNORECASE)
                             if tgt_match:
@@ -140,11 +148,19 @@ async def _evaluate_alerts_async():
                                 except Exception:
                                     pass
 
+                            prev_c = float(quote.get("prev_close") or quote.get("previous_close") or 0.0)
+                            open_p = float(quote.get("open") or 0.0)
+                            downward_drop = False
+                            if prev_c > 0 and open_p > 0:
+                                downward_drop = current_value < min(prev_c, open_p) * 0.998
+                            elif prev_c > 0:
+                                downward_drop = current_value < prev_c * 0.998
+
                             if target_bound is not None:
-                                if cond_val <= current_value < target_bound:
+                                if cond_val <= current_value < target_bound and not downward_drop:
                                     triggered = True
                             else:
-                                if current_value >= cond_val:
+                                if current_value >= cond_val and not downward_drop:
                                     triggered = True
 
                         elif alert.condition_type in ("PRICE_ABOVE", "TARGET_HIT") and current_value >= cond_val:

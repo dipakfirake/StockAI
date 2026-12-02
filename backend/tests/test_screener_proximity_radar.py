@@ -396,6 +396,41 @@ async def test_pre_buy_corridor_evaluation_before_buy_price():
         res_not_triggered = await _evaluate_alerts_async()
         assert res_not_triggered["triggered"] == 0
 
+    # Case C: INFY surging upward inside corridor (moving UP away from Best Buy 1000) -> MUST NOT trigger Pre-Buy
+    alert_pre_buy.triggered_at = None
+    alert_sell_pre.triggered_at = None
+    with patch("backend.core.database.AsyncSessionLocal", return_value=mock_db), \
+         patch("backend.services.market_data.market_data_service.fetch_quotes_bulk", new_callable=AsyncMock) as mock_bulk, \
+         patch("backend.api.websocket.broadcast_alert", new_callable=AsyncMock):
+
+        mock_bulk.return_value = {
+            "INFY.NS": {"price": 1008.0, "open": 1002.0, "previous_close": 1001.0},  # Moving UP away from Best Buy 1000
+            "SBIN.NS": {"price": 800.0},
+        }
+
+        res_surge = await _evaluate_alerts_async()
+        assert res_surge["triggered"] == 0
+
+
+@pytest.mark.asyncio
+async def test_radar_all_stage_is_one_way_before_best_buy():
+    """Verify stage='ALL' excludes BELOW_BUY (-2%) setups so distance filters are strictly pre-entry, while stage='BELOW_BUY' selects them."""
+    mock_user = MagicMock()
+    mock_user.id = uuid.uuid4()
+    mock_candidates = [
+        {"symbol": "PRE.NS", "name": "Pre", "sector": "IT", "action": "BUY", "total_score": 80.0, "trade_plan": {"best_buy_price": 1000.0, "target_price": 1150.0, "stop_loss": 940.0}},
+        {"symbol": "BELOW.NS", "name": "Below", "sector": "IT", "action": "BUY", "total_score": 80.0, "trade_plan": {"best_buy_price": 1000.0, "target_price": 1150.0, "stop_loss": 940.0}},
+    ]
+    with patch("backend.core.cache.cache_get", new_callable=AsyncMock, return_value=None), \
+         patch("backend.core.cache.cache_set", new_callable=AsyncMock), \
+         patch("backend.services.screener.ScreenerService.run_screener", new_callable=AsyncMock, return_value={"buy_stocks": mock_candidates}), \
+         patch("backend.services.market_data.market_data_service.fetch_quotes_bulk", new_callable=AsyncMock, return_value={"PRE.NS": {"price": 1020.0}, "BELOW.NS": {"price": 980.0}}):
+        res_all = await get_screener_proximity_radar(sector="IT", proximity_pct=3.0, min_score=60.0, stage="ALL", current_user=mock_user)
+        assert [c["symbol"] for c in res_all["candidates"]] == ["PRE.NS"]
+
+        res_below = await get_screener_proximity_radar(sector="IT", proximity_pct=3.0, min_score=60.0, stage="BELOW_BUY", current_user=mock_user)
+        assert [c["symbol"] for c in res_below["candidates"]] == ["BELOW.NS"]
+
 
 def test_screener_dynamic_target_variance_mathematical_proof():
     """Verify that different stock volatility (ATR) and technical structures produce distinct targets and gains (no 12.5% constant)."""

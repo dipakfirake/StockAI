@@ -6435,3 +6435,36 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Commit `80a0266` is already pushed and running on Oracle Cloud; Session 127 edits (`ensemble.py`, `quant_committee.py`, `test_institutional_quant_upgrade.py`, docs) are ready locally for the user's `git push` + `backend`/`celery_worker`/`celery_beat` restart.
 - **Next Safe Step:**
   - User commits, runs `git push origin main`, pulls & restarts `backend`/`celery_worker`/`celery_beat` on Oracle Cloud, and clears `screener:*` keys via `backend` `REDIS_URL`.
+
+---
+
+### Session Entry 128
+- **Timestamp:** 2026-12-02 14:15 IST
+- **User Prompt:** `"Swing Trade Analysis ... MARUTI BUY ... Best Buy / Entry Price ₹13290.03 CMP: ₹13550.00 ... in swing screener : MARUTI BUY ... T2 Win 63% ... Best Entry ₹13403.92 LTP ₹13543.00 ... T2 Win: 16% | Pre-Buy Fill: 68% ... how any why these are different from each other they shows different best buy and all informations why and how? or there any bugs or anything else."`
+- **Root Causes Diagnosed & Fixes Implemented:**
+  1. **Chart `/insight` vs Screener `Best Buy` Drift ([backend/api/stocks.py](file:///d:/Stock%20Prediction%20System/backend/api/stocks.py)):** `/api/stocks/{symbol}/insight` invoked `screener_service._analyze_symbol(safe_symbol)` separately without passing its fetched `quote`/`candles` (and could hit cached `screener_analysis:{sym}` or return `_overlay_live_quote_on_insight()` with an older `swing_trade` snapshot while `CMP` ticked to `₹13550`, whereas Screener ran `force_refresh=True` at `LTP ₹13543`). Updated `get_stock_insight()` to pass synced `prefetched_quote` & `prefetched_candles[-250:]` directly into `_analyze_symbol(...)`, and updated `_overlay_live_quote_on_insight` to keep `swing_trade.trade_plan` live CMP gain/risk synchronized.
+  2. **Contradictory `T2 Win 63%` vs `T2 Win: 16%` Card Labels ([backend/services/screener.py](file:///d:/Stock%20Prediction%20System/backend/services/screener.py), [frontend/src/pages/SwingScreenerPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/SwingScreenerPage.tsx)):** Top card pill printed `calibrated_win_prob` (`63%`) as `T2 Win 63%` while Setup Notes printed `t2_hit_prob_at_best_buy` (`16%`) also as `T2 Win: 16%`. Renamed top pill to `Win Prob {cal}% | EV ...` and Setup Notes to `Win Prob: {cal}% | Direct T2 Hit: {t2}% | Pre-Buy Fill: {pb}%`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**; `pytest` (5 suites, **26 tests**: `test_institutional_quant_upgrade.py`, `test_efficiency_upgrades.py`, `test_swing_screener_categorization.py`, `test_high_profit_funnel_and_corp_actions.py`, `test_bhavcopy_funnel_and_privacy.py`): **26 passed, 0 failed in `79.69s`**.
+  - Frontend: `eslint` **0 errors**, `vitest --run` **6 files, 31 passed (`2.08s`)**, `tsc && vite build` **2,003 modules (`22.98s`)**.
+- **Running Services/State:**
+  - Session 127 + Session 128 edits (`stocks.py`, `screener.py`, `ensemble.py`, `quant_committee.py`, `SwingScreenerPage.tsx`, tests & docs) sit cleanly in the local working tree.
+- **Next Safe Step:**
+  - User commits all modified files locally, runs `git push origin main`, pulls & rebuilds/restarts `frontend`, `backend`, `celery_worker`, `celery_beat` on Oracle Cloud, and clears `screener*` + `stock:insight*` Redis keys.
+
+---
+
+### Session Entry 129
+- **Timestamp:** 2026-12-02 14:40 IST
+- **User Prompt:** `"i didnt commit changes on github and server till now because it is happening same thing with all stocks types also you can see tcs also : ... TCS ₹2,529.00 ... 52W High ₹17,370.00 ... Maruti Suzuki ... Entry ₹13,302.57 ... ASIANPAINT ₹2,567.00 ... Market Depth 2,530.85 ... Tata Consultancy Services ... ASIANPAINT.NS: ⚡ PRE-BUY ALERT! Price near ₹2608.58 ... Actionable Setup BUY Triggered by Bearish Engulfing ... that filter of 1 ,3 and all % is working in bi directional way ... find any single bug also to fix that each and every bug ..."`
+- **Root Causes & Fixes Implemented:**
+  1. **Cross-Symbol State Bleed (`MARUTI -> TCS -> ASIANPAINT` in [ChartPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/ChartPage.tsx), [MarketDepthWidget.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/components/MarketDepthWidget.tsx)):** `useEffect([symbol])` only reset `quote/info/swingTrade` and left `rawCandles`, `patterns`, `signals`, `indicators`, `aiScore`, `risk`, `events`, `sentiment`, `volumeProfile`, and `MarketDepthWidget` `depth` intact while async calls lacked `loadRequestIdRef` / `activeSymbolRef` staleness guards. Cleared all symbol-derived state immediately on switch and guarded every async fetch/callback against stale symbols.
+  2. **Conflicting Pattern Actionable Setup ([ChartPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/ChartPage.tsx#L402-L408)):** Returned `WAIT` instead of `BUY` when a `Bearish Engulfing` / bearish pattern conflicts with higher-timeframe `BUY` bias.
+  3. **Bidirectional `1%/3%` Proximity Radar & Upward-Surge Pre-Buy Alerts ([alerts_radar_service.py](file:///d:/Stock%20Prediction%20System/backend/services/alerts_radar_service.py), [alert_tasks.py](file:///d:/Stock%20Prediction%20System/backend/tasks/alert_tasks.py), [AlertsPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/AlertsPage.tsx), [test_screener_proximity_radar.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_screener_proximity_radar.py)):** Switched `"ALL"` stage from `abs_dist <= prox` to one-way `is_at_best_buy or is_pre_buy or is_near_target` (`0%..+prox%` before Best Buy), added explicit `"BELOW_BUY"` stage, added `not upward_surge` pullback check to `BUY_PROXIMITY` (and mirror `not downward_drop` to `TARGET_PROXIMITY`), and added 2 unit tests (`test_radar_all_stage_is_one_way_before_best_buy` + upward-surge negative test).
+  4. **Eliminated All Test/Runtime Warnings ([transformer_model.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/transformer_model.py), [database.py](file:///d:/Stock%20Prediction%20System/backend/core/database.py), [test_holdings_and_proximity_alerts.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_holdings_and_proximity_alerts.py)):** Added `enable_nested_tensor=False` removing PyTorch `UserWarning`, enabled `NullPool` during pytest runs removing asyncpg `Connection._cancel` `RuntimeWarning`, and properly mocked `fetch_quotes_bulk` in `test_proximity_alerts_evaluation_task`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest` (9 suites, **48 tests**): **48 passed, 0 failed, 0 warnings in `101.03s`**.
+  - Frontend: `eslint` **0 errors**, `vitest --run` **6 files, 31 passed (`1.96s`)**, `tsc && vite build` **2,003 modules (`26.93s`)**.
+- **Next Safe Step:**
+  - User commits, pushes to `origin main`, rebuilds/restarts Oracle Cloud containers, and clears `screener*`, `stock:insight*`, and `alerts:radar*` Redis keys.
