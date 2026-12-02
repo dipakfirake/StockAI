@@ -18,7 +18,10 @@ class SMC_Engine:
     """
 
     def __init__(self):
-        self.daily_watchlist = {}
+        self.daily_watchlist: Dict = {}
+        self.daily_context: Dict = {}
+        self.market_regime: Dict = {"bull20": True, "deep_bear": False, "ret_20d": 0.0}
+        self.last_generated_date = None
 
     def calculate_fvg(self, candles: List[dict], min_gap_pct: float = 0.3) -> List[Dict]:
         """
@@ -87,75 +90,101 @@ class SMC_Engine:
 
         return fvgs
 
-    def _compute_confluence(self, candles: List[dict], fvg: dict) -> dict:
+    def _compute_confluence(
+        self,
+        candles: List[dict],
+        fvg: dict,
+        indicators: dict | None = None,
+    ) -> dict:
         """
         Score how strong this FVG zone is by checking confluence with
-        RSI, Volume spike, and EMA proximity.
+        RSI pullback zone, Volume spike, EMA proximity, and trend strength.
         Returns a score out of 100 and individual factor details.
         """
         score = 0
         factors = []
 
-        try:
-            indicators = indicator_service.compute_all(candles)
-        except Exception:
+        if indicators is None:
+            try:
+                indicators = indicator_service.compute_all(candles)
+            except Exception:
+                return {"score": 50, "factors": ["Indicators unavailable"], "grade": "C"}
+        if not indicators:
             return {"score": 50, "factors": ["Indicators unavailable"], "grade": "C"}
 
-        # 1. RSI Confluence (max 30 pts)
+        last_close = float(candles[-1].get("close", 0) or 0)
+        fvg_type = fvg.get("type", "bullish_fvg")
+
+        # 1. RSI Confluence (max 30 pts) - reward healthy trend pullbacks too
         rsi = indicators.get("rsi_14")
         if rsi is not None:
-            if fvg["type"] == "bullish_fvg" and rsi < 40:
-                score += 30
-                factors.append(f"RSI oversold ({rsi:.0f})")
-            elif fvg["type"] == "bullish_fvg" and rsi < 50:
-                score += 15
-                factors.append(f"RSI neutral-low ({rsi:.0f})")
-            elif fvg["type"] == "bearish_fvg" and rsi > 60:
-                score += 30
-                factors.append(f"RSI overbought ({rsi:.0f})")
-            elif fvg["type"] == "bearish_fvg" and rsi > 50:
-                score += 15
-                factors.append(f"RSI neutral-high ({rsi:.0f})")
+            if fvg_type == "bullish_fvg":
+                if 40 <= rsi <= 62:
+                    score += 30
+                    factors.append(f"RSI healthy uptrend pullback ({rsi:.0f})")
+                elif rsi < 40:
+                    score += 24
+                    factors.append(f"RSI oversold ({rsi:.0f})")
+            elif fvg_type == "bearish_fvg":
+                if 38 <= rsi <= 60:
+                    score += 30
+                    factors.append(f"RSI healthy downtrend rally ({rsi:.0f})")
+                elif rsi > 60:
+                    score += 24
+                    factors.append(f"RSI overbought ({rsi:.0f})")
 
-        # 2. Volume spike (max 25 pts)
+        # 2. Volume spike (max 20 pts)
         volumes = [c.get("volume", 0) for c in candles[-20:] if c.get("volume", 0) > 0]
         if volumes:
             avg_vol = sum(volumes) / len(volumes)
             last_vol = candles[-1].get("volume", 0)
             if last_vol > avg_vol * 1.5:
-                score += 25
+                score += 20
                 factors.append(f"Volume spike ({last_vol / avg_vol:.1f}x avg)")
             elif last_vol > avg_vol:
                 score += 10
                 factors.append("Above-average volume")
 
-        # 3. EMA proximity (max 25 pts)
+        # 3. EMA21 proximity & higher-timeframe trend alignment (max 35 pts)
         ema21 = indicators.get("ema_21")
-        last_close = candles[-1].get("close", 0)
-        if ema21 and last_close:
+        ema50 = indicators.get("ema_50")
+        adx14 = indicators.get("adx_14")
+        if ema21 and last_close > 0:
             dist_pct = abs(last_close - ema21) / last_close * 100
-            if dist_pct < 1.0:
-                score += 25
+            if dist_pct < 1.2:
+                score += 20
                 factors.append(f"Near EMA21 ({dist_pct:.1f}% away)")
             elif dist_pct < 2.5:
-                score += 12
+                score += 10
                 factors.append(f"Close to EMA21 ({dist_pct:.1f}% away)")
 
-        # 4. Gap size bonus (max 20 pts) — wider gaps = stronger
+        if ema50 and last_close > 0:
+            if (fvg_type == "bullish_fvg" and last_close > ema50) or (
+                fvg_type == "bearish_fvg" and last_close < ema50
+            ):
+                score += 10
+                factors.append("Aligned with 50-EMA trend")
+
+        if adx14 is not None and adx14 >= 18:
+            score += 5
+            factors.append(f"Trending ADX ({adx14:.0f})")
+
+        # 4. Gap size bonus (max 15 pts)
         gap_pct = fvg.get("gap_pct", 0)
         if gap_pct >= 2.0:
-            score += 20
+            score += 15
             factors.append(f"Wide gap ({gap_pct:.1f}%)")
         elif gap_pct >= 1.0:
-            score += 15
+            score += 10
             factors.append(f"Moderate gap ({gap_pct:.1f}%)")
-        elif gap_pct >= 0.5:
-            score += 8
-            factors.append(f"Narrow gap ({gap_pct:.1f}%)")
+        elif gap_pct >= 0.4:
+            score += 5
+            factors.append(f"Actionable gap ({gap_pct:.1f}%)")
 
+        score = min(score, 100)
         grade = "A+" if score >= 85 else "A" if score >= 70 else "B" if score >= 50 else "C"
 
-        return {"score": min(score, 100), "factors": factors, "grade": grade}
+        return {"score": score, "factors": factors, "grade": grade}
 
     def _build_trade_plan(self, fvg: dict, current_price: float) -> dict:
         """Calculate institutional trade plan with defined entry, SL, targets and R:R."""
@@ -196,54 +225,116 @@ class SMC_Engine:
 
     async def generate_daily_watchlist(self, symbols: List[str]):
         """
-        Scans DAILY candles (last 60 days) for each symbol to find
-        wide, significant FVG zones (Points of Interest).
-        Runs on demand — no 24/7 uptime required.
+        Scans DAILY candles (last 90 days) for each symbol to compute institutional
+        FVG zones alongside trend/ADX/Relative-Strength daily context vs ^NSEI.
         """
-        logger.info(f"🏦 [SMC Engine v2] Scanning {len(symbols)} stocks for Institutional Zones...")
-        today_zones = {}
+        from backend.core.market_hours import get_current_ist_time
+
+        logger.info(f"🏦 [SMC Engine v2] Scanning {len(symbols)} stocks for Institutional Zones & Trend Context...")
+        today_zones: Dict = {}
+        new_context: Dict = {}
+
+        # Compute benchmark regime once per scan (hits cached candles_daily_base:^NSEI when warm)
+        regime = {"bull20": True, "deep_bear": False, "ret_20d": 0.0}
+        try:
+            nsei_candles = await market_data_service.fetch_candles("^NSEI", "1d", limit=90)
+            if nsei_candles and len(nsei_candles) >= 25:
+                n_ind = indicator_service.compute_all(nsei_candles) or {}
+                n_close = float(nsei_candles[-1].get("close", 0) or 0)
+                n_ema21 = float(n_ind.get("ema_21") or n_close or 0)
+                n_ema50 = float(n_ind.get("ema_50") or n_close or 0)
+                n_ema200 = float(n_ind.get("ema_200") or n_close or 0)
+                n_ret20 = float(n_ind.get("price_return_20d") or 0.0)
+                regime = {
+                    "bull20": bool(n_close > n_ema21) if n_close > 0 else True,
+                    "deep_bear": bool(n_close < n_ema50 and n_close < n_ema200) if n_close > 0 else False,
+                    "ret_20d": n_ret20,
+                    "close": round(n_close, 2),
+                }
+        except Exception as re_err:
+            logger.debug(f"[SMC Engine] Benchmark regime lookup fallback: {re_err}")
 
         for symbol in symbols:
             try:
-                candles = await market_data_service.fetch_candles(symbol, "1d", limit=60)
+                candles = await market_data_service.fetch_candles(symbol, "1d", limit=90)
                 if not candles or len(candles) < 15:
                     logger.debug(f"[SMC] Not enough daily candles for {symbol}")
                     continue
 
-                last_price = float(candles[-1].get("close", 0))
-                fvgs = self.calculate_fvg(candles, min_gap_pct=0.3)
+                last_price = float(candles[-1].get("close", 0) or 0)
+                try:
+                    indicators = indicator_service.compute_all(candles) or {}
+                except Exception:
+                    indicators = {}
 
+                ema21 = float(indicators.get("ema_21") or last_price or 0)
+                ema50 = float(indicators.get("ema_50") or last_price or 0)
+                ema200 = float(indicators.get("ema_200") or ema50 or 0)
+                adx14 = float(indicators.get("adx_14") or 20.0)
+                ret20 = float(indicators.get("price_return_20d") or 0.0)
+                rs_excess = ret20 - float(regime.get("ret_20d", 0.0))
+
+                fvgs = self.calculate_fvg(candles, min_gap_pct=0.25)
+                top_zones: List[dict] = []
                 if fvgs:
-                    # Score and enrich each FVG
                     enriched = []
-                    for fvg in fvgs[-5:]:  # Last 5 significant gaps
-                        confluence = self._compute_confluence(candles, fvg)
+                    for fvg in fvgs[-5:]:
+                        confluence = self._compute_confluence(candles, fvg, indicators=indicators)
                         trade_plan = self._build_trade_plan(fvg, last_price)
                         enriched.append({
                             **fvg,
                             "confluence": confluence,
                             "trade_plan": trade_plan,
                         })
-
-                    # Sort by confluence score descending, keep top 3
                     enriched.sort(key=lambda x: x["confluence"]["score"], reverse=True)
                     top_zones = enriched[:3]
 
+                ctx_entry = {
+                    "last_price": round(last_price, 2),
+                    "ema_21": round(ema21, 2),
+                    "ema_50": round(ema50, 2),
+                    "ema_200": round(ema200, 2),
+                    "adx_14": round(adx14, 2),
+                    "ret_20d": round(ret20, 4),
+                    "rs_excess": round(rs_excess, 4),
+                    "above_ema21": bool(last_price >= ema21 * 0.995) if ema21 > 0 else True,
+                    "above_ema50": bool(last_price >= ema50 * 0.995) if ema50 > 0 else True,
+                    "above_ema200": bool(last_price >= ema200 * 0.995) if ema200 > 0 else True,
+                    "fvgs": top_zones,
+                    "generated_at": datetime.now().isoformat(),
+                }
+                new_context[symbol] = ctx_entry
+
+                if top_zones:
                     today_zones[symbol] = {
                         "fvgs": top_zones,
                         "last_price": round(last_price, 2),
-                        "generated_at": datetime.now().isoformat(),
+                        "generated_at": ctx_entry["generated_at"],
+                        "daily_context": ctx_entry,
                     }
 
             except Exception as e:
                 logger.error(f"[SMC Engine] Error scanning {symbol}: {e}")
+            await asyncio.sleep(0.05)
 
         self.daily_watchlist = today_zones
-        logger.info(f"🏦 [SMC Engine v2] Found Institutional Zones for {len(today_zones)} stocks.")
+        self.daily_context = new_context
+        self.market_regime = regime
+        self.last_generated_date = get_current_ist_time().date()
+        logger.info(
+            f"🏦 [SMC Engine v2] Scanned {len(new_context)} symbols "
+            f"({len(today_zones)} with FVG POIs; Nifty bull20={regime.get('bull20')})."
+        )
         return today_zones
 
     def get_watchlist(self) -> Dict:
         return self.daily_watchlist
+
+    def get_daily_context(self) -> Dict:
+        return self.daily_context
+
+    def get_market_regime(self) -> Dict:
+        return self.market_regime
 
 
 smc_engine = SMC_Engine()

@@ -490,6 +490,120 @@ class PaperTradingService:
         return executed_count
 
     @staticmethod
+    def _step_ratchet_sl(
+        *,
+        direction: str,
+        product_type: str,
+        entry_p: float,
+        current_price: float,
+        best_p: float,
+        curr_sl: float | None,
+        initial_sl: float | None,
+        t1_val: float,
+        t2_val: float,
+        t3_val: float,
+        has_t2: bool,
+        has_t3: bool,
+        prev_stage: str,
+        atr_trail_pct: float,
+    ) -> tuple[float, str, bool]:
+        """
+        Compute updated trailing Stop-Loss and ratchet stage symmetrically for BUY and SELL.
+
+        Uses Two-Step Risk Reduction (-0.35R @ T1 -> BE+0.2% @ 1.5R -> +1.0R @ 2.0R) for
+        INTRADAY or tight-R trades so normal intraday swings are not choked out or stopped
+        immediately by a hardcoded +/-1% offset, while preserving +/-1% BE lock on wider
+        DELIVERY swing trades.
+        """
+        is_buy = direction == "BUY"
+        sign = 1.0 if is_buy else -1.0
+
+        def reached(level: float) -> bool:
+            return best_p >= level if is_buy else best_p <= level
+
+        def advance_guard(existing: float, candidate: float) -> float:
+            """Advance SL in profit direction without pushing a newly raised stop past current_price."""
+            is_better = (candidate > existing) if is_buy else (candidate < existing)
+            if not is_better:
+                return existing
+            if is_buy and candidate >= current_price and existing < current_price:
+                safe_cap = round(current_price * 0.9985, 2)
+                return max(existing, safe_cap)
+            if (not is_buy) and candidate <= current_price and existing > current_price:
+                safe_cap = round(current_price * 1.0015, 2)
+                return min(existing, safe_cap)
+            return round(candidate, 2)
+
+        default_sl = round(entry_p * (0.96 if is_buy else 1.04), 2)
+        sl_bound = curr_sl if curr_sl is not None else default_sl
+        init_sl = initial_sl if initial_sl is not None else sl_bound
+        init_risk = abs(entry_p - init_sl)
+        new_stage = prev_stage
+
+        # Detect tight-R / intraday geometry where +1% exceeds initial risk / T1
+        is_tight_r = (product_type == "INTRADAY") or (
+            t1_val > 0 and ((t1_val < entry_p * 1.01) if is_buy else (t1_val > entry_p * 0.99))
+        )
+
+        if has_t2 and t1_val > 0 and reached(t1_val):
+            half_t2 = t1_val + 0.5 * (t2_val - t1_val)
+            if is_tight_r and init_risk > 0:
+                # Stage 1A (1.0R): Cut stop-loss risk by 65% to Entry -/+ 0.35R
+                risk_cut_sl = entry_p - sign * (0.35 * init_risk)
+                sl_bound = advance_guard(sl_bound, risk_cut_sl)
+                if new_stage == "INITIAL":
+                    new_stage = "RISK_REDUCED"
+
+                # Stage 1B (1.5R): Move SL to Breakeven + 0.2% brokerage cushion
+                be_trigger = min(half_t2, entry_p + 1.5 * init_risk) if is_buy else max(half_t2, entry_p - 1.5 * init_risk)
+                if reached(be_trigger):
+                    be_lock = entry_p * (1.002 if is_buy else 0.998)
+                    sl_bound = advance_guard(sl_bound, be_lock)
+                    if new_stage in ("INITIAL", "RISK_REDUCED"):
+                        new_stage = "BREAKEVEN_LOCKED"
+
+                # Stage 2 (~1.95R, strictly before T2 even with fill slippage): Lock full Target 1 (+1.0R)
+                t1_lock_trigger = (
+                    min(t1_val + 0.8 * (t2_val - t1_val), max(half_t2, entry_p + 2.0 * init_risk))
+                    if is_buy
+                    else max(t1_val - 0.8 * (t1_val - t2_val), min(half_t2, entry_p - 2.0 * init_risk))
+                )
+            else:
+                # Classic wider DELIVERY swing: lock Entry +/- 1% cleanly once T1 is crossed
+                be_lock = entry_p * (1.01 if is_buy else 0.99)
+                sl_bound = advance_guard(sl_bound, be_lock)
+                if new_stage == "INITIAL":
+                    new_stage = "BREAKEVEN_LOCKED"
+                t1_lock_trigger = half_t2
+
+            if reached(t1_lock_trigger):
+                sl_bound = advance_guard(sl_bound, t1_val)
+                if new_stage in ("INITIAL", "RISK_REDUCED", "BREAKEVEN_LOCKED"):
+                    new_stage = "T2_RATCHET_ACTIVE"
+
+        # Stage 3: T2 crossed while hunting T3 runner -> lock near/at T2 + trail peak
+        if has_t3 and reached(t2_val):
+            t2_anchor = max(t1_val, t2_val * 0.992) if is_buy else min(t1_val, t2_val * 1.008)
+            progress_t3 = (
+                best_p >= t2_val + 0.35 * (t3_val - t2_val)
+                if is_buy
+                else best_p <= t2_val - 0.35 * (t2_val - t3_val)
+            )
+            if progress_t3:
+                t2_anchor = max(t2_anchor, t2_val) if is_buy else min(t2_anchor, t2_val)
+            sl_bound = advance_guard(sl_bound, t2_anchor)
+
+            peak_trail = round(best_p * (1.0 - atr_trail_pct if is_buy else 1.0 + atr_trail_pct), 2)
+            if (is_buy and peak_trail > sl_bound and peak_trail < current_price) or (
+                (not is_buy) and peak_trail < sl_bound and peak_trail > current_price
+            ):
+                sl_bound = peak_trail
+            new_stage = "T3_RATCHET_ACTIVE"
+
+        changed = (sl_bound > (curr_sl or 0.0)) if is_buy else (sl_bound < (curr_sl or float("inf")))
+        return round(sl_bound, 4), new_stage, changed
+
+    @staticmethod
     async def evaluate_open_trades(db: AsyncSession):
         """
         Check all OPEN trades against targets, progressive T1 -> T2 -> T3 Coupled Ratchet trailing stops,
@@ -565,123 +679,72 @@ class PaperTradingService:
             if trailing_on and entry_p > 0:
                 if trade.initial_stop_loss is None and curr_sl is not None:
                     trade.initial_stop_loss = Decimal(str(round(curr_sl, 4)))
+                init_sl_val = float(trade.initial_stop_loss) if trade.initial_stop_loss is not None else curr_sl
+                prod_type = str(getattr(trade, "product_type", "DELIVERY") or "DELIVERY").upper()
 
-                if trade.direction == "BUY":
-                    t1_val = float(t1_dec or trade.target_price or 0.0)
-                    t2_val = float(t2_dec or 0.0)
-                    t3_val = float(t3_dec or 0.0)
-                    has_t2 = bool(t2_val > t1_val > 0)
-                    has_t3 = bool(has_t2 and t3_val > t2_val)
+                t1_val = float(t1_dec or trade.target_price or 0.0)
+                t2_val = float(t2_dec or 0.0)
+                t3_val = float(t3_dec or 0.0)
+                is_buy = trade.direction == "BUY"
+                has_t2 = bool(t2_val > t1_val > 0) if is_buy else bool(0 < t2_val < t1_val)
+                has_t3 = bool(has_t2 and (t3_val > t2_val if is_buy else 0 < t3_val < t2_val))
 
-                    prev_high = float(getattr(trade, "highest_price_recorded", None) or entry_p)
-                    highest_p = max(prev_high, entry_p, current_price)
-                    trade.highest_price_recorded = Decimal(str(round(highest_p, 4)))
+                if is_buy:
+                    prev_ext = float(getattr(trade, "highest_price_recorded", None) or entry_p)
+                    best_p = max(prev_ext, entry_p, current_price)
+                    trade.highest_price_recorded = Decimal(str(round(best_p, 4)))
+                    hit_t3 = has_t3 and current_price >= t3_val
+                    hit_t2 = has_t2 and (not has_t3) and current_price >= t2_val
+                    hit_t1 = (not has_t2) and t1_val > 0 and current_price >= t1_val
+                else:
+                    prev_ext = float(getattr(trade, "lowest_price_recorded", None) or entry_p)
+                    best_p = min(prev_ext, entry_p, current_price)
+                    trade.lowest_price_recorded = Decimal(str(round(best_p, 4)))
+                    hit_t3 = has_t3 and current_price <= t3_val
+                    hit_t2 = has_t2 and (not has_t3) and current_price <= t2_val
+                    hit_t1 = (not has_t2) and t1_val > 0 and current_price <= t1_val
 
-                    # 1. Check ultimate progressive target exit first (T3 if present, else T2, else T1)
-                    if has_t3 and current_price >= t3_val:
-                        new_stage = "TARGET_3_ACHIEVED"
+                # 1. Check ultimate progressive target exit first (T3 if present, else T2, else T1)
+                if hit_t3:
+                    new_stage = "TARGET_3_ACHIEVED"
+                    triggered_exit = True
+                elif hit_t2:
+                    new_stage = "TARGET_2_ACHIEVED"
+                    triggered_exit = True
+                elif hit_t1:
+                    new_stage = "TARGET_1_ACHIEVED"
+                    triggered_exit = True
+                else:
+                    # 2. Apply Progressive Ratchet SL Step-Ups (Two-Step Intraday vs Wide Delivery)
+                    new_sl_val, new_stage, sl_changed = PaperTradingService._step_ratchet_sl(
+                        direction=trade.direction,
+                        product_type=prod_type,
+                        entry_p=entry_p,
+                        current_price=current_price,
+                        best_p=best_p,
+                        curr_sl=curr_sl,
+                        initial_sl=init_sl_val,
+                        t1_val=t1_val,
+                        t2_val=t2_val,
+                        t3_val=t3_val,
+                        has_t2=has_t2,
+                        has_t3=has_t3,
+                        prev_stage=new_stage,
+                        atr_trail_pct=atr_trail_pct,
+                    )
+                    if sl_changed:
+                        trade.stop_loss = Decimal(str(new_sl_val))
+                    curr_sl = float(trade.stop_loss) if trade.stop_loss is not None else new_sl_val
+
+                    # Check stop-loss trigger on current tick
+                    sl_hit = (current_price <= curr_sl) if is_buy else (current_price >= curr_sl)
+                    if sl_hit:
+                        in_profit = (curr_sl >= entry_p) if is_buy else (curr_sl <= entry_p)
+                        if new_stage != "INITIAL" and in_profit:
+                            new_stage = "STOPPED_IN_PROFIT"
+                        else:
+                            new_stage = "STOPLOSS_HIT"
                         triggered_exit = True
-                    elif has_t2 and (not has_t3) and current_price >= t2_val:
-                        new_stage = "TARGET_2_ACHIEVED"
-                        triggered_exit = True
-                    elif (not has_t2) and t1_val > 0 and current_price >= t1_val:
-                        new_stage = "TARGET_1_ACHIEVED"
-                        triggered_exit = True
-                    else:
-                        # 2. Apply Progressive Ratchet SL Step-Ups
-                        sl_floor = curr_sl if curr_sl is not None else round(entry_p * 0.96, 2)
-                        if has_t2 and t1_val > 0 and highest_p >= t1_val:
-                            # Stage 1: Breakeven + 1% protection at T1 cross
-                            be_lock = round(entry_p * 1.01, 2)
-                            if be_lock > sl_floor:
-                                sl_floor = be_lock
-                            if new_stage == "INITIAL":
-                                new_stage = "BREAKEVEN_LOCKED"
-
-                            # Stage 2: Halfway to T2 -> lock SL at Target 1
-                            half_t2 = t1_val + 0.5 * (t2_val - t1_val)
-                            if highest_p >= half_t2:
-                                t1_floor = round(t1_val, 2)
-                                if t1_floor > sl_floor:
-                                    sl_floor = t1_floor
-                                if new_stage in ("INITIAL", "BREAKEVEN_LOCKED"):
-                                    new_stage = "T2_RATCHET_ACTIVE"
-
-                        # Stage 3: T2 crossed while trailing toward T3 -> lock near/at T2!
-                        if has_t3 and highest_p >= t2_val:
-                            t2_floor = round(max(t1_val, t2_val * 0.992), 2)
-                            if highest_p >= t2_val + 0.35 * (t3_val - t2_val):
-                                t2_floor = max(t2_floor, round(t2_val, 2))
-                            peak_trail = round(highest_p * (1.0 - atr_trail_pct), 2)
-                            # Trail peak upward cleanly without ever setting SL above current_price unless T2 floor already crossed earlier
-                            candidate_floor = max(sl_floor, t2_floor)
-                            if peak_trail > candidate_floor and peak_trail < current_price:
-                                candidate_floor = peak_trail
-                            sl_floor = candidate_floor
-                            new_stage = "T3_RATCHET_ACTIVE"
-
-                        if sl_floor > (curr_sl or 0.0):
-                            trade.stop_loss = Decimal(str(round(sl_floor, 4)))
-                        curr_sl = float(trade.stop_loss) if trade.stop_loss is not None else sl_floor
-
-                        # Check stop-loss trigger on current tick
-                        if current_price <= curr_sl:
-                            if new_stage != "INITIAL" and curr_sl >= entry_p:
-                                new_stage = "STOPPED_IN_PROFIT"
-                            else:
-                                new_stage = "STOPLOSS_HIT"
-                            triggered_exit = True
-
-                elif trade.direction == "SELL":
-                    t1_val = float(t1_dec or trade.target_price or 0.0)
-                    t2_val = float(t2_dec or 0.0)
-                    t3_val = float(t3_dec or 0.0)
-                    has_t2 = bool(0 < t2_val < t1_val)
-                    has_t3 = bool(has_t2 and 0 < t3_val < t2_val)
-
-                    prev_low = float(getattr(trade, "lowest_price_recorded", None) or entry_p)
-                    lowest_p = min(prev_low, entry_p, current_price)
-                    trade.lowest_price_recorded = Decimal(str(round(lowest_p, 4)))
-
-                    if has_t3 and current_price <= t3_val:
-                        new_stage = "TARGET_3_ACHIEVED"
-                        triggered_exit = True
-                    elif has_t2 and (not has_t3) and current_price <= t2_val:
-                        new_stage = "TARGET_2_ACHIEVED"
-                        triggered_exit = True
-                    elif (not has_t2) and t1_val > 0 and current_price <= t1_val:
-                        new_stage = "TARGET_1_ACHIEVED"
-                        triggered_exit = True
-                    else:
-                        sl_ceil = curr_sl if curr_sl is not None else round(entry_p * 1.04, 2)
-                        if has_t2 and t1_val > 0 and lowest_p <= t1_val:
-                            be_lock = round(entry_p * 0.99, 2)
-                            if be_lock < sl_ceil:
-                                sl_ceil = be_lock
-                            if new_stage == "INITIAL":
-                                new_stage = "BREAKEVEN_LOCKED"
-                            half_t2 = t1_val - 0.5 * (t1_val - t2_val)
-                            if lowest_p <= half_t2:
-                                sl_ceil = min(sl_ceil, round(t1_val, 2))
-                                if new_stage in ("INITIAL", "BREAKEVEN_LOCKED"):
-                                    new_stage = "T2_RATCHET_ACTIVE"
-                        if has_t3 and lowest_p <= t2_val:
-                            t2_ceil = round(min(t1_val, t2_val * 1.008), 2)
-                            if lowest_p <= t2_val - 0.35 * (t2_val - t3_val):
-                                t2_ceil = min(t2_ceil, round(t2_val, 2))
-                            sl_ceil = min(sl_ceil, t2_ceil)
-                            new_stage = "T3_RATCHET_ACTIVE"
-
-                        if sl_ceil < (curr_sl or float("inf")):
-                            trade.stop_loss = Decimal(str(round(sl_ceil, 4)))
-                        curr_sl = float(trade.stop_loss) if trade.stop_loss is not None else sl_ceil
-
-                        if current_price >= curr_sl:
-                            if new_stage != "INITIAL" and curr_sl <= entry_p:
-                                new_stage = "STOPPED_IN_PROFIT"
-                            else:
-                                new_stage = "STOPLOSS_HIT"
-                            triggered_exit = True
 
                 trade.ratchet_stage = new_stage
                 if new_stage != prev_stage:

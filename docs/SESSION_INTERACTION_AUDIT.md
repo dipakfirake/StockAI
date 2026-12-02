@@ -6528,3 +6528,30 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - All changes sit cleanly in the local git working tree ready for user's commit, `git push origin main`, and Oracle Cloud `backend`/`celery_worker`/`celery_beat` rebuild & restart.
 - **Next Safe Step:**
   - User runs the copy-pasteable `git` commit/push commands locally, rebuilds/restarts `backend`, `celery_worker`, and `celery_beat` on Oracle Cloud, and resolves the old pre-fix alerts in Admin Alerts Hub.
+
+---
+
+### Session Entry 133
+- **Timestamp:** 2026-12-02 17:35 IST
+- **User Prompt:** `"ok so go for it but show me all historical walk forward and future proofs for this also."` (Implementing the upgraded Auto-Trader strategy + intraday Two-Step Ratchet after proving Tranche-2 pyramiding fails in Auto-Trade.)
+- **Empirical Walk-Forward & Out-of-Sample Proof (`28` Liquid NSE Equities x `60` Trading Days `15m` + `143` NSE Equities `5Y` Daily):**
+  1. **`15m` Intraday Chronological 3-Fold Walk-Forward (`2026-09-03` to `2026-12-02`, `0.07%` round-trip cost):**
+     - **Baseline (`auto_trader.py` before upgrade):** Full 60D `N=248, Win=44.8%, PF=1.03x, Exp=+0.010%, MaxDD=3.04%` (`Fold 1 PF=1.00x`, `Fold 2 PF=1.08x`, `Fold 3 Blind OOS PF=1.02x`).
+     - **Tranche-2 Pyramiding (`B_Tranche2_Pyramid`):** Failed every fold (`Fold 1 PF=0.56x`, `Fold 2 PF=0.80x`, `Fold 3 Blind OOS PF=0.63x`; Full 60D `N=248, Win=41.9%, PF=0.66x, MaxDD=7.26%`) and all 5Y Daily periods (`IS 2021-24 PF=0.63x DD=99.50%`, `Val 2025 PF=0.52x DD=97.53%`, `Blind OOS 2026 PF=0.55x DD=94.36%`).
+     - **Upgraded `LongOnly+ADX18` Two-Step Ratchet (`ADX >= 18`, Daily `EMA21/50`, `^NSEI > 20-EMA`, `RS >= -1%`, `15m` VWAP/FVG, `09:30–14:15 IST`, 2-loss/day breaker):**
+       - `Fold 1 (2026-09-03..2026-10-01)`: `N=0, DD=0.00%` (regime filter avoided Sep-Oct downtrend).
+       - `Fold 2 (2026-10-05..2026-11-02)`: `N=9, Win=33.3%, PF=0.28x, DD=0.49%`.
+       - `Fold 3 Blind OOS (2026-11-03..2026-12-02)`: **`N=113, Win=47.8%, PF=1.52x, Exp=+0.133%, DD=1.17%`**.
+       - `Full 60D Combined`: **`N=122, Win=46.7%, PF=1.41x, Exp=+0.107%, DD=1.36%`** (`Long+DeepBearShort+ADX18`: `N=252, Win=46.0%, PF=1.15x, Exp=+0.039%, DD=1.84%`).
+- **Bugs Fixed & Code Changes Implemented:**
+  1. **Critical Intraday Ratchet Bug Fixed ([backend/services/paper_trading.py](file:///d:/Stock%20Prediction%20System/backend/services/paper_trading.py)):** Extracted shared `_step_ratchet_sl()` for `BUY` and `SELL`. Fixed the hardcoded `entry_p * 1.01` (`0.99` SELL) jump that set SL worse than `current_price` on tight-R `INTRADAY` trades (`SL < 1%`) at `T1`. Replaced with Two-Step Risk Reduction (`-0.35R` `RISK_REDUCED` @ `T1` -> `BE+0.2%` `BREAKEVEN_LOCKED` @ `1.5R` -> `+1.0R` `T2_RATCHET_ACTIVE` @ `~1.95R` -> `T3_RATCHET_ACTIVE` -> `T3 2.8R`), while keeping classic `DELIVERY` (`>= 1% T1`) ratchets unchanged.
+  2. **SMC Confluence & Daily Context Upgrade ([backend/services/institutional_hunter.py](file:///d:/Stock%20Prediction%20System/backend/services/institutional_hunter.py)):** Updated `_compute_confluence` to reward healthy uptrend RSI pullbacks (`40–62`) + `50-EMA` + `ADX >= 18`, and extended `generate_daily_watchlist` to record `^NSEI` regime + `daily_context` across all liquid symbols.
+  3. **Auto-Trader Strategy & Rate Discipline Upgrade ([backend/tasks/auto_trader.py](file:///d:/Stock%20Prediction%20System/backend/tasks/auto_trader.py)):** Added IST scan (`09:20–15:25`) & entry (`09:30–14:15`) window guards, holiday blocking, single-call `fetch_quotes_bulk` proximity pre-filtering (`<= 8` candidates/scan), session VWAP calculation, `evaluate_intraday_setup` multi-layer entry filter, `MAX_OPEN_POSITIONS=4`, `MAX_DAILY_LOSSES=2` circuit breaker, and multi-tier `target_1`/`target_2`/`target_3` orders.
+  4. **New Automated Regression Suite ([backend/tests/test_auto_trader_strategy.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_auto_trader_strategy.py)):** Added 6 focused unit & SQLite integration tests covering BUY/SELL intraday Two-Step Ratchet, slippage-adjusted SL calculations, regime/ADX/RS/VWAP/RSI vetoes, IST trading windows, bulk cap `<= 8`, and daily 2-loss kill-switch.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - **`pytest` (9 suites, `75` tests):** **75 passed, 0 failed in `133.64s`** (`test_auto_trader_strategy.py` `[6]`, `test_high_precision_ratchet_and_cycle_fix.py` `[10]`, `test_paper_trading_pending_and_celery_fd.py` `[5]`, `test_alerts_radar_and_sold_portfolio.py` `[4]`, `test_endpoint_crash_and_math_audit.py` `[14]`, `test_security_fixes_and_alerts_hub.py` `[9]`, `test_swing_audit.py` `[18]`, `test_fyers_rate_governor.py` `[7]`, `test_notifications_and_admin_hub.py` `[2]`). (Note: 1 pre-existing benign mock-coroutine `RuntimeWarning` in unrelated `test_settings_env_write_ebusy_in_place_fallback`.)
+- **Running Services/State:**
+  - All changes verified locally in `d:\Stock Prediction System`; ready for manual `git commit`, `git push origin main`, and Oracle Cloud container rebuild/restart.
+- **Next Safe Step:**
+  - User executes the provided local `git` commit/push commands and Oracle Cloud pull/rebuild/restart commands (`backend`, `celery_worker`, `celery_beat`, `frontend`), then verifies `/admin` Alerts Hub and Paper Trading Auto-Trader telemetry during the next NSE session (`09:30–14:15 IST`).
