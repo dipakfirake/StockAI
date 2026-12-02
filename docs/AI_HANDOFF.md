@@ -14,6 +14,20 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02)
 
+- **SWING AUDIT EXCEL 5-COLOR MILESTONE SHADING, FROZEN HEADINGS & AUTOFILTER UPGRADE (`swing_audit_service.py`) (COMPLETE & VERIFIED - 2026-12-02):**
+  - **1. What Changed ([swing_audit_service.py](file:///d:/Stock%20Prediction%20System/backend/services/swing_audit_service.py), [test_swing_audit.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_swing_audit.py)):**
+    - Added `classify_audit_row_visual_tier(audit, dp_map)` & unified `_apply_tier_text_fonts()` across Sheet 2 (`11-Day Price Tracking`), Sheet 3 (`Booked Trades`), and Sheet 5 (`Category Wise Performance` stock list) with 5 distinct colors:
+      - `NONE` (`White #FFFFFF`): Neither target hit nor stop-loss exit yet (`INITIAL` open trades / no-target Day-11 exits).
+      - `T1_HIT` (`Faint Green #DCFCE7`): Hit `T1` (single-target wins, open `BREAKEVEN_LOCKED`/`T2_RATCHET_ACTIVE`, or `STOPPED_IN_PROFIT`).
+      - `T2_HIT` (`Medium/Darker Green #86EFAC`): Hit `T2` (`TARGET_2_ACHIEVED`, `T3_RATCHET_ACTIVE`, or `max_high >= T2`).
+      - `T3_HIT` (`Dark Green #15803D` with crisp White `#FFFFFF` text): Hit `T3` (`TARGET_3_ACHIEVED`).
+      - `SL_HIT` (`Red #FEE2E2`): Initial T1 tranche hit Stop Loss and exited at a loss (`STOPLOSS_HIT`).
+    - Added sticky scroll headers & symbol lock + filters: `ws_ledger.freeze_panes = "C2"` (pins Row 1 `Day 1..11` headings vertically & `Rec #`/`Symbol` horizontally), `ws_closed.freeze_panes = "C2"`, `ws_ca.freeze_panes = "A2"`, `ws_cat.freeze_panes = "A4"`, AutoFilter on Sheet 2 (`A1:AF...`) & Sheet 3 (`A1:N...`), `print_title_rows`/`print_title_cols`, clean `#CBD5E1` borders, Sheet 1 header `A1:I2` alignment, and a 5-Color Milestone Legend box (`A21:I26`) on Sheet 1 (`Audit Scorecard`).
+  - **2. Verification (`2026-12-02`):**
+    - `py_compile`: **exit code 0**.
+    - `pytest` (`test_swing_audit.py` `[18]`, `test_swing_audit_coupled_ratchet.py` `[5]`, `test_high_profit_funnel_and_corp_actions.py` `[7]`): **30 passed, 0 failed in `87.08s`** (including `test_excel_five_color_tiers_and_freeze_panes`).
+  - **Exact Next Safe Step:** User commits modified files (`swing_audit_service.py`, `test_swing_audit.py`, `AI_HANDOFF.md`, `SESSION_INTERACTION_AUDIT.md`), runs `git push origin main`, pulls & rebuilds/restarts `backend` & `celery_worker` & `celery_beat` on Oracle Cloud, and re-downloads the Audit Excel (`.xlsx`) to view live Cycle #2.
+
 - **HONEST 2026 WALK-FORWARD BACKTEST & REALISTIC SWING RISK/TARGET + DOWNTREND FIXES (`screener.py`, `indicators.py`) (COMPLETE & VERIFIED - 2026-12-02):**
   - **1. Honest Before vs. After Backtest Discovery (`12` flagship NSE stocks over 2026 net of `0.20%` brokerage/STT):**
     - Baseline live `screener.py` lost money on slow 2026 Nifty Large Caps (`46` Best-Buy fills -> `34.8%` Win Rate, `PF = 0.33`, `-1.55%` avg net loss, only `2/46` `T2_HIT`) because 10-day `swing_low - 0.5*ATR` bloated Large-Cap SL/Target to `-6.5% / +13.0%` (unreachable inside 11 days) while entering `TCS` / `HDFCBANK` in Death-Cross downtrends and extreme `RSI >= 75` climax rallies.

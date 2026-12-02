@@ -168,6 +168,68 @@ def is_closed_audit(a: Any) -> bool:
     return False
 
 
+def classify_audit_row_visual_tier(audit: Any, dp_map: Optional[Dict[int, Any]] = None) -> str:
+    """
+    Classify a swing audit row into one of 5 Excel milestone highlight tiers:
+    - SL_HIT: Stop Loss breached on initial T1 tranche and exited at loss (Red).
+    - T3_HIT: Target 3 achieved successfully (Dark Green).
+    - T2_HIT: Target 2 achieved or ratcheted above T2 while trailing toward T3 (Darker Green).
+    - T1_HIT: Target 1 achieved, break-even locked, or stopped in profit after T1 (Faint Green).
+    - NONE: Neither target hit nor stop-loss exited yet (White).
+    """
+    status = str(getattr(audit, "status", "") or "").strip().upper()
+    ratchet_stage = str(getattr(audit, "ratchet_stage", "") or "").strip().upper()
+    dp_vals = list((dp_map or {}).values())
+
+    if status == "STOPLOSS_HIT":
+        return "SL_HIT"
+
+    t1_val = float(getattr(audit, "target_1", None) or getattr(audit, "target_price", None) or 0.0)
+    t2_val = float(getattr(audit, "target_2", None) or 0.0)
+    t3_val = float(getattr(audit, "target_3", None) or 0.0)
+
+    max_high = float(getattr(audit, "highest_price_recorded", None) or 0.0)
+    for dp in dp_vals:
+        dp_high = float(getattr(dp, "high_price", None) or getattr(dp, "close_price", None) or 0.0)
+        if dp_high > max_high:
+            max_high = dp_high
+    if status != "IN_PROGRESS" and getattr(audit, "exit_price", None) is not None:
+        max_high = max(max_high, float(audit.exit_price or 0.0))
+
+    dp_events = {str(getattr(dp, "ratchet_event", "") or "").strip().upper() for dp in dp_vals}
+    has_dp_t1 = ("BREAKEVEN_LOCKED" in dp_events or "T2_RATCHET_ACTIVE" in dp_events or "TARGET_1_LOCKED" in dp_events) or any(
+        bool(getattr(dp, "target_hit", False)) for dp in dp_vals
+    )
+
+    if (
+        status == "TARGET_3_ACHIEVED"
+        or ratchet_stage == "TARGET_3_ACHIEVED"
+        or "TARGET_3_ACHIEVED" in dp_events
+        or (t3_val > 0 and t2_val > 0 and t3_val > t2_val and max_high >= t3_val)
+    ):
+        return "T3_HIT"
+
+    if (
+        status == "TARGET_2_ACHIEVED"
+        or ratchet_stage in ("T3_RATCHET_ACTIVE", "TARGET_2_ACHIEVED")
+        or "T3_RATCHET_ACTIVE" in dp_events
+        or "TARGET_2_ACHIEVED" in dp_events
+        or (t2_val > 0 and t2_val > t1_val and max_high >= t2_val)
+    ):
+        return "T2_HIT"
+
+    if (
+        status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "STOPPED_IN_PROFIT")
+        or ratchet_stage in ("BREAKEVEN_LOCKED", "T2_RATCHET_ACTIVE", "TARGET_1_LOCKED", "STOPPED_IN_PROFIT")
+        or bool(getattr(audit, "tranche_2_active", False))
+        or has_dp_t1
+        or (t1_val > 0 and max_high >= t1_val)
+    ):
+        return "T1_HIT"
+
+    return "NONE"
+
+
 def _is_suspected_corp_action_exit(a: Any) -> bool:
     """
     Detect closed STOPLOSS_HIT trades that likely triggered falsely from an unadjusted
@@ -1760,16 +1822,22 @@ class SwingAuditService:
                 top=Side(style='thin', color='334155'),
                 bottom=Side(style='thin', color='334155')
             )
+            data_border = Border(
+                left=Side(style='thin', color='CBD5E1'),
+                right=Side(style='thin', color='CBD5E1'),
+                top=Side(style='thin', color='CBD5E1'),
+                bottom=Side(style='thin', color='CBD5E1')
+            )
 
-            # Title Block
-            ws_summary.merge_cells("A1:H2")
+            # Title Block (spans A..I to align flush with 3x4 KPI grid)
+            ws_summary.merge_cells("A1:I2")
             title_cell = ws_summary["A1"]
             title_cell.value = "STOCKAI — 11-DAY SWING TRADE AUDIT & PERFORMANCE SCORECARD"
             title_cell.font = header_font
             title_cell.fill = navy_fill
             title_cell.alignment = Alignment(horizontal="center", vertical="center")
 
-            ws_summary.merge_cells("A3:H3")
+            ws_summary.merge_cells("A3:I3")
             sub_cell = ws_summary["A3"]
             from_dt_str = c_from_date.strftime('%d %b %Y') if hasattr(c_from_date, 'strftime') else str(c_from_date)
             to_dt_str = c_to_date.strftime('%d %b %Y') if hasattr(c_to_date, 'strftime') else str(c_to_date)
@@ -1835,9 +1903,140 @@ class SwingAuditService:
                 v_cell.fill = fill
                 v_cell.alignment = Alignment(horizontal="center", vertical="center")
 
+            # Shared 5-tier progressive row milestone styles across Sheets 1-5
+            white_row_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")      # Nothing Hit Yet
+            t1_faint_green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid") # T1 Hit / Locked
+            t2_med_green_fill = PatternFill(start_color="86EFAC", end_color="86EFAC", fill_type="solid")   # T2 Hit
+            t3_dark_green_fill = PatternFill(start_color="15803D", end_color="15803D", fill_type="solid")  # T3 Hit Successfully
+            sl_red_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")         # Initial SL Hit (T1 Tranche Exited)
+
+            row_tier_styles = {
+                "NONE": {
+                    "fill": white_row_fill,
+                    "font": Font(name="Calibri", size=10, color="0F172A"),
+                    "is_dark": False,
+                },
+                "T1_HIT": {
+                    "fill": t1_faint_green_fill,
+                    "font": Font(name="Calibri", size=10, color="0F172A"),
+                    "is_dark": False,
+                },
+                "T2_HIT": {
+                    "fill": t2_med_green_fill,
+                    "font": Font(name="Calibri", size=10, color="052E16"),
+                    "is_dark": False,
+                },
+                "T3_HIT": {
+                    "fill": t3_dark_green_fill,
+                    "font": Font(name="Calibri", size=10, color="FFFFFF"),
+                    "is_dark": True,
+                },
+                "SL_HIT": {
+                    "fill": sl_red_fill,
+                    "font": Font(name="Calibri", size=10, color="0F172A"),
+                    "is_dark": False,
+                },
+            }
+
+            status_colors = {
+                "TARGET_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="166534"),
+                "TARGET_1_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="166534"),
+                "TARGET_2_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="065F46"),
+                "TARGET_3_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="FFFFFF"),
+                "STOPPED_IN_PROFIT": Font(name="Calibri", size=10, bold=True, color="0F766E"),
+                "STOPLOSS_HIT": Font(name="Calibri", size=10, bold=True, color="991B1B"),
+                "DAY_11_EXIT": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+                "IN_PROGRESS": Font(name="Calibri", size=10, bold=True, color="854D0E"),
+                "CLOSED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+                "EXITED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+                "COMPLETED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+                "MANUAL_EXIT": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+                "SQUARED_OFF": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+            }
+            dark_bold_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+
+            def _apply_tier_text_fonts(
+                cell,
+                tier_key: str,
+                audit_status: str = "",
+                is_user_bought_col: bool = False,
+                user_bought_flag: bool = False,
+                is_status_col: bool = False,
+                is_pct_col: bool = False,
+                pct_val: float = 0.0,
+                pct_active: bool = True,
+                pct_bold: bool = True,
+            ) -> None:
+                style_cfg = row_tier_styles.get(tier_key, row_tier_styles["NONE"])
+                cell.fill = style_cfg["fill"]
+                cell.border = data_border
+                if style_cfg["is_dark"]:
+                    cell.font = dark_bold_font if (is_user_bought_col or is_status_col or is_pct_col) else style_cfg["font"]
+                    return
+                if is_user_bought_col:
+                    cell.font = Font(
+                        name="Calibri",
+                        size=10,
+                        bold=True,
+                        color=("052E16" if tier_key == "T2_HIT" else "166534") if user_bought_flag else ("334155" if tier_key == "T2_HIT" else "64748B"),
+                    )
+                elif is_status_col:
+                    cell.font = status_colors.get(audit_status, Font(name="Calibri", size=10, bold=True, color="0F172A"))
+                elif is_pct_col:
+                    if not pct_active:
+                        cell.font = style_cfg["font"]
+                    else:
+                        pos_clr = "052E16" if tier_key == "T2_HIT" else "166534"
+                        cell.font = Font(name="Calibri", size=10, bold=pct_bold, color=pos_clr if pct_val >= 0 else "991B1B")
+                else:
+                    cell.font = style_cfg["font"]
+
+            # Row Status Color Legend Box below KPI grid on Sheet 1
+            legend_hdr_row = 21
+            ws_summary.row_dimensions[legend_hdr_row].height = 22
+            ws_summary.merge_cells(start_row=legend_hdr_row, start_column=1, end_row=legend_hdr_row, end_column=9)
+            leg_title = ws_summary.cell(row=legend_hdr_row, column=1, value="5-COLOR TRADE MILESTONE HIGHLIGHT LEGEND (SHEETS 2, 3 & 5)")
+            leg_title.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            leg_title.fill = navy_fill
+            leg_title.alignment = Alignment(horizontal="left", vertical="center")
+            for lc in range(1, 10):
+                ws_summary.cell(row=legend_hdr_row, column=lc).fill = navy_fill
+                ws_summary.cell(row=legend_hdr_row, column=lc).border = thin_border
+
+            legend_items = [
+                ("NONE", "WHITE — No Target Hit Yet", "Initial open trade or exited on Day 11 without touching T1, T2, T3, or initial Stop Loss."),
+                ("T1_HIT", "FAINT GREEN — Target 1 (T1) Hit", "Crossed T1 (single target win, break-even/profit ratchet locked, or stopped in profit above T1)."),
+                ("T2_HIT", "MEDIUM GREEN — Target 2 (T2) Hit", "Hit T2 target or moved above T2 while trailing Stop Loss toward Target 3."),
+                ("T3_HIT", "DARK GREEN — Target 3 (T3) Hit", "Successfully hit Extended Breakout Target 3 (maximum coupled ratchet target)."),
+                ("SL_HIT", "RED — Stop Loss Hit (T1 Tranche)", "Initial T1 tranche hit Stop Loss and exited at a loss."),
+            ]
+            for l_offset, (t_key, swatch_lbl, desc_txt) in enumerate(legend_items, 1):
+                lr = legend_hdr_row + l_offset
+                ws_summary.row_dimensions[lr].height = 20
+                st_cfg = row_tier_styles[t_key]
+                ws_summary.merge_cells(start_row=lr, start_column=1, end_row=lr, end_column=3)
+                ws_summary.merge_cells(start_row=lr, start_column=4, end_row=lr, end_column=9)
+                sw_cell = ws_summary.cell(row=lr, column=1, value=swatch_lbl)
+                sw_cell.fill = st_cfg["fill"]
+                sw_cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF" if st_cfg["is_dark"] else "0F172A")
+                sw_cell.alignment = Alignment(horizontal="center", vertical="center")
+                d_cell = ws_summary.cell(row=lr, column=4, value=desc_txt)
+                d_cell.fill = white_row_fill
+                d_cell.font = Font(name="Calibri", size=10, color="334155")
+                d_cell.alignment = Alignment(horizontal="left", vertical="center")
+                for lc in range(1, 10):
+                    ws_summary.cell(row=lr, column=lc).border = data_border
+
+            for col_i in range(1, 10):
+                ws_summary.column_dimensions[get_column_letter(col_i)].width = 16
+
             # ─── SHEET 2: 11-DAY PRICE TRACKING LEDGER ────────────────────────────
             ws_ledger = wb.create_sheet(title="11-Day Price Tracking")
             ws_ledger.views.sheetView[0].showGridLines = True
+            # Freeze Row 1 (Day 1..11 & metric headings) + Cols A:B (Rec # & Symbol) while scrolling
+            ws_ledger.freeze_panes = "C2"
+            ws_ledger.print_title_rows = "1:1"
+            ws_ledger.print_title_cols = "A:B"
 
             headers = [
                 "Rec #",
@@ -1874,7 +2073,7 @@ class SwingAuditService:
                 "Holding Days"
             ]
 
-            ws_ledger.row_dimensions[1].height = 28
+            ws_ledger.row_dimensions[1].height = 30
             th_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
             th_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
 
@@ -1885,40 +2084,19 @@ class SwingAuditService:
                 cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
                 cell.border = thin_border
 
-            # Row color fills
-            green_row_fill = PatternFill(start_color="F0FDF4", end_color="F0FDF4", fill_type="solid")  # Emerald 50
-            red_row_fill = PatternFill(start_color="FEF2F2", end_color="FEF2F2", fill_type="solid")    # Rose 50
-            blue_row_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")   # Slate 50
+            ws_ledger.auto_filter.ref = f"A1:AF{max(1, len(audits) + 1)}"
 
-            status_colors = {
-                "TARGET_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="166534"),
-                "TARGET_1_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="166534"),
-                "TARGET_2_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="047857"),
-                "TARGET_3_ACHIEVED": Font(name="Calibri", size=10, bold=True, color="047857"),
-                "STOPPED_IN_PROFIT": Font(name="Calibri", size=10, bold=True, color="0D9488"),
-                "STOPLOSS_HIT": Font(name="Calibri", size=10, bold=True, color="991B1B"),
-                "DAY_11_EXIT": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
-                "IN_PROGRESS": Font(name="Calibri", size=10, bold=True, color="854D0E"),
-                "CLOSED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
-                "EXITED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
-                "COMPLETED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
-                "MANUAL_EXIT": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
-                "SQUARED_OFF": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
-            }
+            # Legacy alias names kept clean for Sheet 5 summary rollups
+            green_row_fill = t1_faint_green_fill
+            red_row_fill = sl_red_fill
+            blue_row_fill = white_row_fill
 
             for r_idx, audit in enumerate(audits, 2):
                 ws_ledger.row_dimensions[r_idx].height = 20
 
                 # Map daily prices by day_number from pre-fetched dictionary (zero lazy loads)
                 dp_map = dp_by_audit.get(audit.id, {})
-
-                # Choose row fill based on status
-                if audit.status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or (float(audit.profit_loss_pct or 0.0) > 0 and audit.status != "IN_PROGRESS"):
-                    r_fill = green_row_fill
-                elif audit.status == "STOPLOSS_HIT" or (float(audit.profit_loss_pct or 0.0) < 0 and audit.status != "IN_PROGRESS"):
-                    r_fill = red_row_fill
-                else:
-                    r_fill = blue_row_fill
+                row_tier = classify_audit_row_visual_tier(audit, dp_map)
 
                 holding_days = f"{audit.exit_day_number} Days" if audit.exit_day_number else f"{len(dp_map)} Days (Active)"
 
@@ -1978,21 +2156,26 @@ class SwingAuditService:
 
                 for c_idx, val in enumerate(row_data, 1):
                     cell = ws_ledger.cell(row=r_idx, column=c_idx, value=val)
-                    cell.fill = r_fill
-                    cell.border = thin_border
                     cell.alignment = Alignment(vertical="center", horizontal="center" if c_idx in (1, 5, 7, 11, 26, 27, 28, 32) else "right" if c_idx in (6, 8, 9, 10, 23, 29, 30, 31) else "left")
+                    _apply_tier_text_fonts(
+                        cell,
+                        tier_key=row_tier,
+                        audit_status=str(audit.status or ""),
+                        is_user_bought_col=(c_idx == 7),
+                        user_bought_flag=bool(audit.user_bought),
+                        is_status_col=(c_idx == 27),
+                        is_pct_col=(c_idx == 30),
+                        pct_val=a_pnl_pct,
+                        pct_active=(audit.status != "IN_PROGRESS"),
+                        pct_bold=True,
+                    )
 
-                    # Highlight user bought status
-                    if c_idx == 7:
-                        cell.font = Font(name="Calibri", size=10, bold=True, color="166534" if audit.user_bought else "64748B")
-                    elif c_idx == 8 and audit.user_buy_price is not None:
+                    if c_idx == 8 and audit.user_buy_price is not None:
                         cell.number_format = '₹#,##0.00'
-                    elif c_idx == 23:
+                    elif c_idx in (6, 9, 10, 23):
                         cell.number_format = '₹#,##0.00'
-                    elif c_idx == 27: # Audit Status
-                        cell.font = status_colors.get(audit.status, Font(name="Calibri", size=10, bold=True))
-                    elif c_idx == 30: # Gain/Loss %
-                        cell.font = Font(name="Calibri", size=10, bold=True, color="166534" if a_pnl_pct >= 0 else "991B1B")
+                    elif c_idx == 29 and isinstance(val, (int, float)):
+                        cell.number_format = '₹#,##0.00'
                     elif c_idx == 31: # Realized PnL ₹
                         cell.number_format = '₹#,##0.00;[Red]-₹#,##0.00'
 
@@ -2042,6 +2225,9 @@ class SwingAuditService:
             # ─── SHEET 3: CLOSED & BOOKED TRADES JOURNAL ──────────────────────────
             ws_closed = wb.create_sheet(title="Booked Trades")
             ws_closed.views.sheetView[0].showGridLines = True
+            ws_closed.freeze_panes = "C2"
+            ws_closed.print_title_rows = "1:1"
+            ws_closed.row_dimensions[1].height = 28
 
             closed_headers = ["Trade #", "Symbol", "Company", "Sector", "Entry Date", "Rec Price (₹)", "User Bought", "Buy Price (₹)", "Exit Date", "Exit (₹)", "Holding Days", "Outcome", "Gain / Loss %", "Realized P&L (₹)"]
             for c_idx, h in enumerate(closed_headers, 1):
@@ -2060,11 +2246,14 @@ class SwingAuditService:
                     str(getattr(a, "symbol", "") or "")
                 )
             )
+            ws_closed.auto_filter.ref = f"A1:N{max(1, len(closed_audits) + 1)}"
+
             for r_i, c_trade in enumerate(closed_audits, 2):
+                ws_closed.row_dimensions[r_i].height = 20
                 c_pnl_pct = float(c_trade.profit_loss_pct or 0.0)
                 c_pnl_rs = float(c_trade.realized_pnl_rupees or 0.0)
-                is_win = c_pnl_pct >= 0
-                row_f = green_row_fill if is_win else red_row_fill
+                c_dp_map = dp_by_audit.get(c_trade.id, {})
+                c_tier = classify_audit_row_visual_tier(c_trade, c_dp_map)
 
                 c_rec_dt_str = c_trade.recommendation_date.strftime("%d-%m-%Y") if hasattr(c_trade.recommendation_date, 'strftime') else str(c_trade.recommendation_date)
                 c_exit_dt_str = c_trade.exit_date.strftime("%d-%m-%Y") if (c_trade.exit_date and hasattr(c_trade.exit_date, 'strftime')) else (str(c_trade.exit_date) if c_trade.exit_date else "—")
@@ -2088,12 +2277,20 @@ class SwingAuditService:
                 ]
                 for c_i, v in enumerate(c_vals, 1):
                     cell = ws_closed.cell(row=r_i, column=c_i, value=v)
-                    cell.fill = row_f
-                    cell.border = thin_border
                     cell.alignment = Alignment(vertical="center", horizontal="center" if c_i in (1, 5, 7, 9, 11, 12) else "right" if c_i in (6, 8, 10, 13, 14) else "left")
-                    if c_i == 7:
-                        cell.font = Font(name="Calibri", size=10, bold=True, color="166534" if c_trade.user_bought else "64748B")
-                    elif c_i in (6, 8, 10):
+                    _apply_tier_text_fonts(
+                        cell,
+                        tier_key=c_tier,
+                        audit_status=str(c_trade.status or ""),
+                        is_user_bought_col=(c_i == 7),
+                        user_bought_flag=bool(c_trade.user_bought),
+                        is_status_col=(c_i == 12),
+                        is_pct_col=(c_i == 13),
+                        pct_val=c_pnl_pct,
+                        pct_active=True,
+                        pct_bold=True,
+                    )
+                    if c_i in (6, 8, 10):
                         if isinstance(v, (int, float)):
                             cell.number_format = '₹#,##0.00'
                     elif c_i == 14:
@@ -2107,6 +2304,8 @@ class SwingAuditService:
             # ─── SHEET 4: CORPORATE ACTIONS & SPLITS CONTINUITY LEDGER ────────────
             ws_ca = wb.create_sheet(title="Corporate Actions & Splits")
             ws_ca.views.sheetView[0].showGridLines = True
+            ws_ca.freeze_panes = "A2"
+            ws_ca.print_title_rows = "1:1"
             ca_headers = [
                 "Symbol",
                 "Company Name",
@@ -2118,7 +2317,7 @@ class SwingAuditService:
                 "Adjusted Entry (₹)",
                 "Notes / Impact",
             ]
-            ws_ca.row_dimensions[1].height = 24
+            ws_ca.row_dimensions[1].height = 26
             for col_i, h_txt in enumerate(ca_headers, 1):
                 c = ws_ca.cell(row=1, column=col_i, value=h_txt)
                 c.font = th_font
@@ -2157,8 +2356,8 @@ class SwingAuditService:
                     ]
                     for col_i, val in enumerate(ca_vals, 1):
                         c = ws_ca.cell(row=ca_row_idx, column=col_i, value=val)
-                        c.fill = blue_row_fill
-                        c.border = thin_border
+                        c.fill = white_row_fill
+                        c.border = data_border
                         if col_i in (7, 8) and isinstance(val, (int, float)):
                             c.number_format = "₹#,##0.00"
                     ca_row_idx += 1
@@ -2174,6 +2373,7 @@ class SwingAuditService:
             # ─── SHEET 5: CATEGORY-WISE PERFORMANCE & GROUPED STOCK LIST ─────────
             ws_cat = wb.create_sheet(title="Category Wise Performance")
             ws_cat.views.sheetView[0].showGridLines = True
+            ws_cat.freeze_panes = "A4"
 
             ws_cat.merge_cells("A1:M2")
             cat_title = ws_cat["A1"]
@@ -2279,7 +2479,7 @@ class SwingAuditService:
                 for col_i, val in enumerate(vals, 1):
                     cell = ws_cat.cell(row=cat_row, column=col_i, value=val)
                     cell.fill = row_f
-                    cell.border = thin_border
+                    cell.border = data_border
                     cell.alignment = Alignment(vertical="center", horizontal="left" if col_i == 1 else "center" if col_i in (2, 3, 4, 5, 6, 7, 8, 9, 12) else "right")
                     if col_i == 1:
                         cell.font = Font(name="Calibri", size=10, bold=True)
@@ -2385,7 +2585,7 @@ class SwingAuditService:
 
                     rec_s = aud.recommendation_date.strftime("%d-%m-%Y") if hasattr(aud.recommendation_date, "strftime") else str(aud.recommendation_date)
                     hold_s = f"{aud.exit_day_number} Days" if aud.exit_day_number else f"{len(dp_map)} Days (Active)"
-                    r_f = green_row_fill if (not is_open_trade and disp_pct > 0) or (is_open_trade and disp_pct > 0) else (red_row_fill if (not is_open_trade and disp_pct < 0) else blue_row_fill)
+                    aud_tier = classify_audit_row_visual_tier(aud, dp_map)
 
                     s_vals = [
                         f"SW-{c_cycle_number:02d}-{rec_seq:03d}",
@@ -2404,17 +2604,23 @@ class SwingAuditService:
                     ]
                     for col_i, val in enumerate(s_vals, 1):
                         sc = ws_cat.cell(row=cat_row, column=col_i, value=val)
-                        sc.fill = r_f
-                        sc.border = thin_border
                         sc.alignment = Alignment(vertical="center", horizontal="center" if col_i in (1, 4, 6, 10, 11, 13) else "right" if col_i in (5, 7, 8, 9, 12) else "left")
+                        _apply_tier_text_fonts(
+                            sc,
+                            tier_key=aud_tier,
+                            audit_status=str(aud.status or ""),
+                            is_user_bought_col=(col_i == 6),
+                            user_bought_flag=bool(aud.user_bought),
+                            is_status_col=(col_i == 10),
+                            is_pct_col=(col_i == 11),
+                            pct_val=disp_pct,
+                            pct_active=(ref_price != "—"),
+                            pct_bold=(not is_open_trade),
+                        )
                         if col_i in (5, 7, 8, 9) and isinstance(val, (int, float)):
                             sc.number_format = "₹#,##0.00"
                         elif col_i == 12:
                             sc.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
-                        elif col_i == 10:
-                            sc.font = status_colors.get(aud.status, Font(name="Calibri", size=10, bold=True))
-                        elif col_i == 11:
-                            sc.font = Font(name="Calibri", size=10, bold=not is_open_trade, color="166534" if disp_pct >= 0 else "991B1B")
                     cat_row += 1
 
                 # Category Subtotal Row

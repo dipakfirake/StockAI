@@ -9,7 +9,13 @@ from pathlib import Path
 import openpyxl
 
 from backend.models.swing_audit import SwingTradeAuditCycle, SwingTradeAudit, SwingTradeAuditPrice
-from backend.services.swing_audit_service import SwingAuditService, add_trading_days, get_audit_dir, swing_audit_service
+from backend.services.swing_audit_service import (
+    SwingAuditService,
+    add_trading_days,
+    classify_audit_row_visual_tier,
+    get_audit_dir,
+    swing_audit_service,
+)
 
 
 @pytest.fixture
@@ -903,3 +909,134 @@ async def test_anti_duplication_active_trade(mock_db):
     # Must return the existing active record without inserting a new one
     assert result.id == existing_active.id
     mock_db.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_excel_five_color_tiers_and_freeze_panes(mock_db, tmp_path):
+    """
+    Verifies all 5 Excel row milestone colors (White / Faint Green / Medium Green / Dark Green / Red),
+    readable white font on Dark Green T3 rows, frozen header + symbol panes, AutoFilter, and Sheet 1 legend.
+    """
+    import uuid
+    today = date.today()
+    cycle = SwingTradeAuditCycle(
+        id=uuid.uuid4(),
+        cycle_number=7,
+        from_date=today,
+        to_date=add_trading_days(today, 11),
+        status="ACTIVE",
+        total_trades=7,
+        win_trades=3,
+        loss_trades=1,
+        win_rate=Decimal("75.00"),
+        total_gain_loss_pct=Decimal("4.20"),
+        total_pnl_rupees=Decimal("18500.00"),
+    )
+
+    def _mk_trade(symbol, status, ratchet, buy, t1, t2, t3, sl, pnl_pct=0.0, pnl_rs=0.0, highest=0.0, t2_active=False):
+        a = SwingTradeAudit(
+            id=uuid.uuid4(),
+            cycle_id=cycle.id,
+            symbol=symbol,
+            company_name=symbol.replace(".NS", ""),
+            sector="Nifty 50 (Benchmark)",
+            recommendation_date=today,
+            buy_price=Decimal(str(buy)),
+            target_price=Decimal(str(t2)),
+            stop_loss=Decimal(str(sl)),
+            target_1=Decimal(str(t1)),
+            target_2=Decimal(str(t2)),
+            target_3=Decimal(str(t3)),
+            reward_to_risk=Decimal("2.00"),
+            status=status,
+            ratchet_stage=ratchet,
+            tranche_2_active=t2_active,
+            highest_price_recorded=Decimal(str(highest)),
+            profit_loss_pct=Decimal(str(pnl_pct)),
+            realized_pnl_rupees=Decimal(str(pnl_rs)),
+            exit_date=today if status != "IN_PROGRESS" else None,
+            exit_price=Decimal(str(buy * (1 + pnl_pct / 100.0))) if status != "IN_PROGRESS" else None,
+            exit_day_number=3 if status != "IN_PROGRESS" else None,
+            allocated_capital=Decimal("100000.00"),
+        )
+        a.daily_prices = []
+        return a
+
+    # 1. NONE -> White (open trade before T1)
+    tr_none = _mk_trade("AAOPEN.NS", "IN_PROGRESS", "INITIAL", 100.0, 106.0, 112.0, 116.0, 96.0, highest=102.0)
+    # 2. T1_HIT open -> Faint Green (reached T1, BREAKEVEN_LOCKED)
+    tr_t1_open = _mk_trade("BBT1OPEN.NS", "IN_PROGRESS", "BREAKEVEN_LOCKED", 100.0, 106.0, 112.0, 116.0, 96.0, highest=108.0, t2_active=True)
+    # 3. T1_HIT closed via ratchet stop -> Faint Green
+    tr_t1_lock = _mk_trade("CCT1LOCK.NS", "STOPPED_IN_PROFIT", "STOPPED_IN_PROFIT", 100.0, 106.0, 112.0, 116.0, 96.0, pnl_pct=2.0, pnl_rs=2000.0, highest=109.0, t2_active=True)
+    # 4. T2_HIT closed -> Medium/Darker Green
+    tr_t2_hit = _mk_trade("DDT2HIT.NS", "TARGET_2_ACHIEVED", "TARGET_2_ACHIEVED", 100.0, 106.0, 112.0, 116.0, 96.0, pnl_pct=9.0, pnl_rs=9000.0, highest=112.5, t2_active=True)
+    # 5. T2_HIT open running to T3 -> Medium/Darker Green
+    tr_t2_open = _mk_trade("EET2RUN.NS", "IN_PROGRESS", "T3_RATCHET_ACTIVE", 100.0, 106.0, 112.0, 116.0, 96.0, highest=113.0, t2_active=True)
+    # 6. T3_HIT -> Dark Green with white font
+    tr_t3_hit = _mk_trade("FFT3WIN.NS", "TARGET_3_ACHIEVED", "TARGET_3_ACHIEVED", 100.0, 106.0, 112.0, 116.0, 96.0, pnl_pct=13.0, pnl_rs=13000.0, highest=117.0, t2_active=True)
+    # 7. SL_HIT (initial T1 tranche exited at SL) -> Red
+    tr_sl_hit = _mk_trade("GGSLOSS.NS", "STOPLOSS_HIT", "STOPLOSS_HIT", 100.0, 106.0, 112.0, 116.0, 96.0, pnl_pct=-4.0, pnl_rs=-4000.0, highest=101.0, t2_active=False)
+
+    assert classify_audit_row_visual_tier(tr_none) == "NONE"
+    assert classify_audit_row_visual_tier(tr_t1_open) == "T1_HIT"
+    assert classify_audit_row_visual_tier(tr_t1_lock) == "T1_HIT"
+    assert classify_audit_row_visual_tier(tr_t2_hit) == "T2_HIT"
+    assert classify_audit_row_visual_tier(tr_t2_open) == "T2_HIT"
+    assert classify_audit_row_visual_tier(tr_t3_hit) == "T3_HIT"
+    assert classify_audit_row_visual_tier(tr_sl_hit) == "SL_HIT"
+
+    cycle.audits = [tr_none, tr_t1_open, tr_t1_lock, tr_t2_hit, tr_t2_open, tr_t3_hit, tr_sl_hit]
+    mock_exec = MagicMock()
+    mock_exec.scalars.return_value.first.return_value = cycle
+    mock_db.execute.return_value = mock_exec
+
+    with patch("backend.services.swing_audit_service.get_audit_dir", return_value=tmp_path):
+        out_path = await SwingAuditService.generate_excel_workbook(mock_db, cycle.id)
+
+    assert out_path is not None and out_path.exists()
+    wb = openpyxl.load_workbook(out_path)
+
+    ws_ledger = wb["11-Day Price Tracking"]
+    assert ws_ledger.freeze_panes == "C2"
+    assert ws_ledger.auto_filter.ref == "A1:AF8"
+    assert wb["Booked Trades"].freeze_panes == "C2"
+    assert wb["Booked Trades"].auto_filter.ref == "A1:N5"
+    assert wb["Corporate Actions & Splits"].freeze_panes == "A2"
+    assert wb["Category Wise Performance"].freeze_panes == "A4"
+
+    # Build symbol -> fill RGB map on Sheet 2
+    sym_to_fill = {}
+    sym_to_font_color = {}
+    for r in range(2, 9):
+        sym = ws_ledger.cell(row=r, column=2).value
+        sym_to_fill[sym] = (ws_ledger.cell(row=r, column=2).fill.start_color.rgb or "")[-6:]
+        sym_to_font_color[sym] = (ws_ledger.cell(row=r, column=2).font.color.rgb or "")[-6:]
+
+    assert sym_to_fill["AAOPEN"] == "FFFFFF"    # White (nothing hit)
+    assert sym_to_fill["BBT1OPEN"] == "DCFCE7"  # Faint Green (T1 hit)
+    assert sym_to_fill["CCT1LOCK"] == "DCFCE7"  # Faint Green (T1 hit + profit stop)
+    assert sym_to_fill["DDT2HIT"] == "86EFAC"   # Darker/Medium Green (T2 hit)
+    assert sym_to_fill["EET2RUN"] == "86EFAC"   # Darker/Medium Green (above T2 toward T3)
+    assert sym_to_fill["FFT3WIN"] == "15803D"   # Dark Green (T3 hit)
+    assert sym_to_font_color["FFT3WIN"] == "FFFFFF"  # Crisp white text on Dark Green
+    assert sym_to_fill["GGSLOSS"] == "FEE2E2"   # Red (T1 tranche initial SL hit)
+
+    # Verify Sheet 3 Booked Trades also reflects T1 / T2 / T3 / SL 5-color tiers
+    ws_closed = wb["Booked Trades"]
+    closed_fills = {
+        ws_closed.cell(row=r, column=2).value: (ws_closed.cell(row=r, column=2).fill.start_color.rgb or "")[-6:]
+        for r in range(2, 6)
+    }
+    assert closed_fills["CCT1LOCK"] == "DCFCE7"
+    assert closed_fills["DDT2HIT"] == "86EFAC"
+    assert closed_fills["FFT3WIN"] == "15803D"
+    assert closed_fills["GGSLOSS"] == "FEE2E2"
+
+    # Verify Sheet 1 includes 5-Color Milestone Legend
+    ws_sum = wb["Audit Scorecard"]
+    sum_texts = [str(ws_sum.cell(row=r, column=c).value or "") for r in range(21, 27) for c in range(1, 10)]
+    assert any("WHITE" in t for t in sum_texts)
+    assert any("FAINT GREEN" in t for t in sum_texts)
+    assert any("MEDIUM GREEN" in t for t in sum_texts)
+    assert any("DARK GREEN" in t for t in sum_texts)
+    assert any("RED" in t for t in sum_texts)

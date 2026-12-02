@@ -6486,3 +6486,28 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - **`pytest` (10 suites, `53` tests):** **53 passed, 0 failed, 0 warnings in `124.84s`**.
 - **Next Safe Step:**
   - User commits all 15 modified files locally, pushes `git push origin main`, rebuilds/restarts Oracle Cloud containers, and clears `screener*`, `stock:insight*`, and `alerts:radar*` Redis keys.
+
+---
+
+### Session Entry 131
+- **Timestamp:** 2026-12-02 16:21 IST
+- **User Prompt:** `"can you update in system excel sheet module that in excel sheet 5 colours means nothingtarget hit wantys to white colour as like now and if hits t1 then faint green , ang if hits target2 then some darker green and if hits t3 succesfully then dark green color want to be seen and also for stoploss hit of T1 tranche only and exitted wants to red colour . and also one thing heading like that day1,day2,and all means line 1 wants always on top if i scroll down still it will be on top as we can see that prices of that days after scrolling also ... or if you have suggestions better than this go for them"`
+- **Changes Implemented ([backend/services/swing_audit_service.py](file:///d:/Stock%20Prediction%20System/backend/services/swing_audit_service.py), [backend/tests/test_swing_audit.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_swing_audit.py)):**
+  1. **5-Tier Progressive Excel Milestone Colors (`classify_audit_row_visual_tier` + `_apply_tier_text_fonts`):**
+     - **White (`#FFFFFF`):** `NONE` — no target (`T1`/`T2`/`T3`) hit and not exited at Stop Loss.
+     - **Faint Green (`#DCFCE7`):** `T1_HIT` — Target 1 achieved, `BREAKEVEN_LOCKED`/`T2_RATCHET_ACTIVE`, or `STOPPED_IN_PROFIT` above T1.
+     - **Medium / Darker Green (`#86EFAC`):** `T2_HIT` — Target 2 achieved or `T3_RATCHET_ACTIVE` / trailing above `T2` toward `T3`.
+     - **Dark Green (`#15803D`, bold white `#FFFFFF` text):** `T3_HIT` — Target 3 achieved successfully.
+     - **Red (`#FEE2E2`):** `SL_HIT` — initial T1 tranche breached Stop Loss and exited at loss (`STOPLOSS_HIT`).
+     - Applied uniformly across Sheet 2 (`11-Day Price Tracking`), Sheet 3 (`Booked Trades`), and Sheet 5 (`Category Wise Performance` grouped stock list), plus added a matching 5-Color Milestone Legend box on Sheet 1 (`Audit Scorecard`, rows `21–26`).
+  2. **Sticky Scroll Headings, Frozen Symbol Column & AutoFilter:**
+     - Enabled `freeze_panes = "C2"` on Sheet 2 (`11-Day Price Tracking`) and Sheet 3 (`Booked Trades`) so Row 1 (`Day 1 Price`..`Day 11 Price`, etc.) stays pinned vertically while `Rec #` + `Symbol` (`A:B`) stay pinned horizontally; enabled `freeze_panes = "A2"` on Sheet 4 and `"A4"` on Sheet 5.
+     - Enabled Excel AutoFilter on Sheet 2 (`A1:AF...`, excluding bottom `TOTAL` bar) and Sheet 3 (`A1:N...`), plus `print_title_rows`/`print_title_cols` and cleaner `#CBD5E1` cell gridlines.
+  3. **Automated Tests:** Added `test_excel_five_color_tiers_and_freeze_panes` in `test_swing_audit.py`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest` (`test_swing_audit.py` `[18]`, `test_swing_audit_coupled_ratchet.py` `[5]`, `test_high_profit_funnel_and_corp_actions.py` `[7]`): **30 passed, 0 failed in `87.08s`**.
+- **Running Services/State:**
+  - `swing_audit_service.py`, `test_swing_audit.py`, `docs/AI_HANDOFF.md`, and `docs/SESSION_INTERACTION_AUDIT.md` updated locally; awaiting manual user `git commit` + `git push origin main` + Oracle Cloud container rebuild/restart.
+- **Next Safe Step:**
+  - User runs the copy-pasteable `git` commit/push commands locally, pulls & rebuilds/restarts `backend` / `celery_worker` / `celery_beat` on Oracle Cloud, and clicks `Sync Prices` / `Export Excel` to inspect the updated `.xlsx` workbook.
