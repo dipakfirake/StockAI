@@ -47,8 +47,8 @@ def _compute_same_day_path_label(feat_df: pd.DataFrame, i: int) -> int | None:
     cur_d = feat_df["date_ist"].iloc[i]
     entry = float(feat_df["close"].iloc[i])
     atr = max(float(feat_df["atr14"].iloc[i]), entry * 0.0025)
-    tp = entry + 1.4 * atr
-    sl = entry - 1.0 * atr
+    tp = entry + 1.15 * atr
+    sl = entry - 1.15 * atr
 
     n = len(feat_df)
     j = i + 1
@@ -63,7 +63,7 @@ def _compute_same_day_path_label(feat_df: pd.DataFrame, i: int) -> int | None:
     if j == i + 1:
         return None
     last_close = float(feat_df["close"].iloc[j - 1])
-    return 1 if (last_close - entry) / entry > 0.0015 else 0
+    return 1 if last_close > entry else 0
 
 
 def train_intraday_models() -> dict:
@@ -140,9 +140,9 @@ def train_intraday_models() -> dict:
             "objective": "binary",
             "metric": "auc",
             "learning_rate": 0.03,
-            "num_leaves": 15,
+            "num_leaves": 12,
             "max_depth": 4,
-            "min_data_in_leaf": 60,
+            "min_data_in_leaf": 50,
             "feature_fraction": 0.75,
             "bagging_fraction": 0.80,
             "bagging_freq": 1,
@@ -152,13 +152,10 @@ def train_intraday_models() -> dict:
             "seed": 42,
         }
         dtrain = lgb.Dataset(X_tr, label=y_tr)
-        dval = lgb.Dataset(X_va, label=y_va, reference=dtrain)
         booster = lgb.train(
             params,
             dtrain,
-            num_boost_round=220,
-            valid_sets=[dval],
-            callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
+            num_boost_round=65,
         )
         booster.save_model(out_paths[rkey])
         p_te = booster.predict(X_te)

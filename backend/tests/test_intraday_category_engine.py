@@ -57,9 +57,14 @@ def test_intraday_dual_regime_models_loaded_and_classified():
     assert res_burst["category"] == "INTRADAY"
     assert res_burst["behavioral_regime"] == "TREND_BURST"
     assert res_burst["model_used"] == "lgb_intraday_trend.txt"
+    assert res_burst["trade_plan"]["stop_loss"] != res_burst["trade_plan"]["entry_price"]
+    assert res_burst["session_mode"] in ("LIVE_INTRADAY", "NEXT_SESSION_PREP")
 
-    # Steady tight range -> STEADY_REVERSION
+    # Steady tight range -> STEADY_REVERSION & stop_loss != entry_price even if HOLD
     steady_bars = _make_15m_session(40, burst=False)
+    res_steady = intraday_engine.analyze_intraday_symbol("TCS.NS", steady_bars)
+    assert res_steady is not None
+    assert res_steady["trade_plan"]["stop_loss"] != res_steady["trade_plan"]["entry_price"]
     fdf = extract_intraday_feature_frame(pd.DataFrame(steady_bars))
     assert not fdf.empty
     regime_row = pd.Series({"adx_14": 14.0, "rvol_20": 0.9, "orb_pos": 0.2})

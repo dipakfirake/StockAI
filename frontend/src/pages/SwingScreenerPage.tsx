@@ -638,40 +638,49 @@ export default function SwingScreenerPage() {
               </button>
             </div>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 310px), 1fr))', gap: 14 }}>
-              {categoryPayload.items.map((item: any) => {
-                const act = item.verdict || item.action || 'HOLD'
-                const isBull = act === 'BUY' || act === 'CALL_CE'
-                const isBear = act === 'SELL' || act === 'PUT_PE'
-                const accent = isBull ? 'var(--color-bullish)' : isBear ? 'var(--color-bearish)' : 'var(--color-neutral)'
-                return (
-                  <div key={item.symbol} className="card" style={{ borderTop: `3px solid ${accent}`, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div className="mono" style={{ fontSize: 15, fontWeight: 700 }}>{String(item.symbol).replace('.NS', '')}</div>
-                        <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
-                          {item.behavioral_regime || item.sub_category} · {item.model_used || (item.models_used || [])[0]}
+            <>
+              {activeCategory === 'INTRADAY' && categoryPayload.session_mode === 'NEXT_SESSION_PREP' && (
+                <div className="card" style={{ marginBottom: 12, padding: '9px 14px', borderLeft: '3px solid var(--color-accent-blue)', fontSize: 12.5, color: 'var(--color-text-secondary)' }}>
+                  Market closed — setups below are prepared from latest closing 15m structure for tomorrow&apos;s session (09:30–14:15 IST).
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 310px), 1fr))', gap: 14 }}>
+                {categoryPayload.items.map((item: any) => {
+                  const act = item.verdict || item.action || 'HOLD'
+                  const isBull = act === 'BUY' || act === 'CALL_CE'
+                  const isBear = act === 'SELL' || act === 'PUT_PE'
+                  const accent = isBull ? 'var(--color-bullish)' : isBear ? 'var(--color-bearish)' : 'var(--color-neutral)'
+                  return (
+                    <div key={item.symbol} className="card" style={{ borderTop: `3px solid ${accent}`, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="mono" style={{ fontSize: 15, fontWeight: 700 }}>{String(item.symbol).replace('.NS', '')}</div>
+                          <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
+                            {item.behavioral_regime || item.sub_category} · {item.active_model || item.model_used || (item.models_used || [])[0]}
+                          </div>
                         </div>
+                        <span className={`badge ${isBull ? 'badge-buy' : isBear ? 'badge-sell' : 'badge-hold'}`}>{act}</span>
                       </div>
-                      <span className={`badge ${isBull ? 'badge-buy' : isBear ? 'badge-sell' : 'badge-hold'}`}>{act}</span>
-                    </div>
 
-                    {activeCategory === 'INTRADAY' && item.trade_plan && (
-                      <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Entry</div><div>₹{item.trade_plan.entry_price}</div></div>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>T1 / T2</div><div style={{ color: 'var(--color-bullish)' }}>₹{item.trade_plan.target_1} / ₹{item.trade_plan.target_2}</div></div>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Stop</div><div style={{ color: 'var(--color-bearish)' }}>₹{item.trade_plan.stop_loss}</div></div>
-                      </div>
-                    )}
+                      {activeCategory === 'INTRADAY' && item.trade_plan && (
+                        <>
+                          <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
+                            <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Entry</div><div>₹{item.trade_plan.entry_price}</div></div>
+                            <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>T1 / T2</div><div style={{ color: 'var(--color-bullish)' }}>₹{item.trade_plan.target_1} / ₹{item.trade_plan.target_2}</div></div>
+                            <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Stop</div><div style={{ color: 'var(--color-bearish)' }}>₹{item.trade_plan.stop_loss}</div></div>
+                          </div>
+                          {item.watch_note && <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>{item.watch_note}</div>}
+                        </>
+                      )}
 
-                    {activeCategory === 'FUTURES' && item.contract_metrics && item.risk_advisor && (
-                      <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>OI Quadrant</div><div>{item.contract_metrics.oi_quadrant}</div></div>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>CoC / Basis</div><div>{item.contract_metrics.cost_of_carry_annual_pct}%</div></div>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Est. Margin</div><div>₹{Number(item.risk_advisor.estimated_margin_inr || 0).toLocaleString('en-IN')}</div></div>
-                        <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>MTM Reserve</div><div>₹{Number(item.risk_advisor.recommended_mtm_buffer_inr || 0).toLocaleString('en-IN')}</div></div>
-                      </div>
-                    )}
+                      {activeCategory === 'FUTURES' && item.contract_metrics && item.risk_advisor && (
+                        <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
+                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>{item.contract_metrics.oi_change_pct ? 'OI Quadrant' : 'Inst. Flow'}</div><div>{item.contract_metrics.oi_change_pct ? item.contract_metrics.oi_quadrant : (item.contract_metrics.flow_label || item.contract_metrics.oi_quadrant)}</div></div>
+                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>CoC / Basis</div><div>{item.contract_metrics.cost_of_carry_annual_pct}%</div></div>
+                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Est. Margin</div><div>₹{Number(item.risk_advisor.estimated_margin_inr || 0).toLocaleString('en-IN')}</div></div>
+                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>MTM Reserve</div><div>₹{Number(item.risk_advisor.recommended_mtm_buffer_inr || 0).toLocaleString('en-IN')}</div></div>
+                        </div>
+                      )}
 
                     {activeCategory === 'OPTIONS' && item.strategy && (
                       <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
@@ -695,7 +704,8 @@ export default function SwingScreenerPage() {
                   </div>
                 )
               })}
-            </div>
+              </div>
+            </>
           )}
         </div>
       )}

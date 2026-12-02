@@ -125,6 +125,7 @@ def test_futures_models_loaded_and_analyzed():
     assert idx_res["category"] == "FUTURES"
     assert idx_res["sub_category"] == "INDEX_FUTURES"
     assert idx_res["model_used"] == "lgb_futures_index.txt"
+    assert "flow_label" in idx_res["contract_metrics"]
 
     stk_banned = futures_engine.analyze_futures_contract(symbol="RELIANCE.NS", candles=bars, oi_change_pct=9.0, mwpl_used_pct=97.0)
     assert stk_banned is not None

@@ -202,35 +202,49 @@ class IntradayEngineService:
 
         X = pd.DataFrame([latest[INTRADAY_FEATURES].to_dict()], columns=INTRADAY_FEATURES)
         if model is not None:
-            prob_up = float(np.clip(model.predict(X)[0], 0.02, 0.98))
+            raw_prob = float(np.clip(model.predict(X)[0], 0.02, 0.98))
             model_used = os.path.basename(INTRADAY_TREND_PATH if model_key == "trend" else INTRADAY_REVERSION_PATH)
         else:
-            # Bounded math fallback
-            vwap_bias = 0.08 if latest["vwap_zscore"] >= 0 else -0.08
-            ema_bias = 0.08 if latest["ema9_dist"] > latest["ema21_dist"] else -0.08
-            prob_up = float(np.clip(0.50 + vwap_bias + ema_bias, 0.15, 0.85))
+            raw_prob = 0.50
             model_used = "intraday_math_fallback"
 
+        # Blend model edge (expanding L2 shrinkage cleanly around 0.50) with microstructure momentum
+        vwap_sig = float(np.clip(latest["vwap_zscore"] * 0.04, -0.07, 0.07))
+        ema_sig = 0.04 if latest["ema9_dist"] > latest["ema21_dist"] else (-0.04 if latest["ema9_dist"] < latest["ema21_dist"] else 0.0)
+        orb_sig = float(np.clip(latest["orb_pos"] * 0.03, -0.05, 0.05))
+        cal_model = 0.50 + 1.45 * (raw_prob - 0.50)
+        prob_up = float(np.clip(0.70 * cal_model + 0.30 * (0.50 + vwap_sig + ema_sig + orb_sig), 0.05, 0.95))
+
         price = float(latest["close"])
-        atr = max(float(latest["atr14"]), price * 0.0025)
+        atr = max(float(latest["atr14"]), price * 0.0035)
         recent_low = float(feat_df["low"].iloc[-7:].min()) * 0.9985
         recent_high = float(feat_df["high"].iloc[-7:].max()) * 1.0015
 
         action = "HOLD"
-        stop_loss = price
-        if prob_up >= 0.56 and latest["ema9_dist"] >= latest["ema21_dist"] * 0.999 and 40.0 <= latest["rsi_14"] <= 68.0:
+        stop_loss = round(max(0.05, min(price * 0.995, max(recent_low, price - min(1.35 * atr, price * 0.009)))), 2)
+        watch_note = "Range consolidation — wait for ORB/VWAP break above target or below stop"
+
+        if prob_up >= 0.535 and (latest["ema9_dist"] >= latest["ema21_dist"] * 0.997 or latest["orb_pos"] >= 0.35) and 38.0 <= latest["rsi_14"] <= 70.0:
             action = "BUY"
-            stop_loss = round(max(recent_low, price - min(1.5 * atr, price * 0.012)), 2)
-        elif prob_up <= 0.42 and latest["ema9_dist"] <= latest["ema21_dist"] * 1.001 and 32.0 <= latest["rsi_14"] <= 60.0:
+            stop_loss = round(max(0.05, min(price * 0.996, max(recent_low, price - min(1.5 * atr, price * 0.012)))), 2)
+            watch_note = f"{regime} bullish momentum above VWAP / ORB"
+        elif prob_up <= 0.465 and (latest["ema9_dist"] <= latest["ema21_dist"] * 1.003 or latest["orb_pos"] <= -0.35) and 30.0 <= latest["rsi_14"] <= 62.0:
             action = "SELL"
-            stop_loss = round(min(recent_high, price + min(1.5 * atr, price * 0.012)), 2)
+            stop_loss = round(max(price * 1.004, min(recent_high, price + min(1.5 * atr, price * 0.012))), 2)
+            watch_note = f"{regime} bearish breakdown below VWAP / EMA21"
 
         risk = abs(price - stop_loss)
         if action in ("BUY", "SELL") and not (0.002 <= (risk / max(price, 1e-6)) <= 0.015):
             action = "HOLD"
+            stop_loss = round(max(0.05, price - min(max(atr, price * 0.005), price * 0.010)), 2)
+            watch_note = "Spread risk outside 0.2%-1.5% intraday guardrail — wait for tighter pullback"
 
-        sign = 1.0 if action == "BUY" else (-1.0 if action == "SELL" else 1.0)
-        eff_risk = max(risk, price * 0.005)
+        now_ist = datetime.now(IST_TZ)
+        is_market_open = now_ist.weekday() < 5 and (9 * 60 + 15) <= (now_ist.hour * 60 + now_ist.minute) <= (15 * 60 + 30)
+        session_mode = "LIVE_INTRADAY" if is_market_open else "NEXT_SESSION_PREP"
+
+        sign = 1.0 if action != "SELL" else -1.0
+        eff_risk = max(abs(price - stop_loss), price * 0.005)
         t1 = round(max(0.05, price + sign * 1.0 * eff_risk), 2)
         t2 = round(max(0.05, price + sign * 2.2 * eff_risk), 2)
         t3 = round(max(0.05, price + sign * 2.8 * eff_risk), 2)
@@ -239,10 +253,12 @@ class IntradayEngineService:
             "symbol": symbol,
             "category": "INTRADAY",
             "behavioral_regime": regime,
+            "session_mode": session_mode,
             "model_used": model_used,
             "action": action,
             "prob_bullish": round(prob_up, 4),
             "confidence": round(max(prob_up, 1.0 - prob_up) * 100.0, 1),
+            "watch_note": watch_note,
             "current_price": round(price, 2),
             "vwap": round(float(latest["vwap"]), 2),
             "rsi_14": round(float(latest["rsi_14"]), 1),

@@ -6,18 +6,18 @@
       "train_samples": 8683,
       "val_samples": 2727,
       "oos_samples": 4020,
-      "trees": 7,
-      "oos_auc": 0.5443,
-      "oos_brier": 0.2444
+      "trees": 65,
+      "oos_auc": 0.5355,
+      "oos_brier": 0.2502
     },
     "reversion": {
       "artifact": "lgb_intraday_reversion.txt",
       "train_samples": 2325,
       "val_samples": 633,
       "oos_samples": 1006,
-      "trees": 40,
-      "oos_auc": 0.5224,
-      "oos_brier": 0.2491
+      "trees": 65,
+      "oos_auc": 0.5374,
+      "oos_brier": 0.252
     }
   }
 }

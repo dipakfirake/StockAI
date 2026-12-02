@@ -272,21 +272,43 @@ async def scan_intraday_category(
     )[:capped]
 
     async def _eval_one(sym: str):
-        bars = await market_data_service.fetch_candles(sym, "15m", limit=45)
+        bars = await market_data_service.fetch_candles(sym, "15m", limit=70)
         return intraday_engine.analyze_intraday_symbol(sym, bars or [])
 
     raw = await asyncio.gather(*[_eval_one(s) for s in ranked], return_exceptions=True)
     items = [r for r in raw if isinstance(r, dict)]
     items.sort(key=lambda x: (x["action"] != "HOLD", x["confidence"]), reverse=True)
+    session_mode = items[0].get("session_mode", "NEXT_SESSION_PREP") if items else "NEXT_SESSION_PREP"
 
     return {
         "category": "INTRADAY",
+        "session_mode": session_mode,
         "universe_checked": len(universe),
         "scanned": len(ranked),
         "items": items,
         "buy_picks": [x for x in items if x["action"] == "BUY"],
         "sell_picks": [x for x in items if x["action"] == "SELL"],
     }
+
+
+def _days_to_monthly_expiry() -> int:
+    """Compute realistic remaining calendar days (1..30) to last Thursday NSE monthly expiry."""
+    import calendar
+    from datetime import datetime, timedelta, timezone
+
+    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    y, m = now_ist.year, now_ist.month
+    last_day = calendar.monthrange(y, m)[1]
+    dt_end = datetime(y, m, last_day).date()
+    while dt_end.weekday() != 3:  # Thursday
+        dt_end -= timedelta(days=1)
+    if dt_end <= now_ist:
+        nm = m + 1 if m < 12 else 1
+        ny = y if m < 12 else y + 1
+        dt_end = datetime(ny, nm, calendar.monthrange(ny, nm)[1]).date()
+        while dt_end.weekday() != 3:
+            dt_end -= timedelta(days=1)
+    return max(1, min(30, (dt_end - now_ist).days))
 
 
 @router.get("/futures")
@@ -309,6 +331,7 @@ async def scan_futures_category(
     quotes = await market_data_service.fetch_quotes_bulk(universe)
     vix_q = quotes.get("^INDIAVIX") if isinstance(quotes, dict) else None
     vix_val = float((vix_q or {}).get("price") or 15.0)
+    dte = _days_to_monthly_expiry()
 
     picked = sorted(
         universe,
@@ -323,6 +346,7 @@ async def scan_futures_category(
             symbol=sym,
             candles=bars or [],
             spot_price=float(q.get("price") or 0.0) or None,
+            days_to_expiry=dte,
             vix_level=vix_val,
         )
 
@@ -377,7 +401,7 @@ async def scan_options_category(
 
     raw = await asyncio.gather(*[_eval_opt(s) for s in picked], return_exceptions=True)
     items = [r for r in raw if isinstance(r, dict)]
-    items.sort(key=lambda x: (x["verdict"] not in ("NEUTRAL", "NO_TRADE_THETA_SHIELD", "NO_TRADE_FNO_BAN"), x["pop_net_theta_pct"]), reverse=True)
+    items.sort(key=lambda x: (not x["verdict"].startswith("NO_TRADE"), x["verdict"] not in ("NEUTRAL",), x["pop_net_theta_pct"]), reverse=True)
     return {
         "category": "OPTIONS",
         "universe_checked": len(universe),

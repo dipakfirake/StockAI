@@ -80,6 +80,7 @@ def test_options_analysis_defined_risk_and_ban_shield():
     assert res is not None
     assert res["category"] == "OPTIONS"
     assert len(res["models_used"]) == 3
+    assert res["active_model"] in ("lgb_options_ce.txt", "lgb_options_pe.txt", "lgb_options_vol.txt")
     assert 0.0 <= res["pop_net_theta_pct"] <= 100.0
     assert res["strategy"]["estimated_charges_inr"] == 80.0
     assert res["strategy"]["net_max_loss_per_lot_inr"] >= res["strategy"]["max_loss_per_lot"]

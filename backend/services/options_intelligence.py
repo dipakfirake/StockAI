@@ -222,14 +222,16 @@ class OptionsIntelligenceService:
         if fdf is None or fdf.empty:
             return None
 
-        if chain_data is None:
-            chain_data = OptionsChainGenerator.generate_chain(symbol, spot_price, vix_level)
-        if not chain_data or not chain_data.get("chain"):
-            return None
-
         latest = fdf.iloc[-1]
         X = pd.DataFrame([latest[OPTIONS_FEATURES].to_dict()], columns=OPTIONS_FEATURES)
         hv20 = float(latest["hv_20"])
+        is_index = symbol.upper() in ("^NSEI", "^NSEBANK", "^CNXIT", "NIFTY", "BANKNIFTY")
+        effective_iv = float(vix_level) if is_index else max(float(vix_level), min(65.0, hv20 * 1.08))
+
+        if chain_data is None:
+            chain_data = OptionsChainGenerator.generate_chain(symbol, spot_price, effective_iv)
+        if not chain_data or not chain_data.get("chain"):
+            return None
 
         def _pred(k: str, default_val: float) -> float:
             m = self.models.get(k)
@@ -239,19 +241,20 @@ class OptionsIntelligenceService:
 
         ce_fallback = float(np.clip(0.50 + 1.5 * latest["ema9_dist"] + (0.04 if latest["rsi_14"] > 55 else -0.04), 0.15, 0.85))
         pe_fallback = float(np.clip(0.50 - 1.5 * latest["ema9_dist"] + (0.04 if latest["rsi_14"] < 45 else -0.04), 0.15, 0.85))
-        vol_fallback = float(np.clip(0.55 if hv20 > vix_level else 0.38, 0.15, 0.85))
+        vol_fallback = float(np.clip(0.55 if hv20 > effective_iv else 0.38, 0.15, 0.85))
 
         prob_ce = _pred("ce", ce_fallback)
         prob_pe = _pred("pe", pe_fallback)
         prob_vol_exp = _pred("vol", vol_fallback)
 
-        chain_stats = compute_oi_walls_and_ivr(chain_data, hv20=hv20, current_vix=vix_level)
+        chain_stats = compute_oi_walls_and_ivr(chain_data, hv20=hv20, current_vix=effective_iv)
         dte = chain_stats["days_to_expiry"]
         lot_size = chain_stats["lot_size"]
-        sigma = max(0.10, vix_level / 100.0)
+        sigma = max(0.10, effective_iv / 100.0)
 
-        # Sub-category routing: OPTIONS_CALL_CE vs OPTIONS_PUT_PE vs OPTIONS_VOL_REGIME
-        edge_ce = prob_ce - prob_pe
+        # Combine calibrated CE/PE edge with trend momentum + Volatility Regime (`lgb_options_vol`)
+        trend_tilt = float(np.clip(latest["ema9_dist"] * 1.4 + latest["ret_5d"] * 0.4, -0.08, 0.08))
+        raw_edge_ce = (prob_ce - prob_pe) + trend_tilt
         option_bias = "NEUTRAL"
         sub_category = "VOLATILITY_REGIME"
         action = "HOLD"
@@ -259,17 +262,28 @@ class OptionsIntelligenceService:
         if fno_ban_active:
             option_bias = "NO_TRADE_FNO_BAN"
             sub_category = "VOLATILITY_REGIME"
-        elif edge_ce >= 0.05 and prob_ce >= 0.52:
+        elif raw_edge_ce >= 0.035 and (prob_ce + max(0.0, trend_tilt)) >= 0.48:
             option_bias = "CALL_CE"
             sub_category = "CALL_CE"
             action = "BUY"
-        elif -edge_ce >= 0.05 and prob_pe >= 0.52:
+        elif -raw_edge_ce >= 0.035 and (prob_pe + max(0.0, -trend_tilt)) >= 0.48:
             option_bias = "PUT_PE"
             sub_category = "PUT_PE"
             action = "SELL"
+        elif prob_vol_exp >= 0.56 and abs(raw_edge_ce) >= 0.018:
+            # Volatility expansion model favors directional Debit Spreads over short-premium Iron Condors
+            if raw_edge_ce > 0:
+                option_bias = "CALL_CE"
+                sub_category = "CALL_CE"
+                action = "BUY"
+            else:
+                option_bias = "PUT_PE"
+                sub_category = "PUT_PE"
+                action = "SELL"
 
         score = round(max(prob_ce, prob_pe, 0.50) * 100.0, 1)
-        strategy = OptionsChainGenerator.recommend_strategy(chain_data, action, score, vix_level) or {}
+        strategy_vix = max(effective_iv, 19.0) if (prob_vol_exp < 0.46 and option_bias in ("CALL_CE", "PUT_PE")) else min(effective_iv, 16.5) if (prob_vol_exp >= 0.54 and option_bias in ("CALL_CE", "PUT_PE")) else effective_iv
+        strategy = OptionsChainGenerator.recommend_strategy(chain_data, action, score, strategy_vix) or {}
 
         # Compute statutory charges + daily Theta drag + Black-Scholes PoP
         chain_rows = sorted(chain_data["chain"], key=lambda r: r["strike"])
@@ -291,7 +305,6 @@ class OptionsIntelligenceService:
             pop_pct = compute_breakeven_pop_pct(
                 spot=spot_price, breakeven=be_val, sigma=sigma, days_to_expiry=dte, direction="BULLISH"
             )
-            # Adjust for Theta crush when expiry is very near and vol is shrinking
             if dte <= 2 and prob_vol_exp < 0.45:
                 pop_pct = round(max(10.0, pop_pct - 10.0), 1)
         elif option_bias == "PUT_PE":
@@ -301,16 +314,27 @@ class OptionsIntelligenceService:
             if dte <= 2 and prob_vol_exp < 0.45:
                 pop_pct = round(max(10.0, pop_pct - 10.0), 1)
         else:
-            # Neutral Iron Condor benefits when price stays inside short strikes
+            # Neutral Iron Condor PoP computed strictly from ACTUAL short strikes & net credit
+            legs = strategy.get("legs") or []
+            short_ce_leg = next((lg for lg in legs if lg.get("action") == "SELL" and lg.get("type") == "CE"), None)
+            short_pe_leg = next((lg for lg in legs if lg.get("action") == "SELL" and lg.get("type") == "PE"), None)
+            net_credit_unit = float(strategy.get("max_profit_per_lot") or 0.0) / max(1, lot_size)
+            be_low = float(short_pe_leg["strike"]) - net_credit_unit if short_pe_leg else spot_price * 0.985
+            be_high = float(short_ce_leg["strike"]) + net_credit_unit if short_ce_leg else spot_price * 1.015
+
             p_above_lo = compute_breakeven_pop_pct(
-                spot=spot_price, breakeven=spot_price * 0.985, sigma=sigma, days_to_expiry=dte, direction="BULLISH"
+                spot=spot_price, breakeven=be_low, sigma=sigma, days_to_expiry=dte, direction="BULLISH"
             )
             p_below_hi = compute_breakeven_pop_pct(
-                spot=spot_price, breakeven=spot_price * 1.015, sigma=sigma, days_to_expiry=dte, direction="BEARISH"
+                spot=spot_price, breakeven=be_high, sigma=sigma, days_to_expiry=dte, direction="BEARISH"
             )
             pop_pct = round(max(15.0, p_above_lo + p_below_hi - 100.0), 1)
 
-        # Theta-Crush Shield: block low-edge expiry-week directional option buying cleanly
+        max_profit_net = round(max(0.0, float(strategy.get("max_profit_per_lot") or 0.0) - statutory_cost_inr), 2)
+        max_loss_net = round(float(strategy.get("max_loss_per_lot") or 0.0) + statutory_cost_inr, 2)
+        poor_rr = max_profit_net <= 0.0 or (max_loss_net > 0 and (max_profit_net / max_loss_net) < 0.15)
+
+        # Theta-Crush Shield & Low-R:R Guard: reject expiry-week decay traps & ₹1 profit spreads cleanly
         theta_shield_triggered = (
             option_bias in ("CALL_CE", "PUT_PE")
             and pop_pct < 38.0
@@ -322,20 +346,26 @@ class OptionsIntelligenceService:
             verdict = "NO_TRADE_FNO_BAN"
         elif theta_shield_triggered:
             verdict = "NO_TRADE_THETA_SHIELD"
+        elif poor_rr:
+            verdict = "NO_TRADE_LOW_RR"
 
-        max_profit_net = round(max(0.0, float(strategy.get("max_profit_per_lot") or 0.0) - statutory_cost_inr), 2)
-        max_loss_net = round(float(strategy.get("max_loss_per_lot") or 0.0) + statutory_cost_inr, 2)
-
+        active_model = (
+            os.path.basename(OPTIONS_CE_PATH) if sub_category == "CALL_CE"
+            else (os.path.basename(OPTIONS_PE_PATH) if sub_category == "PUT_PE" else os.path.basename(OPTIONS_VOL_PATH))
+        )
         models_loaded = [
             os.path.basename(p)
             for k, p in (("ce", OPTIONS_CE_PATH), ("pe", OPTIONS_PE_PATH), ("vol", OPTIONS_VOL_PATH))
             if k in self.models
         ]
+        if active_model in models_loaded:
+            models_loaded = [active_model] + [m for m in models_loaded if m != active_model]
 
         return {
             "symbol": symbol,
             "category": "OPTIONS",
             "sub_category": sub_category,
+            "active_model": active_model if models_loaded else "options_bs_math_fallback",
             "verdict": verdict,
             "action": "HOLD" if verdict.startswith("NO_TRADE") else action,
             "prob_call_ce": round(prob_ce, 4),
@@ -344,7 +374,7 @@ class OptionsIntelligenceService:
             "pop_net_theta_pct": pop_pct,
             "models_used": models_loaded or ["options_bs_math_fallback"],
             "spot_price": round(spot_price, 2),
-            "vix_level": round(vix_level, 2),
+            "vix_level": round(effective_iv, 2),
             "hv_20": round(hv20, 2),
             "greeks_atm": {
                 "strike": atm_row["strike"],

@@ -43,14 +43,14 @@ def _ce_barrier(h: np.ndarray, l: np.ndarray, c: np.ndarray, atr: np.ndarray, i:
         return None
     entry = float(c[i])
     a = max(float(atr[i]), entry * 0.008)
-    tp = entry + 1.35 * a
-    sl = entry - 1.00 * a
+    tp = entry + 1.25 * a
+    sl = entry - 1.25 * a
     for k in range(i + 1, i + 8):
         if l[k] <= sl:
             return 0
         if h[k] >= tp:
             return 1
-    return 1 if c[i + 7] > entry + 0.35 * a else 0
+    return 1 if c[i + 7] > entry else 0
 
 
 def _pe_barrier(h: np.ndarray, l: np.ndarray, c: np.ndarray, atr: np.ndarray, i: int) -> int | None:
@@ -58,14 +58,14 @@ def _pe_barrier(h: np.ndarray, l: np.ndarray, c: np.ndarray, atr: np.ndarray, i:
         return None
     entry = float(c[i])
     a = max(float(atr[i]), entry * 0.008)
-    tp_put = entry - 1.35 * a
-    sl_put = entry + 1.00 * a
+    tp_put = entry - 1.25 * a
+    sl_put = entry + 1.25 * a
     for k in range(i + 1, i + 8):
         if h[k] >= sl_put:
             return 0
         if l[k] <= tp_put:
             return 1
-    return 1 if c[i + 7] < entry - 0.35 * a else 0
+    return 1 if c[i + 7] < entry else 0
 
 
 def _vol_expansion_label(c: np.ndarray, hv20: float, vix_val: float, i: int) -> int | None:
@@ -176,20 +176,20 @@ def train_options_models() -> dict:
         params = {
             "objective": "binary",
             "metric": "auc",
-            "learning_rate": 0.015,
-            "num_leaves": 8,
-            "max_depth": 3,
-            "min_data_in_leaf": 140,
-            "feature_fraction": 0.70,
+            "learning_rate": 0.03,
+            "num_leaves": 12,
+            "max_depth": 4,
+            "min_data_in_leaf": 110,
+            "feature_fraction": 0.75,
             "bagging_fraction": 0.80,
             "bagging_freq": 1,
-            "lambda_l2": 20.0,
+            "lambda_l2": 10.0,
             "num_threads": 4,
             "verbose": -1,
             "seed": 42,
         }
         dtrain = lgb.Dataset(X_tr, label=y_tr, weight=w_tr)
-        booster = lgb.train(params, dtrain, num_boost_round=75)
+        booster = lgb.train(params, dtrain, num_boost_round=90)
         booster.save_model(out_paths[k])
 
         p_te = booster.predict(X_te)

@@ -323,13 +323,36 @@ class FuturesEngineService:
         model = self.models.get(model_key) or self.models.get("stock") or self.models.get("index")
         if model is not None:
             X = pd.DataFrame([latest[FUTURES_FEATURES].to_dict()], columns=FUTURES_FEATURES)
-            prob_up = float(np.clip(model.predict(X)[0], 0.02, 0.98))
+            raw_prob = float(np.clip(model.predict(X)[0], 0.02, 0.98))
             model_used = os.path.basename(FUTURES_INDEX_PATH if model_key == "index" else FUTURES_STOCK_PATH)
         else:
-            trend_sig = 0.12 if latest["ema9_dist"] > latest["ema21_dist"] else -0.12
-            oi_sig = 0.06 if metrics["oi_quadrant"] in ("LONG_BUILDUP", "SHORT_COVERING") else (-0.06 if metrics["oi_quadrant"] == "SHORT_BUILDUP" else 0.0)
-            prob_up = float(np.clip(0.50 + trend_sig + oi_sig, 0.15, 0.85))
+            raw_prob = 0.50
             model_used = "futures_math_fallback"
+
+        # Blend ML edge (expanding L2 shrinkage around 0.50) with institutional trend/ADX/OI flow
+        trend_sig = 0.06 if latest["ema9_dist"] > latest["ema21_dist"] else -0.06
+        mom_sig = float(np.clip(latest["ret_5d"] * 0.8, -0.06, 0.06))
+        oi_sig = (
+            0.05 if metrics["oi_quadrant"] in ("LONG_BUILDUP", "SHORT_COVERING")
+            else (-0.05 if metrics["oi_quadrant"] == "SHORT_BUILDUP" else float(np.clip(latest["oi_pressure"] * 0.02, -0.04, 0.04)))
+        )
+        cal_model = 0.50 + 1.45 * (raw_prob - 0.50)
+        prob_up = float(np.clip(0.65 * cal_model + 0.35 * (0.50 + trend_sig + mom_sig + oi_sig), 0.05, 0.95))
+
+        # Provide honest volume-delta flow regime when live F&O Bhavcopy OI wasn't supplied
+        if oi_change_pct == 0.0:
+            if float(latest["oi_pressure"]) >= 0.75 and latest["ret_1d"] > 0:
+                metrics["flow_label"] = "ACCUMULATION_FLOW"
+            elif float(latest["oi_pressure"]) <= -0.75 and latest["ret_1d"] < 0:
+                metrics["flow_label"] = "DISTRIBUTION_FLOW"
+            elif latest["ema9_dist"] < latest["ema21_dist"] and latest["ret_5d"] < -0.015:
+                metrics["flow_label"] = "BEARISH_PRESSURE"
+            elif latest["ema9_dist"] > latest["ema21_dist"] and latest["ret_5d"] > 0.015:
+                metrics["flow_label"] = "BULLISH_PRESSURE"
+            else:
+                metrics["flow_label"] = "NEUTRAL_FLOW"
+        else:
+            metrics["flow_label"] = metrics["oi_quadrant"]
 
         risk_adv = compute_futures_risk_advisor(
             symbol=symbol,
@@ -341,9 +364,9 @@ class FuturesEngineService:
 
         action = "HOLD"
         if not metrics["fno_ban_active"]:
-            if prob_up >= 0.56 and metrics["oi_quadrant"] != "SHORT_BUILDUP" and latest["adx_14"] >= 16.0:
+            if prob_up >= 0.535 and metrics["oi_quadrant"] != "SHORT_BUILDUP" and latest["adx_14"] >= 14.0:
                 action = "BUY"
-            elif prob_up <= 0.42 and metrics["oi_quadrant"] in ("SHORT_BUILDUP", "LONG_UNWINDING", "NEUTRAL_OI") and latest["adx_14"] >= 16.0:
+            elif prob_up <= 0.465 and metrics["oi_quadrant"] in ("SHORT_BUILDUP", "LONG_UNWINDING", "NEUTRAL_OI") and latest["adx_14"] >= 14.0:
                 action = "SELL"
 
         fut_p = metrics["futures_price"]

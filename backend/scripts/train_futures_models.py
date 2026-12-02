@@ -39,8 +39,8 @@ def _barrier_5d_label(h: np.ndarray, l: np.ndarray, c: np.ndarray, atr: np.ndarr
         return None
     entry = float(c[i])
     a = max(float(atr[i]), entry * 0.008)
-    tp = entry + 1.5 * a
-    sl = entry - 1.2 * a
+    tp = entry + 1.3 * a
+    sl = entry - 1.3 * a
     for k in range(i + 1, i + 11):
         if l[k] <= sl:
             return 0
@@ -138,20 +138,20 @@ def train_futures_models() -> dict:
         params = {
             "objective": "binary",
             "metric": "auc",
-            "learning_rate": 0.015,
-            "num_leaves": 7 if key == "index" else 9,
-            "max_depth": 3,
-            "min_data_in_leaf": 40 if key == "index" else 150,
-            "feature_fraction": 0.65,
-            "bagging_fraction": 0.75,
+            "learning_rate": 0.03,
+            "num_leaves": 10 if key == "index" else 12,
+            "max_depth": 4,
+            "min_data_in_leaf": 35 if key == "index" else 120,
+            "feature_fraction": 0.70,
+            "bagging_fraction": 0.80,
             "bagging_freq": 1,
-            "lambda_l2": 25.0,
+            "lambda_l2": 10.0,
             "num_threads": 4,
             "verbose": -1,
             "seed": 42,
         }
         dtrain = lgb.Dataset(X_tr, label=y_tr, weight=w_tr)
-        booster = lgb.train(params, dtrain, num_boost_round=65)
+        booster = lgb.train(params, dtrain, num_boost_round=85)
         booster.save_model(out_paths[key])
         p_te = booster.predict(X_te)
         metrics = evaluate_classification_and_calibration(y_te, p_te)

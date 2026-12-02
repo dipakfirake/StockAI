@@ -5,27 +5,27 @@
       "artifact": "lgb_options_ce.txt",
       "train_samples": 31475,
       "oos_samples": 10222,
-      "trees": 75,
-      "oos_auc": 0.4884,
-      "oos_brier": 0.245,
-      "oos_pos_rate": 0.4121
+      "trees": 90,
+      "oos_auc": 0.4822,
+      "oos_brier": 0.2536,
+      "oos_pos_rate": 0.4976
     },
     "pe": {
       "artifact": "lgb_options_pe.txt",
       "train_samples": 31475,
       "oos_samples": 10222,
-      "trees": 75,
-      "oos_auc": 0.4825,
-      "oos_brier": 0.2452,
-      "oos_pos_rate": 0.4121
+      "trees": 90,
+      "oos_auc": 0.4842,
+      "oos_brier": 0.2535,
+      "oos_pos_rate": 0.5005
     },
     "vol": {
       "artifact": "lgb_options_vol.txt",
       "train_samples": 31475,
       "oos_samples": 10222,
-      "trees": 75,
-      "oos_auc": 0.6857,
-      "oos_brier": 0.2182,
+      "trees": 90,
+      "oos_auc": 0.7098,
+      "oos_brier": 0.2071,
       "oos_pos_rate": 0.6149
     }
   }
