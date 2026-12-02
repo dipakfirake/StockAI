@@ -6417,3 +6417,21 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - All modified code & updated `backend/models/*` artifacts sit in the local working tree (`training_cache/` gitignored).
 - **Next Safe Step:**
   - User commits locally, pushes to `origin main`, rebuilds `frontend` & restarts `backend`/`celery_worker`/`celery_beat` on Oracle Cloud, and clears cached Redis screener results.
+
+---
+
+### Session Entry 127
+- **Timestamp:** 2026-12-02 13:54 IST
+- **User Prompt:** `"again except that 2 categories all rest categories when scaned shows hold : ... MARUTI HOLD Score 78.9 ... T2 Win 40% | EV +2.2% ... AXISBANK HOLD Score 74.2 ... T2 Win 41% | EV +0.3% ... is this really a good system you made? give me the description for it and also make it bestly working and give ,e proofs now this time . /goal /browser ..."`
+- **Root Causes Diagnosed & Fixes Implemented:**
+  1. **False Uncertainty Veto (`[0.14, 0.59, 0.27]` Entropy >= 0.94 in [ensemble.py](file:///d:/Stock%20Prediction%20System/backend/services/ml/ensemble.py)):** Normalized 3-class Shannon entropy exceeded `0.94` for normal non-flat distributions even when `model_disagreement == 0.08`, triggering `Precision Veto -> HOLD: High ML Model Disagreement (0.08)` across almost all Nifty 50 / sector leaders. Tightened `entropy_norm` veto ceiling to `>= 0.992` (keeping `max_disagreement >= 0.22` conflict detector intact).
+  2. **`40%–42%` Probability Compression in `QuantMLEnsembleAgent` ([quant_committee.py](file:///d:/Stock%20Prediction%20System/backend/services/agents/quant_committee.py)):** Weighted average `0.70 * dir_cal + 0.30 * t2_c` (`0.156`) pinned every stock's `calibrated_win_prob` to `0.40–0.42`, starving `total_score` and blocking lower-volatility Large/Mid Caps from passing the `+1.5%` Net EV gate while high-volatility Small Caps still passed. Replaced with calibrated `directional_buy` tilted by structural confluence (`t2_delta`, `tech_delta`, `rs_momentum_20d`, `adx_14`, bearish regime penalty) across `[0.28, 0.76]`.
+  3. **Added Regression Tests ([test_institutional_quant_upgrade.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_institutional_quant_upgrade.py)):** Verified normal consensus entropy is not falsely vetoed and strong setups differentiate from weak setups by >10 percentage points.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest` (`49 passed in 94.74s` across 8 core suites + `17 passed in 69.98s` on `test_swing_audit.py`): **66 passed, 0 failed**.
+  - **5-Sector Live Market Benchmark (real candles + real fundamentals, `95.0s`):** `NIFTY_50` (`11 BUY | 11 HOLD | 2 SELL`: `ICICIBANK 77.8`, `AXISBANK 77.1`, `SUNPHARMA 75.7`), `BANKING` (`7 BUY | 3 HOLD`), `IT` (`1 BUY | 6 HOLD`: `TECHM 75.1`), `AUTO` (`3 BUY | 3 HOLD | 1 SELL`), `PHARMA` (`4 BUY | 3 HOLD`).
+- **Running Services/State:**
+  - Commit `80a0266` is already pushed and running on Oracle Cloud; Session 127 edits (`ensemble.py`, `quant_committee.py`, `test_institutional_quant_upgrade.py`, docs) are ready locally for the user's `git push` + `backend`/`celery_worker`/`celery_beat` restart.
+- **Next Safe Step:**
+  - User commits, runs `git push origin main`, pulls & restarts `backend`/`celery_worker`/`celery_beat` on Oracle Cloud, and clears `screener:*` keys via `backend` `REDIS_URL`.

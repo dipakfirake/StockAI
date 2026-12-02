@@ -52,7 +52,7 @@ def compute_uncertainty_metrics(
     return {
         "model_disagreement": round(max_disagreement, 4),
         "entropy": round(entropy_norm, 4),
-        "is_high_uncertainty": bool(max_disagreement >= 0.22 or entropy_norm >= 0.94),
+        "is_high_uncertainty": bool(max_disagreement >= 0.22 or entropy_norm >= 0.992),
         "active_models": len(buy_votes),
     }
 

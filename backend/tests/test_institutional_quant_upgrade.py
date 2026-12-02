@@ -168,6 +168,15 @@ def test_quant_committee_pre_buy_and_uncertainty_and_queue_b():
     )
     assert unc["is_high_uncertainty"] is True
 
+    # Consensus 3-class votes with normal HOLD mass (~0.50) must NOT falsely trigger disagreement veto
+    unc_ok = compute_uncertainty_metrics(
+        np.array([0.18, 0.50, 0.32]),
+        np.array([0.20, 0.46, 0.34]),
+        np.array([0.19, 0.49, 0.32]),
+        np.array([0.19, 0.48, 0.33]),
+    )
+    assert unc_ok["is_high_uncertainty"] is False
+
     comm = QuantCommittee.evaluate(
         symbol="QUALITY.NS",
         candles=bars,
@@ -184,6 +193,20 @@ def test_quant_committee_pre_buy_and_uncertainty_and_queue_b():
     )
     assert comm["entry_timing_status"] in ("PRE_BUY_APPROACHING", "AT_BEST_BUY")
     assert len(comm["agent_opinions"]) == 6
+
+    comm_weak = QuantCommittee.evaluate(
+        symbol="WEAK.NS",
+        candles=bars,
+        current_price=cmp_px,
+        indicators={**indicators, "adx_14": 14.0, "rs_momentum_20d": -0.06},
+        ai_res={"probabilities": {"buy": 0.20, "hold": 0.50, "sell": 0.30}, "confidence": 0.52, "uncertainty": {"model_disagreement": 0.04, "is_high_uncertainty": False}},
+        fund_score=55.0,
+        sentiment_score=48.0,
+        tech_raw=28.0,
+        cap_segment="LARGE_CAP",
+        sector="Metals & Mining",
+    )
+    assert comm["calibrated_win_prob"] > comm_weak["calibrated_win_prob"] + 0.10
 
     fin = QuantCommittee.finalize_risk_and_expectancy(
         trade_plan={"best_buy_price": 124.0, "stop_loss": 119.0, "target_1": 129.5, "target_2": 134.5, "target_price": 134.5, "target_3": 140.0, "expected_gain_pct": 8.47, "risk_pct": 4.03},

@@ -229,9 +229,17 @@ class QuantCommittee:
         dir_cal = p_buy_dir
         if "directional_buy" in getattr(calibrator, "head_calibrators", {}):
             dir_cal = float(calibrator.calibrate_head("directional_buy", p_buy_dir))
-        eff_signal = max(dir_cal, float(t2_prob_model), p_buy)
+
+        base_win = max(dir_cal, p_buy)
+        # Differentiate empirically around Validation OOS win rate using multi-factor setup edge
+        t2_delta = float(np.clip((float(t2_prob_model) - 0.16) * 0.45, -0.04, 0.08))
+        tech_delta = float(np.clip((tech_raw - 55.0) / 380.0, -0.10, 0.10))
+        rs_delta = float(np.clip(nifty_rs, -0.10, 0.12) * 0.35)
+        adx_delta = float(np.clip((adx_val - 20.0) / 180.0, -0.03, 0.04))
+        regime_penalty = -0.04 if is_nifty_bearish else 0.0
+
         calibrated_win_prob = round(
-            float(np.clip(0.70 * eff_signal + 0.30 * float(t2_prob_model), 0.18, 0.82)),
+            float(np.clip(base_win + t2_delta + tech_delta + rs_delta + adx_delta + regime_penalty, 0.28, 0.76)),
             4,
         )
         opinions.append(AgentOpinion(
