@@ -6375,3 +6375,26 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - All new & retrained artifacts (`7.3 MB` total in `backend/models/`) + source/docs edits sit cleanly in local working tree (`training_cache/` gitignored).
 - **Next Safe Step:**
   - User commits & runs `git push origin main` locally, pulls & rebuilds `frontend` + restarts backend/Celery on Oracle Cloud, and clears stale Redis screener cache.
+
+
+---
+
+### Session Entry 125
+- **Timestamp:** 2026-12-02 07:32 IST
+- **User Prompt:** `"Market Regime: BULLISH Confidence 65% · Market Closed NSE Market Morning Brief · Direct Recommendation: Adopt a defensive posture; avoid initiating fresh long positions until breadth stabilizes. · Bias & Price: Caution () · Suggested Entry: N/A· Key Boundaries: Regime: BEARISH | Breadth: bearish"`
+- **Root Cause & Fixes Implemented:**
+  - **Dual Regime Definition Mismatch + Wrong LLM Prompt Template:**
+    - `/api/market/regime` scored multi-day Nifty 50 indicators (`BULLISH 65%`), while `rag_service.retrieve_market_regime_context()` pulled `india_intelligence.get_comprehensive_regime()` (`BEARISH`), causing contradictory verdicts inside the same Dashboard card.
+    - `rag_service.process_chat_query()` also used the stock trade-setup `system_prompt` (`Bias & Price: ... (CMP: ₹...)`, `Suggested Entry: ₹...`) on `MARKET_REGIME` brief requests, emitting empty `()` and `Suggested Entry: N/A`.
+  - **Changes Applied ([backend/api/market.py](file:///d:/Stock%20Prediction%20System/backend/api/market.py), [backend/services/rag_service.py](file:///d:/Stock%20Prediction%20System/backend/services/rag_service.py), [frontend/src/pages/Dashboard.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/Dashboard.tsx), [backend/tests/test_groq_and_rag_service.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_groq_and_rag_service.py)):**
+    1. Added `compute_canonical_market_regime()` (`market:regime:v3`) in `market.py` and unified `rag_service.retrieve_market_regime_context()` onto it (keeping breadth & VIX as secondary context).
+    2. Separated `MARKET_REGIME`, `CONCEPT`, and `STOCK_ANALYSIS` Groq prompts + deterministic `MARKET_REGIME` output, bumped RAG cache prefix to `rag:chat_v3:` (now caching valid `MARKET_REGIME` briefs for `300s`), and hardened `Dashboard.tsx` `cleanedBrief` cleanup against `()` and `Suggested Entry: N/A`.
+    3. Added `test_market_regime_brief_matches_canonical_and_omits_stock_placeholders`.
+- **Verification Evidence:**
+  - `py_compile`: **exit code 0**.
+  - `pytest` (`test_groq_and_rag_service.py` `[8]`, `test_m3_regime_concurrency_challenge.py` `[3]`, `test_efficiency_upgrades.py` `[5]`): **16 passed, 0 failed in `39.67s`**.
+  - Frontend: `eslint` **0 errors**, `vitest --run` **6 files, 31 passed (`2.04s`)**, `tsc && vite build` **2,003 modules (`11.82s`)**.
+- **Running Services/State:**
+  - Modified files ready in local git working tree; awaiting manual commit, `git push origin main`, and Oracle Cloud `frontend` rebuild + Redis cache clear.
+- **Next Safe Step:**
+  - User runs copy-pasteable `git add`, `git commit`, `git push origin main` locally, then pulls, rebuilds `frontend`, restarts backend/Celery, and flushes `market:regime*` / `market:dashboard_bundle*` / `rag:chat_*` keys on Oracle Cloud.

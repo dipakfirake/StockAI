@@ -281,3 +281,46 @@ async def test_end_to_end_rag_stock_query_routing():
         assert "950" in res["reply"]
         assert "925" in res["reply"]
         assert "985" in res["reply"] or "1012" in res["reply"] or "1,012" in res["reply"]
+
+
+@pytest.mark.asyncio
+async def test_market_regime_brief_matches_canonical_and_omits_stock_placeholders():
+    """Verify Morning Brief shares canonical regime truth and never renders Bias & Price () / Suggested Entry: N/A."""
+    captured_prompts = {}
+
+    async def _fake_groq(system_prompt: str, user_prompt: str, **_kwargs):
+        captured_prompts["system"] = system_prompt
+        captured_prompts["user"] = user_prompt
+        return {
+            "content": "Macro regime remains BULLISH (65% confidence) with short-term breadth slightly soft; prefer selective pullbacks near support.",
+            "model": "llama-3.3-70b-versatile",
+            "tokens_used": 45,
+            "latency_ms": 120,
+        }
+
+    with (
+        patch("backend.api.market.compute_canonical_market_regime", new=AsyncMock(return_value={
+            "regime": "BULLISH",
+            "confidence": 0.65,
+            "indicators": {"rsi_14": 54.2},
+        })),
+        patch("backend.services.india_intelligence.india_intelligence.get_comprehensive_regime", new=AsyncMock(return_value={
+            "regime": "BEARISH",
+            "confidence": 0.60,
+            "detail": {"market_breadth": {"breadth_signal": "bearish"}, "india_vix": {"vix": 14.2}},
+            "signals": [],
+        })),
+        patch("backend.services.rag_service.cache_manager.get", new=AsyncMock(return_value=None)),
+        patch("backend.services.rag_service.cache_manager.set", new=AsyncMock(return_value=True)),
+        patch("backend.services.rag_service.groq_service.is_configured", return_value=True),
+        patch("backend.services.rag_service.groq_service.generate_completion", side_effect=_fake_groq),
+    ):
+        res = await rag_service.process_chat_query("Give me a 2-sentence market morning brief for Indian NSE markets today.")
+
+    assert res["intent"] == "MARKET_REGIME"
+    assert "BULLISH" in captured_prompts["user"]
+    assert "BEARISH" not in captured_prompts["user"]
+    assert "Trade Setup Summary" not in captured_prompts["system"]
+    assert "Bias & Price" not in captured_prompts["system"]
+    assert "()" not in res["reply"]
+    assert "Suggested Entry" not in res["reply"]

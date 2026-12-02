@@ -14,6 +14,19 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02)
 
+- **DASHBOARD MARKET REGIME vs MORNING BRIEF CONTRADICTION & `Bias & Price: Caution () / Suggested Entry: N/A` FIX (`market.py`, `rag_service.py`, `Dashboard.tsx`) (COMPLETE & VERIFIED - 2026-12-02):**
+  - **1. Root Cause Diagnosed:**
+    - `GET /api/market/regime` evaluated multi-day Nifty 50 indicators (`BULLISH 65%`), whereas `FinancialRAGService.retrieve_market_regime_context()` called `india_intelligence.get_comprehensive_regime()` (weighted 1-day breadth + sector closes -> `BEARISH`), causing the Dashboard header and Morning Brief directly beneath it to contradict each other.
+    - Simultaneously, `rag_service.process_chat_query()` applied the **single-stock Trade Setup prompt template** (`Bias & Price: ... (CMP: ₹...)`, `Suggested Entry: ₹...`) to `MARKET_REGIME` brief queries, emitting `Bias & Price: Caution () · Suggested Entry: N/A` (and wasn't caching `MARKET_REGIME` responses in Redis).
+  - **2. Implemented Fixes ([market.py](file:///d:/Stock%20Prediction%20System/backend/api/market.py), [rag_service.py](file:///d:/Stock%20Prediction%20System/backend/services/rag_service.py), [Dashboard.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/Dashboard.tsx), [test_groq_and_rag_service.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_groq_and_rag_service.py)):**
+    - Extracted `compute_canonical_market_regime()` (`market:regime:v3`) in `backend/api/market.py` and routed both `/api/market/regime` and `FinancialRAGService.retrieve_market_regime_context()` to it as single source of truth (keeping breadth & VIX as secondary context).
+    - Split Groq `system_prompt` by `intent` (`MARKET_REGIME` macro 2-sentence prose without stock trade-ticket placeholders, `CONCEPT`, and `STOCK_ANALYSIS`), updated deterministic `MARKET_REGIME` fallback, bumped RAG cache prefix to `rag:chat_v3:` (now caching valid `MARKET_REGIME` briefs for `300s`), and hardened `Dashboard.tsx` `cleanedBrief` sanitization against empty `()` / `Suggested Entry: N/A`.
+  - **3. Verification (`2026-12-02`):**
+    - `py_compile`: **exit code 0**.
+    - `pytest` (`test_groq_and_rag_service.py` `[8]`, `test_m3_regime_concurrency_challenge.py` `[3]`, `test_efficiency_upgrades.py` `[5]`): **16 passed, 0 failed in `39.67s`**.
+    - Frontend: `eslint` **0 errors**; `vitest --run` **6 files, 31 passed (`2.04s`)**; `tsc && vite build` **2,003 modules (`11.82s`)**.
+  - **Exact Next Safe Step:** User commits locally, pushes to `origin main`, pulls + rebuilds `frontend` + recreates `backend`/`celery_worker`/`celery_beat` on Oracle Cloud, and clears `market:regime*` / `market:dashboard_bundle*` / `rag:chat_*` keys in Redis.
+
 - **INSTITUTIONAL QUANT, QUEUE B PROFIT OPTIMIZATION, PRE-BUY T2 PREDICTOR, 6-AGENT QUANT COMMITTEE & PURGED WALK-FORWARD ML/DL RETRAINING (COMPLETE & VERIFIED - 2026-12-02):**
   - **1. Root Weaknesses Diagnosed & Fixed:**
     - Legacy LightGBM models (`0.507 / 0.524` AUC) ran on 17 `LEGACY_FEATURES`; `train_incremental.py` leaked overlapping sequences with sequential forgetting; `calibration.py` was unfitted (`is_fitted=False`); `bhavcopy_service.py` lacked median turnover / circuit-lock / `MAD` outlier hygiene; `screener.py` lacked Net Expected Value (`EV%`), Pre-Buy limit probability, and Queue B SL/ratchet calibration.

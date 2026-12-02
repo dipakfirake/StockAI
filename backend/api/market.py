@@ -38,20 +38,18 @@ def _get_regime_lock() -> asyncio.Lock:
     return _regime_lock
 
 
-@router.get("/regime")
-async def get_market_regime(current_user=Depends(get_current_user)):
+async def compute_canonical_market_regime() -> dict:
     """
-    Detect current market regime from Nifty 50 indicators.
-    High-speed Redis caching with loop-aware single-flight coalescing to eliminate GIL contention.
+    Canonical single-source-of-truth Market Regime computation (shared by /api/market/regime
+    and FinancialRAGService so Dashboard Regime Badge and NSE Morning Brief never contradict).
     """
-    cache_key = "market:regime:v2"
+    cache_key = "market:regime:v3"
     cached = await cache_get(cache_key)
     if cached:
         return cached
 
     lock = _get_regime_lock()
     async with lock:
-        # Double-check cache inside lock in case an earlier concurrent task populated it
         cached = await cache_get(cache_key)
         if cached:
             return cached
@@ -89,12 +87,28 @@ async def get_market_regime(current_user=Depends(get_current_user)):
                     "ema_50": indicators.get("ema_50"),
                     "ema_200": indicators.get("ema_200"),
                     "adx_14": indicators.get("adx_14"),
-                }
+                },
             }
             await cache_set(cache_key, result, ttl=60)
             return result
         except Exception as e:
-            return {"regime": "UNKNOWN", "confidence": 0.0, "score": 0, "reason": f"Data unavailable: {str(e)}", "is_market_open": False, "indicators": {}}
+            return {
+                "regime": "UNKNOWN",
+                "confidence": 0.0,
+                "score": 0,
+                "reason": f"Data unavailable: {str(e)}",
+                "is_market_open": False,
+                "indicators": {},
+            }
+
+
+@router.get("/regime")
+async def get_market_regime(current_user=Depends(get_current_user)):
+    """
+    Detect current market regime from Nifty 50 indicators.
+    High-speed Redis caching with loop-aware single-flight coalescing to eliminate GIL contention.
+    """
+    return await compute_canonical_market_regime()
 
 
 @router.get("/india-intelligence")
