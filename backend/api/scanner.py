@@ -13,8 +13,8 @@ import asyncio
 # Comprehensive mapping of NSE sectors to liquid constituent symbols
 SECTOR_MAP = {
     "Nifty Bank": ["HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "AXISBANK.NS", "KOTAKBANK.NS", "INDUSINDBK.NS", "BANKBARODA.NS", "PNB.NS", "IDFCFIRSTB.NS", "FEDERALBNK.NS"],
-    "Nifty IT": ["TCS.NS", "INFY.NS", "HCLTECH.NS", "WIPRO.NS", "TECHM.NS", "LTIM.NS", "PERSISTENT.NS", "COFORGE.NS"],
-    "Nifty Auto": ["TATAMOTORS.NS", "M&M.NS", "MARUTI.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS", "HEROMOTOCO.NS", "TVSMOTOR.NS", "BHARATFORG.NS"],
+    "Nifty IT": ["TCS.NS", "INFY.NS", "HCLTECH.NS", "WIPRO.NS", "TECHM.NS", "LTM.NS", "PERSISTENT.NS", "COFORGE.NS"],
+    "Nifty Auto": ["TMPV.NS", "TMCV.NS", "M&M.NS", "MARUTI.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS", "HEROMOTOCO.NS", "TVSMOTOR.NS", "BHARATFORG.NS"],
     "Nifty FMCG": ["ITC.NS", "HINDUNILVR.NS", "NESTLEIND.NS", "BRITANNIA.NS", "TATACONSUM.NS", "DABUR.NS", "GODREJCP.NS", "MARICO.NS"],
     "Nifty Metal": ["TATASTEEL.NS", "JSWSTEEL.NS", "HINDALCO.NS", "VEDL.NS", "JINDALSTEL.NS", "NMDC.NS", "SAIL.NS", "NATIONALUM.NS"],
     "Nifty Pharma": ["SUNPHARMA.NS", "DRREDDY.NS", "CIPLA.NS", "DIVISLAB.NS", "LUPIN.NS", "APOLLOHOSP.NS", "AUROPHARMA.NS", "TORNTPHARM.NS"],
@@ -271,9 +271,15 @@ async def scan_intraday_category(
         reverse=True,
     )[:capped]
 
+    sem = asyncio.Semaphore(4)
+
     async def _eval_one(sym: str):
-        bars = await market_data_service.fetch_candles(sym, "15m", limit=70)
-        return intraday_engine.analyze_intraday_symbol(sym, bars or [])
+        async with sem:
+            try:
+                bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "15m", limit=70), timeout=12.0)
+                return intraday_engine.analyze_intraday_symbol(sym, bars or [])
+            except Exception:
+                return None
 
     raw = await asyncio.gather(*[_eval_one(s) for s in ranked], return_exceptions=True)
     items = [r for r in raw if isinstance(r, dict)]
@@ -339,16 +345,34 @@ async def scan_futures_category(
         reverse=True,
     )[:capped]
 
-    async def _eval_fut(sym: str):
-        bars = await market_data_service.fetch_candles(sym, "1d", limit=90)
-        q = quotes.get(sym) or {}
-        return futures_engine.analyze_futures_contract(
-            symbol=sym,
-            candles=bars or [],
-            spot_price=float(q.get("price") or 0.0) or None,
-            days_to_expiry=dte,
-            vix_level=vix_val,
+    local_daily: dict[str, list[dict]] = {}
+    try:
+        from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        local_daily = await asyncio.wait_for(
+            bhavcopy_service.prefetch_local_daily_candles(picked, min_bars=60, max_stale_days=5),
+            timeout=2.5,
         )
+    except Exception:
+        local_daily = {}
+
+    sem = asyncio.Semaphore(4)
+
+    async def _eval_fut(sym: str):
+        async with sem:
+            try:
+                bars = local_daily.get(sym)
+                if not bars:
+                    bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "1d", limit=90), timeout=12.0)
+                q = quotes.get(sym) or {}
+                return futures_engine.analyze_futures_contract(
+                    symbol=sym,
+                    candles=bars or [],
+                    spot_price=float(q.get("price") or 0.0) or None,
+                    days_to_expiry=dte,
+                    vix_level=vix_val,
+                )
+            except Exception:
+                return None
 
     raw = await asyncio.gather(*[_eval_fut(s) for s in picked], return_exceptions=True)
     items = [r for r in raw if isinstance(r, dict)]
@@ -386,18 +410,36 @@ async def scan_options_category(
         reverse=True,
     )[:capped]
 
-    async def _eval_opt(sym: str):
-        bars = await market_data_service.fetch_candles(sym, "1d", limit=90)
-        q = quotes.get(sym) or {}
-        spot = float(q.get("price") or (bars[-1].get("close") if bars else 0.0) or 0.0)
-        if spot <= 0:
-            return None
-        return options_intelligence.analyze_option_setup(
-            symbol=sym,
-            spot_price=spot,
-            candles=bars or [],
-            vix_level=vix_val,
+    local_daily: dict[str, list[dict]] = {}
+    try:
+        from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        local_daily = await asyncio.wait_for(
+            bhavcopy_service.prefetch_local_daily_candles(picked, min_bars=60, max_stale_days=5),
+            timeout=2.5,
         )
+    except Exception:
+        local_daily = {}
+
+    sem = asyncio.Semaphore(4)
+
+    async def _eval_opt(sym: str):
+        async with sem:
+            try:
+                bars = local_daily.get(sym)
+                if not bars:
+                    bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "1d", limit=90), timeout=12.0)
+                q = quotes.get(sym) or {}
+                spot = float(q.get("price") or (bars[-1].get("close") if bars else 0.0) or 0.0)
+                if spot <= 0:
+                    return None
+                return options_intelligence.analyze_option_setup(
+                    symbol=sym,
+                    spot_price=spot,
+                    candles=bars or [],
+                    vix_level=vix_val,
+                )
+            except Exception:
+                return None
 
     raw = await asyncio.gather(*[_eval_opt(s) for s in picked], return_exceptions=True)
     items = [r for r in raw if isinstance(r, dict)]

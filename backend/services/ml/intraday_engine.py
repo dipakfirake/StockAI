@@ -255,6 +255,7 @@ class IntradayEngineService:
             "behavioral_regime": regime,
             "session_mode": session_mode,
             "model_used": model_used,
+            "active_model": model_used,
             "action": action,
             "prob_bullish": round(prob_up, 4),
             "confidence": round(max(prob_up, 1.0 - prob_up) * 100.0, 1),

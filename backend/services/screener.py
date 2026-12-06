@@ -34,7 +34,7 @@ SECTOR_UNIVERSES: dict[str, list[str]] = {
         "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
         "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "HINDUNILVR.NS", "LT.NS",
         "AXISBANK.NS", "KOTAKBANK.NS", "MARUTI.NS", "SUNPHARMA.NS", "TITAN.NS",
-        "ULTRACEMCO.NS", "ASIANPAINT.NS", "NTPC.NS", "TATAMOTORS.NS", "BAJFINANCE.NS",
+        "ULTRACEMCO.NS", "ASIANPAINT.NS", "NTPC.NS", "TMPV.NS", "BAJFINANCE.NS",
         "POWERGRID.NS", "M&M.NS", "ADANIENT.NS", "TATASTEEL.NS", "COALINDIA.NS"
     ],
     "BANKING": [
@@ -43,10 +43,10 @@ SECTOR_UNIVERSES: dict[str, list[str]] = {
     ],
     "IT": [
         "TCS.NS", "INFY.NS", "HCLTECH.NS", "WIPRO.NS", "TECHM.NS",
-        "LTIM.NS", "COFORGE.NS", "PERSISTENT.NS"
+        "LTM.NS", "COFORGE.NS", "PERSISTENT.NS"
     ],
     "AUTO": [
-        "TATAMOTORS.NS", "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS",
+        "TMPV.NS", "TMCV.NS", "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS",
         "HEROMOTOCO.NS", "TVSMOTOR.NS", "ASHOKLEY.NS"
     ],
     "PHARMA": [
@@ -702,6 +702,15 @@ class ScreenerService:
                 except Exception as funnel_err:
                     logger.debug(f"Bhavcopy local funnel unavailable ({funnel_err}); falling back to multi-sector universe.")
                     target_symbols = ScreenerService.get_all_sector_symbols()[:funnel_cap]
+            elif target_symbols:
+                try:
+                    from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                    prefetched_candles_map = await asyncio.wait_for(
+                        bhavcopy_service.prefetch_local_daily_candles(target_symbols, min_bars=120, max_stale_days=5),
+                        timeout=3.0,
+                    )
+                except Exception as db_pref_err:
+                    logger.debug(f"Sector DB candle prefetch skipped ({db_pref_err})")
 
             logger.info(f"Starting Swing Trade Screener for {len(target_symbols)} symbols ({norm_sector})...")
             await _notify_progress(0, len(target_symbols), stage="Fetching live bulk quotes", pct=10)
@@ -715,10 +724,10 @@ class ScreenerService:
 
             await _notify_progress(0, len(target_symbols), stage="Evaluating Nifty 50 regime", pct=16)
 
-            # 2. Pre-fetch benchmark Nifty 50 indicators ONCE on bounded ML executor
+            # 2. Pre-fetch benchmark Nifty 50 indicators ONCE on bounded ML executor (limit=120 -> converged EMA-50 in 1 chunk)
             nifty_indicators = {}
             try:
-                nifty_candles = await asyncio.wait_for(market_data_service.fetch_candles("^NSEI", "1d", limit=50), timeout=8.0)
+                nifty_candles = await asyncio.wait_for(market_data_service.fetch_candles("^NSEI", "1d", limit=120), timeout=8.0)
                 if nifty_candles and len(nifty_candles) >= 20:
                     nifty_indicators = await run_in_ml_executor(indicator_service.compute_all, nifty_candles)
             except Exception as e:
@@ -729,7 +738,7 @@ class ScreenerService:
             # 3. Paced bounded concurrency (4 workers + higher per-symbol budget for sector scans prevents timeouts)
             sem = asyncio.Semaphore(4)
             completed_count = 0
-            symbol_timeout = 24.0 if len(target_symbols) <= 30 else 16.0
+            symbol_timeout = 30.0 if len(target_symbols) <= 30 else 20.0
 
             async def _run_one(idx: int, sym: str):
                 nonlocal completed_count
@@ -1027,11 +1036,21 @@ class ScreenerService:
 
             nifty_indicators = {}
             try:
-                nifty_candles = await market_data_service.fetch_candles("^NSEI", "1d", limit=50)
+                nifty_candles = await market_data_service.fetch_candles("^NSEI", "1d", limit=120)
                 if nifty_candles and len(nifty_candles) >= 20:
                     nifty_indicators = await run_in_ml_executor(indicator_service.compute_all, nifty_candles)
             except Exception as e:
                 logger.debug(f"Failed to prefetch Nifty indicators: {e}")
+
+            prefetched_all_candles: dict[str, list[dict]] = {}
+            try:
+                from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                prefetched_all_candles = await asyncio.wait_for(
+                    bhavcopy_service.prefetch_local_daily_candles(all_symbols, min_bars=120, max_stale_days=5),
+                    timeout=4.0,
+                )
+            except Exception:
+                prefetched_all_candles = {}
 
             sem = asyncio.Semaphore(4)
 
@@ -1044,6 +1063,7 @@ class ScreenerService:
                         force_refresh=force_refresh,
                         prefetched_quote=quotes_map.get(sym),
                         prefetched_nifty_indicators=nifty_indicators,
+                        prefetched_candles=prefetched_all_candles.get(sym),
                     )
 
             results = await asyncio.gather(
@@ -1172,7 +1192,7 @@ class ScreenerService:
             else:
                 candles_task = asyncio.wait_for(
                     market_data_service.fetch_candles(symbol, "1d", limit=250),
-                    timeout=10.0,
+                    timeout=14.0,
                 )
 
             # Fast-path quote: use pre-fetched bulk quote if valid
@@ -1199,7 +1219,17 @@ class ScreenerService:
             candles, quote, info, events, news = await asyncio.gather(
                 candles_task, quote_task, info_task, events_task, news_task, return_exceptions=True
             )
-            
+
+            if isinstance(candles, Exception) or not candles:
+                try:
+                    from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                    db_fb = await asyncio.wait_for(
+                        bhavcopy_service.prefetch_local_daily_candles([symbol], min_bars=30, max_stale_days=21),
+                        timeout=2.0,
+                    )
+                    candles = db_fb.get(symbol.strip().upper(), [])
+                except Exception:
+                    candles = []
             if isinstance(candles, Exception) or not candles:
                 return {"symbol": symbol, "error": "Insufficient data"}
             if isinstance(quote, Exception) or not isinstance(quote, dict): quote = {}
@@ -1234,7 +1264,7 @@ class ScreenerService:
             nifty_candles = None
             if not prefetched_nifty_indicators:
                 try:
-                    nifty_candles = await market_data_service.fetch_candles("^NSEI", "1d", limit=50)
+                    nifty_candles = await market_data_service.fetch_candles("^NSEI", "1d", limit=120)
                 except Exception as e:
                     logger.warning(f"Failed to fetch Nifty for RS: {e}")
 
@@ -1384,9 +1414,15 @@ class ScreenerService:
             else:
                 buy_threshold = 70.0  # Elevated precision threshold
 
-            # If stock is lagging while market falls, enforce strict defensive filtering
-            if nifty_rs < -0.05 and raw_conviction < 75:
-                raw_conviction -= 10
+            # If stock is genuinely selling off in a weak/lagging regime, enforce defensive filtering;
+            # never penalize healthy positive compounders by -10 just because Nifty surged strongly.
+            stock_ret_20d = float(indicators.get("price_return_20d", 0.0) or 0.0) if indicators else 0.0
+            if is_nifty_bearish and nifty_rs < -0.05 and raw_conviction < 75:
+                raw_conviction -= 8
+                market_defense_active = True
+                market_regime = "UNDERPERFORMING_MARKET"
+            elif not is_nifty_bearish and nifty_rs < -0.08 and stock_ret_20d < -0.02 and raw_conviction < 72:
+                raw_conviction -= 5
                 market_defense_active = True
                 market_regime = "UNDERPERFORMING_MARKET"
             elif is_fast_growth and raw_conviction >= 65:
@@ -1470,7 +1506,7 @@ class ScreenerService:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
                 elif ema_200 > 0 and current_price < ema_200 * 0.985:
                     buy_veto_reason = f"Long-term downtrend veto (CMP ₹{current_price:.2f} below 200-EMA ₹{ema_200:.2f})."
-                elif ema_50 > 0 and current_price < ema_50:
+                elif ema_50 > 0 and current_price < ema_50 * 0.992:
                     buy_veto_reason = f"Downtrend filter (CMP ₹{current_price:.2f} < 50-EMA ₹{ema_50:.2f}); await trend reclaim."
                 elif ema_21 > 0 and ema_50 > 0 and ema_21 < ema_50 * 0.992:
                     buy_veto_reason = f"Bearish EMA cross (21-EMA ₹{ema_21:.2f} < 50-EMA ₹{ema_50:.2f}); await trend alignment."
@@ -1507,7 +1543,7 @@ class ScreenerService:
                     and current_price <= ref_support + (0.65 * atr_safe)
                 )
 
-                if is_coiled_pre_breakout or (swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99):
+                if is_coiled_pre_breakout:
                     entry_type = "BREAKOUT_CONFIRMATION"
                     optimal_entry_price = round(max(current_price * 1.005, swing_high_safe + (0.10 * atr_safe)), 2)
                     entry_zone = f"Above ₹{optimal_entry_price:.2f} (Pre-Breakout Trigger)"
@@ -1524,6 +1560,14 @@ class ScreenerService:
                     optimal_entry_price = round(min(current_price - 0.08 * atr_safe, max(ref_support, raw_dip)), 2)
                     entry_zone = f"₹{optimal_entry_price - 0.15*atr_safe:.2f} – ₹{optimal_entry_price + 0.15*atr_safe:.2f} (Shallow Dip to 21-EMA Support)"
                     entry_advice = f"Pre-Buy Limit Entry: CMP ₹{current_price:.2f} approaching Best Buy ₹{optimal_entry_price:.2f} (POC ₹{committee['poc']:.2f}, 21-EMA support). Set Limit/GTT buy to maximize T2 R:R."
+                elif swing_high_safe - current_price <= (0.25 * atr_safe) and current_price >= swing_high_safe * 0.99:
+                    entry_type = "BREAKOUT_CONFIRMATION"
+                    optimal_entry_price = round(max(current_price * 1.005, swing_high_safe + (0.10 * atr_safe)), 2)
+                    entry_zone = f"Above ₹{optimal_entry_price:.2f} (Pre-Breakout Trigger)"
+                    entry_advice = (
+                        f"Testing resistance at ₹{swing_high_safe:.2f} (CMP ₹{current_price:.2f}). "
+                        f"Place Trigger/GTT BUY above Best Buy ₹{optimal_entry_price:.2f} on confirmed volume breakout."
+                    )
                 else:
                     entry_type = "SUPPORT_ACCUMULATION"
                     optimal_entry_price = round(current_price, 2)

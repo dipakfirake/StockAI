@@ -1596,11 +1596,13 @@ class MarketDataService:
                     await MarketDataService.probe_fyers_canary(probe_symbol=fyers_symbol)
 
             try:
+                slot_wait = 1.5 if is_daily_rolling else 3.5
+                gov_timeout = 4.5 if is_daily_rolling else 8.0
                 if (
                     fyers_symbol not in MarketDataService._invalid_fyers_symbols
                     and MarketDataService._fyers_token_valid
                     and now >= MarketDataService._fyers_cooldown_until
-                    and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=3.5)
+                    and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=slot_wait)
                 ):
                     fyers = await MarketDataService._get_fyers_client()
                     all_candles = []
@@ -1612,7 +1614,11 @@ class MarketDataService:
                     else:
                         dt_end = datetime.now(timezone.utc)
                         if limit and limit < 300:
-                            if timeframe in ["1d", "1w", "1mo"]:
+                            if timeframe == "1d" and limit <= 260:
+                                # Keep 1D rolling windows (e.g. limit=250 -> ~248 bars) inside 1 Fyers 365-day chunk
+                                lookback_days = 364 if limit >= 180 else min(364, int(limit * 1.65) + 20)
+                                dt_start = dt_end - timedelta(days=lookback_days)
+                            elif timeframe in ["1d", "1w", "1mo"]:
                                 mult = 7.0 if timeframe == "1w" else (30.0 if timeframe == "1mo" else 1.8)
                                 dt_start = dt_end - timedelta(days=int(limit * mult) + 30)
                             elif timeframe in ["1h", "30m", "15m", "5m"]:
@@ -1664,7 +1670,7 @@ class MarketDataService:
                                 lambda: run_in_fast_executor(fyers.history, data),
                                 priority=PRIORITY_BACKGROUND,
                                 coalescing_key=f"candle:{fyers_symbol}:{fyers_interval}:{data['range_from']}:{data['range_to']}",
-                                timeout=8.0,
+                                timeout=gov_timeout,
                             )
                             if response.get("s") == "ok":
                                 break
@@ -1997,7 +2003,7 @@ class MarketDataService:
             {"symbol": "HDFCBANK.NS", "name": "HDFC Bank", "exchange": "NSE", "type": "EQUITY"},
             {"symbol": "ICICIBANK.NS", "name": "ICICI Bank", "exchange": "NSE", "type": "EQUITY"},
             {"symbol": "SBIN.NS", "name": "State Bank of India", "exchange": "NSE", "type": "EQUITY"},
-            {"symbol": "TATAMOTORS.NS", "name": "Tata Motors", "exchange": "NSE", "type": "EQUITY"},
+            {"symbol": "TMPV.NS", "name": "Tata Motors Passenger Vehicles", "exchange": "NSE", "type": "EQUITY"},
             {"symbol": "GODIGIT.NS", "name": "Go Digit General Insurance", "exchange": "NSE", "type": "EQUITY"},
             {"symbol": "PCJEWELLER.NS", "name": "PC Jeweller", "exchange": "NSE", "type": "EQUITY"},
         ]

@@ -129,7 +129,7 @@ export default function AIAssistantWidget() {
             { symbol: 'POLYCAB.NS', name: 'Polycab India', exchange: 'NSE' },
             { symbol: 'SUZLON.NS', name: 'Suzlon Energy', exchange: 'NSE' },
             { symbol: 'IREDA.NS', name: 'Indian Renewable Energy', exchange: 'NSE' },
-            { symbol: 'TATAMOTORS.NS', name: 'Tata Motors', exchange: 'NSE' },
+            { symbol: 'TMPV.NS', name: 'Tata Motors Passenger Vehicles', exchange: 'NSE' },
             { symbol: 'CDSL.NS', name: 'Central Depository Services', exchange: 'NSE' }
           ])
           return

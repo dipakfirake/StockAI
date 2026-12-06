@@ -35,7 +35,7 @@ INDEX_FUTURES_UNIVERSE: List[str] = ["^NSEI", "^NSEBANK", "^CNXIT", "^CNXAUTO"]
 STOCK_FUTURES_UNIVERSE: List[str] = [
     "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "INFY.NS", "TCS.NS",
     "AXISBANK.NS", "KOTAKBANK.NS", "BAJFINANCE.NS", "BHARTIARTL.NS", "MARUTI.NS",
-    "M&M.NS", "LT.NS", "SUNPHARMA.NS", "TATAMOTORS.NS", "TATASTEEL.NS", "JSWSTEEL.NS",
+    "M&M.NS", "LT.NS", "SUNPHARMA.NS", "TMPV.NS", "TATASTEEL.NS", "JSWSTEEL.NS",
     "HINDALCO.NS", "ONGC.NS", "NTPC.NS", "BEL.NS", "HAL.NS", "TRENT.NS",
     "DIXON.NS", "POLYCAB.NS", "CDSL.NS", "BSE.NS", "INDIGO.NS", "DRREDDY.NS",
     "ASIANPAINT.NS", "WIPRO.NS", "HCLTECH.NS", "ULTRACEMCO.NS", "DLF.NS", "CHOLAFIN.NS",
@@ -382,6 +382,7 @@ class FuturesEngineService:
             "category": "FUTURES",
             "sub_category": sub_cat,
             "model_used": model_used,
+            "active_model": model_used,
             "action": action,
             "prob_bullish": round(prob_up, 4),
             "confidence": round(max(prob_up, 1.0 - prob_up) * 100.0, 1),

@@ -18,6 +18,7 @@ import asyncio
 import csv
 import io
 import math
+import os
 import re
 import zipfile
 from dataclasses import dataclass
@@ -787,6 +788,77 @@ class BhavcopyService:
         shortlisted = ranked[:limit]
         candles_by_sym = {item["symbol"]: grouped[item["symbol"]][-250:] for item in shortlisted}
         return shortlisted, candles_by_sym
+
+    @staticmethod
+    async def prefetch_local_daily_candles(
+        symbols: List[str],
+        *,
+        min_bars: int = 120,
+        max_stale_days: int = 5,
+        limit_bars: int = 250,
+    ) -> Dict[str, List[dict]]:
+        """
+        Batch-load local 1D OHLCV candles from PostgreSQL in one indexed query
+        so sector scans (NIFTY_50, BANKING, etc.) avoid hammering Fyers 40 req/min quotas.
+        Returns {} safely in unit tests or when local DB is unpopulated/stale.
+        """
+        if not symbols or os.getenv("PYTEST_CURRENT_TEST"):
+            return {}
+        try:
+            from backend.core.database import AsyncSessionLocal
+            from backend.models.candle import Candle
+
+            clean_targets = list(dict.fromkeys(str(s).strip().upper() for s in symbols if s))
+            if not clean_targets:
+                return {}
+            since_ts = datetime.now(timezone.utc) - timedelta(days=390)
+            fresh_cutoff = datetime.now(timezone.utc) - timedelta(days=max_stale_days)
+
+            async with AsyncSessionLocal() as db:
+                rows = (
+                    await db.execute(
+                        select(
+                            Candle.symbol,
+                            Candle.timestamp,
+                            Candle.open,
+                            Candle.high,
+                            Candle.low,
+                            Candle.close,
+                            Candle.volume,
+                        )
+                        .where(
+                            Candle.timeframe == "1d",
+                            Candle.timestamp >= since_ts,
+                            Candle.symbol.in_(clean_targets),
+                        )
+                        .order_by(Candle.symbol, Candle.timestamp)
+                    )
+                ).all()
+
+            grouped: Dict[str, List[dict]] = {}
+            latest_ts_by_sym: Dict[str, datetime] = {}
+            for sym, ts, o, h, l, c, v in rows:
+                if ts is not None:
+                    ts_aware = ts if getattr(ts, "tzinfo", None) else ts.replace(tzinfo=timezone.utc)
+                    latest_ts_by_sym[sym] = ts_aware
+                grouped.setdefault(sym, []).append({
+                    "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+                    "open": float(o),
+                    "high": float(h),
+                    "low": float(l),
+                    "close": float(c),
+                    "volume": int(v),
+                })
+
+            out: Dict[str, List[dict]] = {}
+            for sym, bars in grouped.items():
+                last_dt = latest_ts_by_sym.get(sym)
+                if len(bars) >= min_bars and last_dt is not None and last_dt >= fresh_cutoff:
+                    out[sym] = bars[-limit_bars:]
+            return out
+        except Exception as exc:
+            logger.debug("Local daily candle prefetch skipped (%s)", exc)
+            return {}
 
     @staticmethod
     async def run_high_profit_near_best_buy_funnel(

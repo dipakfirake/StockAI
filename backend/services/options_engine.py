@@ -152,7 +152,7 @@ class OptionsChainGenerator:
         "SBIN": 750, "SBIN.NS": 750,
         "BHARTIARTL": 475, "BHARTIARTL.NS": 475,
         "ITC": 1600, "ITC.NS": 1600,
-        "TATAMOTORS": 700, "TATAMOTORS.NS": 700,
+        "TATAMOTORS": 700, "TATAMOTORS.NS": 700, "TMPV": 700, "TMPV.NS": 700, "TMCV": 700, "TMCV.NS": 700,
     }
 
     @staticmethod

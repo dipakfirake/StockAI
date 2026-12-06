@@ -6611,3 +6611,24 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - **Frontend:** `tsc && vite build` (`2,003` modules, **`15.30s`**), `vitest --run` (**`6` files, `31 passed`**), `eslint` (**`0` errors, exit code 0**).
 - **Next Safe Step:**
   - User commits local edits (`screener.py`, `SwingScreenerPage.tsx`, docs), pushes `git push origin main`, pulls & rebuilds/restarts `frontend`, `backend`, `celery_worker`, `celery_beat` on Oracle Cloud, flushes `screener*` Redis keys, and hard-refreshes `/screener`.
+
+### Session Entry 137
+- **Timestamp:** 2026-12-06 08:42 IST
+- **User Prompt Summary:** Continuation (`/goal` / `Continue`) to complete the full-system root-cause audit and fix across Equity, Intraday, Futures, and Options screener/market-data/Celery/frontend paths after live production inspection showed `NIFTY_50` returning `10/25`, dead `404` tickers (`TATAMOTORS.NS`/`LTIM.NS`), bull-market false defensive penalties, hairline `50-EMA` holds, truncated `-3` veto text, and `AdvisoryPanel` missing field bindings.
+- **Root-Cause Changes Implemented:**
+  - `backend/data/ingestion/bhavcopy_service.py`: Added `BhavcopyService.prefetch_local_daily_candles(...)` single-query batch loader (`PYTEST_CURRENT_TEST` bypassed cleanly for isolated unit mocks).
+  - `backend/services/market_data.py`: Kept rolling `1d` `limit <= 260` inside single `<= 365d` Fyers chunk (`lookback_days = 364`), bounded rolling Fyers slot wait (`1.5s`) / governor timeout (`4.5s`), replaced fallback `TATAMOTORS.NS` -> `TMPV.NS`.
+  - `backend/tasks/market_tasks.py`: Added `"ALL_INDIA_STRICT_PRETRIGGER"` to `symbols=None` check in `_run_sector_screener_async`.
+  - `backend/services/screener.py`: Replaced `TATAMOTORS.NS` -> `TMPV.NS` (+ added `TMCV.NS` in `AUTO`) and `LTIM.NS` -> `LTM.NS`; added DB daily prefetch for all sectors + PostgreSQL backup fallback; raised `^NSEI` lookback `limit=50` -> `120`; widened `candles_task` timeout `10s -> 14s` and `symbol_timeout` `24s -> 30s`; scoped defensive `-8`/`-5` penalties cleanly (`is_nifty_bearish` vs severe negative-return lag); added `0.992` `50-EMA` tolerance (`ema_50 * 0.992`); prioritized `PULLBACK_DIP_BUY` ahead of generic `BREAKOUT_CONFIRMATION` when extended above `21-EMA` (preserving `is_coiled_pre_breakout` first).
+  - `backend/services/futures_engine.py`, `backend/services/ml/intraday_engine.py`, `backend/services/options_intelligence.py`, `backend/services/options_engine.py`, `backend/api/scanner.py`, `backend/api/market.py`, `backend/services/ai_engine.py`, `backend/data/ingestion/candle_ingestion.py`: Updated `TATAMOTORS.NS` / `LTIM.NS` universes -> `TMPV.NS`, `TMCV.NS`, `LTM.NS`; exposed `"active_model"` across Intraday & Futures engines; bounded `/api/scanner/{intraday,futures,options}` with `Semaphore(4)` + `12s` timeouts + DB daily prefetch.
+  - `frontend/src/utils/screenerDisplay.ts`, `frontend/src/utils/screenerDisplay.test.ts`, `frontend/src/pages/SwingScreenerPage.tsx`, `frontend/src/components/AIAssistantWidget.tsx`, `frontend/src/components/StockSearchBox.tsx`: Added sentence-boundary `extractConciseVetoAdvice()` (preserving `-3.9%` and `₹2317.00` decimals) and `formatAdvisoryLabels()` (`verdict`, `grade`, `risk_tier`, `var_95_daily_pct` with fallbacks); updated quick-search pills `TATAMOTORS.NS` -> `TMPV.NS`.
+  - `backend/tests/test_screener_breadth_and_veto_regression.py`: Added 6 regression tests covering single-chunk Fyers, `TMPV.NS`/`LTM.NS` universes, Celery funnel routing, compounder protection + `50-EMA` tolerance, and Futures+Intraday `active_model` parity.
+- **Verification Results:**
+  - `.\venv\Scripts\python.exe -m py_compile` (all 13 Python files): exited `0`.
+  - `.\venv\Scripts\python.exe -m pytest` (17 suites): `119 passed in 147.17s` (0 failed, 0 warnings).
+  - `.\venv\Scripts\python.exe -m pytest backend/tests/test_fast_direct_yahoo_candles.py backend/tests/test_asgi_screener_smoke.py backend/tests/test_screener_proximity_radar.py -q`: `11 passed in 66.25s`.
+  - Multi-asset category checks: `INTRADAY` `6/6`, `FUTURES` `6/6`, `OPTIONS` `6/6`.
+  - Live 25-stock `NIFTY_50` scan simulation: `25/25` valid (`12 BUY`, `13 HOLD`, `0 SELL`, avg `+6.65%`, R:R `2.0:1`, `BULLISH`, top buy `ICICIBANK.NS`).
+  - Frontend: `npx tsc --noEmit` + `npm run build` (`2004 modules`, `12.66s`), `npx vitest run` (`7 files, 35 passed`), `eslint` (`0` errors).
+- **Next Safe Step:**
+  - User executes `git add` / `git commit` / `git push origin main` locally, pulls & rebuilds/restarts `frontend`, `backend`, `celery_worker`, `celery_beat` on Oracle Cloud VM, flushes `screener*`, `screener_lkg*`, `candles*`, and `stock:insight*` keys in Redis, and hard-refreshes `/screener` across `NIFTY_50`, `AUTO`, `IT`, Intraday, Futures, and Options tabs.

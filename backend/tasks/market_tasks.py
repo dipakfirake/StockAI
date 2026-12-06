@@ -202,7 +202,7 @@ async def _run_sector_screener_async(sector: str, force_refresh: bool, job_id: s
 
     return await ScreenerService._execute_claimed_scan_job(
         job_id=job_id,
-        symbols=None if norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT") else symbols,
+        symbols=None if norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER") else symbols,
         norm_sector=norm_sector,
         force_refresh=force_refresh,
         worker_label="celery",

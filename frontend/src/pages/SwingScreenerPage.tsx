@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { toast } from '../components/Toast'
 import ZerodhaOrderModal from '../components/ZerodhaOrderModal'
+import { extractConciseVetoAdvice, formatAdvisoryLabels } from '../utils/screenerDisplay'
 
 interface TargetLevel {
   level: string
@@ -70,10 +71,10 @@ interface SwingStock {
   qualitative_summary?: string[]
   professional_advisory?: {
     consensus?: string
-    ca_forensic?: { status?: string; notes?: string[] }
-    cfa_valuation?: { status?: string; notes?: string[] }
-    risk_analyst?: { var_95_pct?: number; cvar_95_pct?: number; stress_drawdown_pct?: number; risk_grade?: string }
-    security_analyst?: { clean_clearance?: boolean; status?: string; flags?: string[] }
+    ca_forensic?: { verdict?: string; grade?: string; score?: number; status?: string; notes?: string[] }
+    cfa_valuation?: { verdict?: string; style_tag?: string; score?: number; status?: string; notes?: string[] }
+    risk_analyst?: { risk_tier?: string; var_95_daily_pct?: number; cvar_95_expected_shortfall_pct?: number; var_95_pct?: number; cvar_95_pct?: number; stress_drawdown_pct?: number; risk_grade?: string }
+    security_analyst?: { clean_clearance?: boolean; verdict?: string; score?: number; status?: string; flags?: string[] }
   }
   corporate_action?: {
     adjusted?: boolean
@@ -1222,7 +1223,7 @@ export default function SwingScreenerPage() {
                     {/* Concise Veto / Hold Explanation on Card Surface */}
                     {isHold && !isExpanded && plan.entry_advice && (plan.entry_advice.startsWith('Precision Veto') || plan.entry_advice.startsWith('Expectancy Gate')) && (
                       <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed var(--color-border)', fontSize: 10.5, color: 'var(--color-text-muted)' }}>
-                        {plan.entry_advice.split('.')[0]}
+                        {extractConciseVetoAdvice(plan.entry_advice)}
                       </div>
                     )}
 
@@ -1236,14 +1237,17 @@ export default function SwingScreenerPage() {
                         )}
                         {plan.entry_zone && <div><strong style={{ color: 'var(--color-text-secondary)' }}>Zone:</strong> {plan.entry_zone}</div>}
                         {plan.entry_advice && <div style={{ marginTop: 2 }}>{plan.entry_advice}</div>}
-                        {stock.professional_advisory && (
-                          <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed var(--color-border)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: 4 }}>
-                            <span><strong>CA:</strong> {stock.professional_advisory.ca_forensic?.status || '—'}</span>
-                            <span><strong>CFA:</strong> {stock.professional_advisory.cfa_valuation?.status || '—'}</span>
-                            <span><strong>Risk:</strong> {stock.professional_advisory.risk_analyst?.risk_grade || '—'} (VaR {stock.professional_advisory.risk_analyst?.var_95_pct ?? '—'}%)</span>
-                            <span><strong>Security:</strong> {stock.professional_advisory.security_analyst?.status || '—'}</span>
-                          </div>
-                        )}
+                        {stock.professional_advisory && (() => {
+                          const advLabels = formatAdvisoryLabels(stock.professional_advisory)
+                          return (
+                            <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed var(--color-border)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: 4 }}>
+                              <span><strong>CA:</strong> {advLabels.ca}</span>
+                              <span><strong>CFA:</strong> {advLabels.cfa}</span>
+                              <span><strong>Risk:</strong> {advLabels.risk}</span>
+                              <span><strong>Security:</strong> {advLabels.security}</span>
+                            </div>
+                          )
+                        })()}
                       </div>
                     )}
                   </div>
