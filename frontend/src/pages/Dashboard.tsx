@@ -5,6 +5,7 @@ import { isWebSocketSupportedOnHost, fetchWsTicketUrl } from '../services/websoc
 import { useAuth } from '../AuthContext'
 import { isIndexMatch } from '../components/LiveTicker'
 import { formatNumber2Dec, formatISTTimestamp, cleanBriefMarkdown } from '../utils/formatters'
+import { isBrowserOnline, nextBackoffMs } from '../utils/network'
 import { TrendingUp, TrendingDown, Minus, Activity, Globe, AlertCircle, RefreshCw } from 'lucide-react'
 
 interface Index {
@@ -206,20 +207,23 @@ export default function Dashboard() {
 
     let isMounted = true
     let ws: WebSocket | null = null
+    let reconnectAttempts = 0
 
     const scheduleReconnect = () => {
-      if (!isMounted || !user || !isWebSocketSupportedOnHost()) return
+      if (!isMounted || !user || !isWebSocketSupportedOnHost() || !isBrowserOnline()) return
       if (reconnectTimerRef.current !== null) return
+      reconnectAttempts += 1
+      const delay = nextBackoffMs(reconnectAttempts, 5000, 60000) + Math.round(Math.random() * 500)
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null
         if (isMounted) {
           connectWebSocket()
         }
-      }, 5000)
+      }, delay)
     }
 
     const connectWebSocket = async () => {
-      if (!isMounted || !user || !isWebSocketSupportedOnHost()) return
+      if (!isMounted || !user || !isWebSocketSupportedOnHost() || !isBrowserOnline()) return
 
       if (ws) {
         ws.onopen = null
@@ -242,6 +246,7 @@ export default function Dashboard() {
 
         ws.onopen = () => {
           if (!isMounted) return
+          reconnectAttempts = 0
           if (reconnectTimerRef.current !== null) {
             window.clearTimeout(reconnectTimerRef.current)
             reconnectTimerRef.current = null
@@ -318,10 +323,22 @@ export default function Dashboard() {
       }
     }
 
+    const onOnline = () => {
+      if (!isMounted) return
+      reconnectAttempts = 0
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current)
+        reconnectTimerRef.current = null
+      }
+      connectWebSocket()
+    }
+    window.addEventListener('online', onOnline)
+
     connectWebSocket()
 
     return () => {
       isMounted = false
+      window.removeEventListener('online', onOnline)
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null

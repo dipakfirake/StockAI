@@ -1,5 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { marketApi, _resetIndicesCache } from './api'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { marketApi, notificationsApi, _resetIndicesCache } from './api'
+import { invalidateSwrCache } from '../utils/swrCache'
+import { fetchWsTicketUrl, _resetWsTicketState } from './websocket'
 import { cleanSymbol, isNifty50, isBankNifty, isIndexMatch, formatIndexTickerDelta } from '../components/LiveTicker'
 import axios from 'axios'
 
@@ -320,5 +322,69 @@ describe('LiveTicker symbol normalization and matching across Indian broker feed
     })
     expect(negZero.isPositive).toBe(true)
     expect(negZero.combinedText).toBe('▲ 0.00 (0.00%)')
+  })
+})
+
+describe('notificationsApi SWR coalescing and WebSocket offline ticket discipline', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.unstubAllGlobals()
+    invalidateSwrCache('notifications:')
+    _resetWsTicketState()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('coalesces simultaneous notificationsApi.list({ limit: 20 }) calls into a single request and invalidates on markSeen', async () => {
+    const apiInstance = (axios.create() as any)
+    apiInstance.get.mockResolvedValueOnce({
+      data: { notifications: [{ id: 1, title: 'Alert' }], unseen_count: 1, unread_count: 1 },
+    })
+    apiInstance.post.mockResolvedValueOnce({ data: { status: 'ok' } })
+
+    const [r1, r2, r3] = await Promise.all([
+      notificationsApi.list({ limit: 20 }),
+      notificationsApi.list({ limit: 20 }),
+      notificationsApi.list({ limit: 20 }),
+    ])
+
+    expect(apiInstance.get).toHaveBeenCalledTimes(1)
+    expect(r1.data.unseen_count).toBe(1)
+    expect(r2.data.unseen_count).toBe(1)
+    expect(r3.data.unseen_count).toBe(1)
+
+    await notificationsApi.markSeen()
+    apiInstance.get.mockResolvedValueOnce({
+      data: { notifications: [{ id: 1, title: 'Alert', is_seen: true }], unseen_count: 0, unread_count: 1 },
+    })
+    const refreshed = await notificationsApi.list({ limit: 20 })
+    expect(apiInstance.get).toHaveBeenCalledTimes(2)
+    expect(refreshed.data.unseen_count).toBe(0)
+  })
+
+  it('skips ws-ticket requests completely while browser is offline and enters cooldown on 403', async () => {
+    const apiInstance = (axios.create() as any)
+    vi.stubGlobal('window', {
+      location: { hostname: 'stockai-live.duckdns.org', protocol: 'https:', host: 'stockai-live.duckdns.org' },
+      dispatchEvent: vi.fn(),
+    })
+    vi.stubGlobal('navigator', { onLine: false })
+
+    const offlineUrl = await fetchWsTicketUrl()
+    expect(offlineUrl).toBeNull()
+    expect(apiInstance.post).not.toHaveBeenCalled()
+
+    vi.stubGlobal('navigator', { onLine: true })
+    apiInstance.post.mockRejectedValueOnce({ response: { status: 403 } })
+    const forbiddenUrl = await fetchWsTicketUrl()
+    expect(forbiddenUrl).toBeNull()
+    expect(apiInstance.post).toHaveBeenCalledTimes(1)
+
+    // Subsequent call within 60s cooldown must not spam /auth/ws-ticket
+    const cooledDownUrl = await fetchWsTicketUrl()
+    expect(cooledDownUrl).toBeNull()
+    expect(apiInstance.post).toHaveBeenCalledTimes(1)
   })
 })

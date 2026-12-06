@@ -16,6 +16,7 @@ import { TrendlinePrimitive, Point } from '../components/DrawingEngine'
 import { formatINR, formatNumber2Dec } from '../utils/formatters'
 import { useLocalStorage } from '../hooks/useLocalStorage'
 import { deobfuscateTicker, sanitizeBrowserUrl } from '../utils/urlSecurity'
+import { isBrowserOnline, nextBackoffMs } from '../utils/network'
 import {
   CHART_INDICATOR_CATALOG,
   DEFAULT_INDICATOR_TOGGLES,
@@ -1286,11 +1287,11 @@ export default function ChartPage() {
     let isMounted = true
 
     const scheduleReconnect = () => {
-      if (!user || !isWebSocketSupportedOnHost() || !isMounted) return
+      if (!user || !isWebSocketSupportedOnHost() || !isMounted || !isBrowserOnline()) return
       if (reconnectTimerRef.current !== null) return
 
       reconnectAttemptsRef.current += 1
-      const delay = Math.min(15000, 1000 * Math.pow(1.5, reconnectAttemptsRef.current - 1)) + Math.random() * 500
+      const delay = nextBackoffMs(reconnectAttemptsRef.current, 1500, 60000) + Math.random() * 500
 
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null
@@ -1299,7 +1300,7 @@ export default function ChartPage() {
     }
 
     const connectWebSocket = async () => {
-      if (!user || !isMounted) return
+      if (!user || !isMounted || !isBrowserOnline()) return
 
       if (wsRef.current) {
         const socket = wsRef.current
@@ -1436,10 +1437,22 @@ export default function ChartPage() {
       }
     }
 
+    const onOnline = () => {
+      if (!isMounted) return
+      reconnectAttemptsRef.current = 0
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current)
+        reconnectTimerRef.current = null
+      }
+      connectWebSocket()
+    }
+    window.addEventListener('online', onOnline)
+
     connectWebSocket()
 
     return () => {
       isMounted = false
+      window.removeEventListener('online', onOnline)
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null

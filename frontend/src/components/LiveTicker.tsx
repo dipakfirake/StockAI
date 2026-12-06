@@ -4,6 +4,7 @@ import { isWebSocketSupportedOnHost, fetchWsTicketUrl } from '../services/websoc
 import { useAuth } from '../AuthContext'
 import { NavLink } from 'react-router-dom'
 import { formatNumber2Dec } from '../utils/formatters'
+import { isBrowserOnline, isNetworkErrorLike, nextBackoffMs } from '../utils/network'
 
 interface IndexData {
   name: string
@@ -122,10 +123,11 @@ export default function LiveTicker() {
   useEffect(() => {
     let isMounted = true
     let ws: WebSocket | null = null
+    let reconnectAttempts = 0
 
     // Fetch initial baseline index data via single consolidated request
     async function fetchIndices() {
-      if (!isMounted) return
+      if (!isMounted || !isBrowserOnline()) return
       try {
         const res = await marketApi.getIndices()
         if (!isMounted || !res || !res.data) return
@@ -177,7 +179,11 @@ export default function LiveTicker() {
         }
       } catch (e: any) {
         if (e.name !== 'CanceledError' && e.message !== 'Request aborted' && e.code !== 'ERR_CANCELED') {
-          console.error('Error fetching indices:', e)
+          if (isNetworkErrorLike(e)) {
+            console.debug('Indices fetch skipped while offline/disconnected')
+          } else {
+            console.error('Error fetching indices:', e)
+          }
         }
       }
     }
@@ -203,19 +209,24 @@ export default function LiveTicker() {
     }
 
     const scheduleReconnect = () => {
-      if (!isMounted || !user || !supportsWs) return
+      if (!isMounted || !user || !supportsWs || !isBrowserOnline()) return
       if (reconnectTimerRef.current !== null) return
+      reconnectAttempts += 1
+      const delay = nextBackoffMs(reconnectAttempts, 5000, 60000) + Math.round(Math.random() * 500)
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null
         if (isMounted) {
           connectWebSocket()
         }
-      }, 5000)
+      }, delay)
     }
 
     const connectWebSocket = async () => {
       if (!isMounted || !user || !supportsWs) {
         startFallbackPolling()
+        return
+      }
+      if (!isBrowserOnline()) {
         return
       }
 
@@ -247,6 +258,7 @@ export default function LiveTicker() {
 
         ws.onopen = () => {
           if (!isMounted) return
+          reconnectAttempts = 0
           // Push-driven price updates active; stop fallback polling
           stopFallbackPolling()
           if (reconnectTimerRef.current !== null) {
@@ -350,10 +362,23 @@ export default function LiveTicker() {
       }
     }
 
+    const handleOnline = () => {
+      if (!isMounted) return
+      reconnectAttempts = 0
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current)
+        reconnectTimerRef.current = null
+      }
+      fetchIndices()
+      connectWebSocket()
+    }
+    window.addEventListener('online', handleOnline)
+
     connectWebSocket()
 
     return () => {
       isMounted = false
+      window.removeEventListener('online', handleOnline)
       stopFallbackPolling()
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current)

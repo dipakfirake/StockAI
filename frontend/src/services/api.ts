@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { swrFetch, invalidateSwrCache } from '../utils/swrCache'
+import { isBrowserOnline, readCookieValue } from '../utils/network'
 
 const BASE_URL = '/api'
 
@@ -19,19 +20,6 @@ export function getAdminStepUpToken(): string | null {
     return null
   }
   return _inMemoryAdminStepUpToken
-}
-
-function readCookieValue(name: string): string | null {
-  if (typeof document === 'undefined' || !document.cookie) return null
-  const prefix = `${name}=`
-  const parts = document.cookie.split(';')
-  for (const part of parts) {
-    const trimmed = part.trim()
-    if (trimmed.startsWith(prefix)) {
-      return decodeURIComponent(trimmed.slice(prefix.length))
-    }
-  }
-  return null
 }
 
 const api = axios.create({
@@ -81,7 +69,7 @@ api.interceptors.response.use(
     const isServerRestart = err.response && (err.response.status === 502 || err.response.status === 503 || err.response.status === 504)
 
     // If client browser is completely offline, do not execute retries that flood the console
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (!isBrowserOnline()) {
       return Promise.reject(err)
     }
 
@@ -256,11 +244,31 @@ export const alertsApi = {
 
 // ===== Persistent Notifications Inbox endpoints =====
 export const notificationsApi = {
-  list: (params?: { category?: string; unread_only?: boolean; limit?: number }) =>
-    api.get('/notifications', { params }),
-  markSeen: () => api.post('/notifications/mark-seen'),
-  markAllRead: () => api.post('/notifications/mark-all-read'),
-  markRead: (notificationId: number) => api.post(`/notifications/${notificationId}/read`),
+  list: (params?: { category?: string; unread_only?: boolean; limit?: number }, forceRefresh = false) => {
+    const limit = params?.limit ?? 20
+    const cat = params?.category || 'ALL'
+    const unread = Boolean(params?.unread_only)
+    return swrFetch(
+      `notifications:list:${cat}:${unread}:${limit}`,
+      () => api.get('/notifications', { params }),
+      { ttlMs: 8000, forceRefresh },
+    )
+  },
+  markSeen: () =>
+    api.post('/notifications/mark-seen').then((res) => {
+      invalidateSwrCache('notifications:')
+      return res
+    }),
+  markAllRead: () =>
+    api.post('/notifications/mark-all-read').then((res) => {
+      invalidateSwrCache('notifications:')
+      return res
+    }),
+  markRead: (notificationId: number) =>
+    api.post(`/notifications/${notificationId}/read`).then((res) => {
+      invalidateSwrCache('notifications:')
+      return res
+    }),
 }
 
 // ===== Paper trading endpoints =====

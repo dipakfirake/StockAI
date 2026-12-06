@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { presenceApi } from '../services/api'
+import { isBrowserOnline, readCookieValue } from '../utils/network'
 
 export interface LiveUserSession {
   session_id: string
@@ -43,7 +44,7 @@ export function usePresence(user: any) {
 
   const sendHeartbeat = useCallback(async () => {
     const sessionId = sessionIdRef.current
-    if (!sessionId || document.visibilityState === 'hidden' || (typeof navigator !== 'undefined' && !navigator.onLine)) return
+    if (!sessionId || document.visibilityState === 'hidden' || !isBrowserOnline()) return
     if (heartbeatInFlightRef.current || Date.now() < backoffUntilRef.current) return
 
     const isAdmin = Boolean(user?.is_admin)
@@ -70,9 +71,15 @@ export function usePresence(user: any) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
     const abortTimer = controller ? setTimeout(() => controller.abort(), 5000) : null
     try {
+      const csrfToken = readCookieValue('stockai_csrf_token')
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken
+      }
       const res = await fetch('/api/presence/heartbeat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers,
         body: JSON.stringify(payload),
         signal: controller?.signal,
       })
@@ -82,8 +89,8 @@ export function usePresence(user: any) {
         if (typeof data.count === 'number' && data.count > 0) {
           setLiveCount(data.count)
         }
-      } else if (res.status >= 500 || res.status === 429) {
-        // Back off 60s on transient gateway saturation to avoid piling up requests
+      } else if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+        // Back off 60s on auth/CSRF/rate-limit/gateway responses to prevent console error storms
         backoffUntilRef.current = Date.now() + 60000
       }
     } catch {
@@ -96,7 +103,7 @@ export function usePresence(user: any) {
 
   const sendLeaveBeacon = useCallback(() => {
     const sessionId = sessionIdRef.current
-    if (!sessionId) return
+    if (!sessionId || !isBrowserOnline()) return
 
     const url = '/api/presence/leave'
     const payload = JSON.stringify({ session_id: sessionId })
@@ -157,10 +164,17 @@ export function usePresence(user: any) {
     const handlePageHide = () => {
       sendLeaveBeacon()
     }
+    const handleOnline = () => {
+      backoffUntilRef.current = 0
+      if (document.visibilityState === 'visible') {
+        sendHeartbeat()
+      }
+    }
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
     window.addEventListener('pagehide', handlePageHide)
     window.addEventListener('beforeunload', handlePageHide)
+    window.addEventListener('online', handleOnline)
 
     // 4. Ultra-lightweight 25-second heartbeat cadence while visible (prevents app slowdown)
     const interval = setInterval(() => {
@@ -173,6 +187,7 @@ export function usePresence(user: any) {
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       window.removeEventListener('pagehide', handlePageHide)
       window.removeEventListener('beforeunload', handlePageHide)
+      window.removeEventListener('online', handleOnline)
       clearInterval(interval)
       sendLeaveBeacon()
     }

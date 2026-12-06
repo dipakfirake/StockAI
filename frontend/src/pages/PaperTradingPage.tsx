@@ -7,6 +7,7 @@ import HoldingDetailModal from '../components/HoldingDetailModal'
 import MarketDepthModal from '../components/MarketDepthModal'
 import { formatINR, formatNumber2Dec, getPnlColor, getPnlClass, getPnlSign } from '../utils/formatters'
 import { sanitizeBrowserUrl } from '../utils/urlSecurity'
+import { isBrowserOnline } from '../utils/network'
 
 export default function PaperTradingPage() {
   const location = useLocation()
@@ -61,8 +62,12 @@ export default function PaperTradingPage() {
   useEffect(() => { loadTrades() }, [])
   
   useEffect(() => {
-    const symbol = form.symbol.trim()
-    if (!symbol) { setQuote(null); return }
+    const symbol = form.symbol.trim().toUpperCase()
+    const isResolvedSymbol = Boolean(symbol) && (symbol.includes('.') || symbol.startsWith('^'))
+    if (!isResolvedSymbol || !isBrowserOnline()) {
+      if (!symbol) setQuote(null)
+      return
+    }
     const timer = window.setTimeout(async () => {
       try { setQuote((await stocksApi.getQuote(symbol)).data) } catch { setQuote(null) }
     }, 350)

@@ -85,6 +85,22 @@ class MfaVerifyLoginRequest(BaseModel):
     code: str
 
 
+def _set_csrf_cookie(response: Response, req: Request, max_age: int) -> None:
+    is_https = (
+        getattr(req.url, "scheme", "") == "https"
+        or req.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=secrets.token_urlsafe(24),
+        httponly=False,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+        max_age=max_age,
+    )
+
+
 def _attach_auth_cookies(response: Response, req: Request, token: str) -> None:
     """Attach HttpOnly session JWT + double-submit CSRF cookie cleanly across HTTP dev and HTTPS prod."""
     is_https = (
@@ -101,15 +117,7 @@ def _attach_auth_cookies(response: Response, req: Request, token: str) -> None:
         path="/",
         max_age=max_age,
     )
-    response.set_cookie(
-        key=CSRF_COOKIE_NAME,
-        value=secrets.token_urlsafe(24),
-        httponly=False,
-        samesite="lax",
-        secure=is_https,
-        path="/",
-        max_age=max_age,
-    )
+    _set_csrf_cookie(response, req, max_age)
 
 
 def _build_user_payload(user: User) -> dict:
@@ -706,8 +714,12 @@ async def issue_ws_ticket(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/me")
-async def get_me(current_user: User = Depends(get_current_user)):
+async def get_me(req: Request, response: Response, current_user: User = Depends(get_current_user)):
     """Get current user profile with role, MFA state, and pro status."""
+    # Self-heal legacy HttpOnly cookie sessions that predate CSRF cookie issuance
+    if req.cookies.get(AUTH_COOKIE_NAME) and not req.cookies.get(CSRF_COOKIE_NAME):
+        max_age = max(300, int(settings.ACCESS_TOKEN_EXPIRE_MINUTES) * 60)
+        _set_csrf_cookie(response, req, max_age)
     return _build_user_payload(current_user)
 
 

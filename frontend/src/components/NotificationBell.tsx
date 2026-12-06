@@ -13,6 +13,7 @@ import {
   BellRing,
 } from 'lucide-react'
 import { notificationsApi } from '../services/api'
+import { isBrowserOnline } from '../utils/network'
 import {
   isNotifSoundEnabled,
   setNotifSoundEnabled,
@@ -39,9 +40,10 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
   const prevUnseenRef = useRef<number | null>(null)
   const seenToastIdsRef = useRef<Set<number>>(new Set())
 
-  const fetchNotifications = async (notifyIfIncreased: boolean = true) => {
+  const fetchNotifications = async (notifyIfIncreased: boolean = true, forceRefresh: boolean = false) => {
+    if (!isBrowserOnline()) return
     try {
-      const res = await notificationsApi.list({ limit: 20 })
+      const res = await notificationsApi.list({ limit: 20 }, forceRefresh)
       const list: any[] = res.data?.notifications || []
       const nextUnseen = Number(res.data?.unseen_count ?? 0)
       const nextUnread = Number(res.data?.unread_count ?? 0)
@@ -75,24 +77,29 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
   }
 
   useEffect(() => {
-    fetchNotifications(false)
+    fetchNotifications(false, false)
 
-    const timer = window.setInterval(() => fetchNotifications(true), 25000)
-    const onUpdate = () => fetchNotifications(false)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') fetchNotifications(true, false)
+    }, 25000)
+    const onUpdate = () => fetchNotifications(false, true)
     const onPrefs = () => {
       setSoundOn(isNotifSoundEnabled())
       setPushOn(isNotifPushEnabled())
     }
-    const onFocus = () => fetchNotifications(true)
+    const onFocus = () => fetchNotifications(true, false)
+    const onOnline = () => fetchNotifications(true, true)
 
     window.addEventListener('stockai:notifications-updated', onUpdate)
     window.addEventListener('stockai:notif-prefs-changed', onPrefs)
     window.addEventListener('focus', onFocus)
+    window.addEventListener('online', onOnline)
     return () => {
       window.clearInterval(timer)
       window.removeEventListener('stockai:notifications-updated', onUpdate)
       window.removeEventListener('stockai:notif-prefs-changed', onPrefs)
       window.removeEventListener('focus', onFocus)
+      window.removeEventListener('online', onOnline)
     }
   }, [])
 

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Search, Loader2 } from 'lucide-react'
 import { stocksApi } from '../services/api'
+import { isBrowserOnline, isNetworkErrorLike } from '../utils/network'
 
 interface SearchResult {
   symbol: string
@@ -92,6 +93,11 @@ export default function StockSearchBox({
     }
     const delayDebounceFn = setTimeout(async () => {
       if (query.trim().length >= 2) {
+        if (!isBrowserOnline()) {
+          setResults(getFallbackResults(query))
+          if (userTypedRef.current) setIsOpen(true)
+          return
+        }
         setIsLoading(true)
         try {
           const res = await stocksApi.search(query)
@@ -102,7 +108,9 @@ export default function StockSearchBox({
           setResults(apiResults.length > 0 ? apiResults : getFallbackResults(query))
           if (userTypedRef.current) setIsOpen(true)
         } catch (error) {
-          console.error("Search failed:", error)
+          if (!isNetworkErrorLike(error)) {
+            console.error("Search failed:", error)
+          }
           setResults(getFallbackResults(query))
           if (userTypedRef.current) setIsOpen(true)
         } finally {
@@ -160,6 +168,12 @@ export default function StockSearchBox({
           onChange={(e) => {
             userTypedRef.current = true
             handleQueryChange(e.target.value)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && isOpen && results.length > 0) {
+              e.preventDefault()
+              handleSelect(results[0].symbol)
+            }
           }}
           onFocus={() => { if (results.length > 0) setIsOpen(true) }}
           aria-autocomplete="list"

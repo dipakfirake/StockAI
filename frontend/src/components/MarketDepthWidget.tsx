@@ -85,8 +85,8 @@ export default function MarketDepthWidget({
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       consecutiveErrorsRef.current += 1;
       setError(err?.response?.data?.detail || 'Failed to load market depth');
-      // Exponential backoff if repeated errors occur to prevent UI console churn
-      if (consecutiveErrorsRef.current >= 2 && timerRef.current !== null) {
+      // Exponential backoff on transition to repeated errors (avoid resetting interval every poll)
+      if (consecutiveErrorsRef.current === 2 && timerRef.current !== null) {
         window.clearInterval(timerRef.current);
         timerRef.current = window.setInterval(() => {
           fetchDepth();
@@ -100,6 +100,7 @@ export default function MarketDepthWidget({
 
   useEffect(() => {
     const handleOnline = () => {
+      consecutiveErrorsRef.current = 0;
       fetchDepth(true);
     };
     window.addEventListener('online', handleOnline);

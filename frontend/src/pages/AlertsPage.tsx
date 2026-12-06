@@ -2,6 +2,7 @@ import { useEffect, useState, useMemo } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { sanitizeBrowserUrl } from '../utils/urlSecurity'
 import { alertsApi, stocksApi, paperTradingApi, notificationsApi } from '../services/api'
+import { isBrowserOnline, isNetworkErrorLike } from '../utils/network'
 import { 
   Bell, PlusCircle, Trash2, BellOff, ShieldAlert, ShieldCheck, 
   Target, TrendingUp, TrendingDown, RefreshCw, AlertTriangle, 
@@ -222,36 +223,45 @@ export default function AlertsPage() {
   }
 
   const loadRadar = async (sec = radarSector, prox = radarProximityPct, stg = radarStage, silent = false, forceRefresh = false) => {
+    if (!isBrowserOnline()) {
+      if (!silent) setLoadingRadar(false)
+      return
+    }
     if (!silent) setLoadingRadar(true)
     try {
       const res = await alertsApi.getScreenerRadar(sec, prox, 60.0, stg, forceRefresh)
       setRadarData(res.data || { candidates: [], summary: { at_best_buy: 0, near_best_buy: 0, approaching: 0, sell_pre_alerts: 0, pre_buy_prime: 0 }, total_candidates: 0 })
     } catch (err: any) {
-      console.error('Failed to load screener proximity radar:', err)
+      if (!isNetworkErrorLike(err)) {
+        console.error('Failed to load screener proximity radar:', err)
+      }
     } finally {
       if (!silent) setLoadingRadar(false)
     }
   }
 
   async function handleLaunchGttForSymbol(sym: string) {
-    if (!sym) return
+    const clean = sym.trim().toUpperCase()
+    if (!clean) return
+    const targetSym = clean.includes('.') || clean.startsWith('^') ? clean : `${clean}.NS`
     setFetchingGttQuote(true)
     try {
-      const res = await stocksApi.getQuote(sym.toUpperCase())
+      const res = await stocksApi.getQuote(targetSym)
       const quote = res.data
       const price = quote?.price || 100.0
       setGttOrderData({
-        symbol: sym.toUpperCase(),
-        name: quote?.name || sym.toUpperCase(),
+        symbol: targetSym,
+        name: quote?.name || targetSym,
         currentPrice: price,
         bestBuyPrice: price,
         targetPrice: Number((price * 1.08).toFixed(2)),
         stopLoss: Number((price * 0.95).toFixed(2)),
       })
       setShowGttSearchPrompt(false)
+      setGttSymbol('')
       setGttOrderModalOpen(true)
     } catch (e: any) {
-      toast.error('Failed to load quote', e?.message || 'Symbol not found')
+      toast.error('Failed to load quote', e?.response?.data?.detail || e?.message || 'Symbol not found')
     } finally {
       setFetchingGttQuote(false)
     }
@@ -280,6 +290,10 @@ export default function AlertsPage() {
   }, [location.state])
 
   async function loadInboxNotifications(markSeenIfOpen: boolean = false) {
+    if (!isBrowserOnline()) {
+      setLoadingInbox(false)
+      return
+    }
     setLoadingInbox(true)
     try {
       const res = await notificationsApi.list({
@@ -301,7 +315,9 @@ export default function AlertsPage() {
       setInboxUnseenCount(unseen)
       setInboxUnreadCount(unread)
     } catch (err) {
-      console.error('Failed to load notifications inbox:', err)
+      if (!isNetworkErrorLike(err)) {
+        console.error('Failed to load notifications inbox:', err)
+      }
     } finally {
       setLoadingInbox(false)
     }
@@ -314,17 +330,26 @@ export default function AlertsPage() {
 
     // Poll live holdings every 10 seconds for real-time risk tracking
     const timer = setInterval(() => {
-      loadHoldingsMonitor(true)
+      if (document.visibilityState !== 'hidden' && isBrowserOnline()) {
+        loadHoldingsMonitor(true)
+      }
     }, 10000)
+    const onOnline = () => {
+      loadAlerts()
+      loadHoldingsMonitor(true)
+      loadInboxNotifications(activeTab === 'INBOX')
+    }
     const onNotifEvt = () => loadInboxNotifications(activeTab === 'INBOX')
     const onPrefEvt = () => {
       setSoundEnabled(isNotifSoundEnabled())
       setPushEnabled(isNotifPushEnabled())
     }
+    window.addEventListener('online', onOnline)
     window.addEventListener('stockai:notifications-updated', onNotifEvt)
     window.addEventListener('stockai:notif-prefs-changed', onPrefEvt)
     return () => {
       clearInterval(timer)
+      window.removeEventListener('online', onOnline)
       window.removeEventListener('stockai:notifications-updated', onNotifEvt)
       window.removeEventListener('stockai:notif-prefs-changed', onPrefEvt)
     }
@@ -335,17 +360,27 @@ export default function AlertsPage() {
   }, [activeTab, inboxCategory, inboxUnreadOnly])
 
   async function loadAlerts() {
+    if (!isBrowserOnline()) {
+      setLoadingAlerts(false)
+      return
+    }
     try {
       const res = await alertsApi.list()
       setAlerts(res.data.alerts || [])
     } catch (err: any) {
-      console.error('Failed to load alerts:', err)
+      if (!isNetworkErrorLike(err)) {
+        console.error('Failed to load alerts:', err)
+      }
     } finally {
       setLoadingAlerts(false)
     }
   }
 
   async function loadHoldingsMonitor(silent = false) {
+    if (!isBrowserOnline()) {
+      if (!silent) setLoadingHoldings(false)
+      return
+    }
     if (!silent) setLoadingHoldings(true)
     try {
       const [res, exitRes] = await Promise.allSettled([
@@ -360,7 +395,9 @@ export default function AlertsPage() {
         setExitRadarSignals(exitRes.value.data?.exit_alerts || [])
       }
     } catch (err: any) {
-      console.error('Failed to load holdings risk monitor:', err)
+      if (!isNetworkErrorLike(err)) {
+        console.error('Failed to load holdings risk monitor:', err)
+      }
     } finally {
       if (!silent) setLoadingHoldings(false)
     }
@@ -1548,7 +1585,8 @@ export default function AlertsPage() {
                 autoNavigate={false} 
                 clearOnSelect={false}
                 value={gttSymbol} 
-                onChange={(val) => {
+                onChange={(val) => setGttSymbol(val)}
+                onSelect={(val) => {
                   setGttSymbol(val)
                   handleLaunchGttForSymbol(val)
                 }} 

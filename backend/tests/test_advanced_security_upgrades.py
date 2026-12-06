@@ -413,6 +413,34 @@ async def test_httponly_cookie_csrf_revocation_token_version_and_ws_ticket():
                 ws_ticket = ticket_res.json()["ws_ticket"]
                 assert ticket_res.json()["expires_in"] == 45
 
+                # 4b. Cookie POST /api/presence/heartbeat requires CSRF and self-heals via /api/auth/me
+                hb_block = await client.post(
+                    "/api/presence/heartbeat",
+                    json={"session_id": "tab-csrf-test", "path": "/alerts"},
+                )
+                assert hb_block.status_code == 403
+                assert "CSRF" in hb_block.json()["detail"]
+
+                hb_ok = await client.post(
+                    "/api/presence/heartbeat",
+                    json={"session_id": "tab-csrf-test", "path": "/alerts"},
+                    headers={"X-CSRF-Token": csrf_cookie},
+                )
+                assert hb_ok.status_code == 200
+                assert hb_ok.json()["status"] == "active"
+
+                client.cookies.delete(CSRF_COOKIE_NAME)
+                healed_me = await client.get("/api/auth/me")
+                assert healed_me.status_code == 200
+                healed_csrf = client.cookies.get(CSRF_COOKIE_NAME)
+                assert healed_csrf
+                hb_healed = await client.post(
+                    "/api/presence/heartbeat",
+                    json={"session_id": "tab-csrf-test", "path": "/alerts"},
+                    headers={"X-CSRF-Token": healed_csrf},
+                )
+                assert hb_healed.status_code == 200
+
                 # Single-purpose ws_ticket MUST NOT be accepted as a session JWT on HTTP routes
                 bad_scope = await client.get(
                     "/api/auth/me",

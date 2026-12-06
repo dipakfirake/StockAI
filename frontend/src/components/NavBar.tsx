@@ -29,6 +29,7 @@ import { useAuth } from '../AuthContext'
 import { useTheme } from '../ThemeContext'
 import { adminApi, notificationsApi } from '../services/api'
 import { triggerDesktopPushNotification } from '../utils/notificationSound'
+import { isBrowserOnline } from '../utils/network'
 import StockSearchBox from './StockSearchBox'
 import LiveTicker from './LiveTicker'
 import WatchlistSidebar from './WatchlistSidebar'
@@ -70,21 +71,26 @@ export default function NavBar() {
       setAdminUnseenCount(0)
       return
     }
-    const loadUserBadge = async () => {
+    const loadUserBadge = async (forceRefresh = false) => {
+      if (!isBrowserOnline()) return
       try {
-        const res = await notificationsApi.list({ limit: 5 })
+        const res = await notificationsApi.list({ limit: 20 }, forceRefresh)
         setUserUnseenCount(Number(res.data?.unseen_count ?? 0))
       } catch {
         // ignore
       }
     }
-    loadUserBadge()
-    const uTimer = window.setInterval(loadUserBadge, 30000)
-    window.addEventListener('stockai:notifications-updated', loadUserBadge)
+    const onNotifUpdated = () => loadUserBadge(true)
+    const onPeriodicUserBadge = () => {
+      if (document.visibilityState !== 'hidden') loadUserBadge(false)
+    }
+    loadUserBadge(false)
+    const uTimer = window.setInterval(onPeriodicUserBadge, 30000)
+    window.addEventListener('stockai:notifications-updated', onNotifUpdated)
 
     let aTimer: number | null = null
     const loadAdminBadge = async () => {
-      if (!isAdmin) return
+      if (!isAdmin || !isBrowserOnline()) return
       try {
         const res = await adminApi.getAlertsHub({ limit: 5 })
         const nextUnseen = Number(res.data?.unseen_count ?? 0)
@@ -109,15 +115,24 @@ export default function NavBar() {
         // ignore
       }
     }
+    const onPeriodicAdminBadge = () => {
+      if (document.visibilityState !== 'hidden') loadAdminBadge()
+    }
+    const onOnline = () => {
+      loadUserBadge(true)
+      if (isAdmin) loadAdminBadge()
+    }
+    window.addEventListener('online', onOnline)
     if (isAdmin) {
       loadAdminBadge()
-      aTimer = window.setInterval(loadAdminBadge, 30000)
+      aTimer = window.setInterval(onPeriodicAdminBadge, 30000)
       window.addEventListener('stockai:admin-alerts-updated', loadAdminBadge)
     }
 
     return () => {
       window.clearInterval(uTimer)
-      window.removeEventListener('stockai:notifications-updated', loadUserBadge)
+      window.removeEventListener('stockai:notifications-updated', onNotifUpdated)
+      window.removeEventListener('online', onOnline)
       if (aTimer !== null) window.clearInterval(aTimer)
       if (isAdmin) window.removeEventListener('stockai:admin-alerts-updated', loadAdminBadge)
     }

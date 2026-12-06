@@ -7,6 +7,7 @@ import { formatINR } from '../utils/formatters';
 import { isWebSocketSupportedOnHost, fetchWsTicketUrl } from '../services/websocket';
 import { useAuth } from '../AuthContext';
 import MarketDepthModal from './MarketDepthModal';
+import { isBrowserOnline, isNetworkErrorLike, nextBackoffMs } from '../utils/network';
 import './WatchlistSidebar.css';
 
 interface WatchlistSidebarProps {
@@ -42,6 +43,10 @@ export default function WatchlistSidebar({ isOpen, onClose }: WatchlistSidebarPr
   stocksRef.current = stocks;
 
   const fetchWatchlist = async () => {
+    if (!isBrowserOnline()) {
+      setLoading(false);
+      return;
+    }
     try {
       const res = await watchlistApi.get();
       const list = res.data.stocks || [];
@@ -59,7 +64,9 @@ export default function WatchlistSidebar({ isOpen, onClose }: WatchlistSidebarPr
         });
       }
     } catch (err) {
-      console.error("Watchlist fetch error", err);
+      if (!isNetworkErrorLike(err)) {
+        console.error("Watchlist fetch error", err);
+      }
     } finally {
       setLoading(false);
     }
@@ -79,12 +86,12 @@ export default function WatchlistSidebar({ isOpen, onClose }: WatchlistSidebarPr
   }, []);
 
   const scheduleReconnect = useCallback(() => {
-    if (!isAuthedRef.current || !isWebSocketSupportedOnHost()) return;
+    if (!isAuthedRef.current || !isWebSocketSupportedOnHost() || !isBrowserOnline()) return;
     if (reconnectTimerRef.current !== null) return;
 
     reconnectAttemptsRef.current += 1;
-    // Exponential backoff: 1s, 1.5s, 2.25s, max 15s with 0-500ms jitter
-    const delay = Math.min(15000, 1000 * Math.pow(1.5, reconnectAttemptsRef.current - 1)) + Math.random() * 500;
+    // Exponential backoff: 2s, 4s, 8s, max 30s with jitter
+    const delay = nextBackoffMs(reconnectAttemptsRef.current, 2000, 30000) + Math.random() * 500;
 
     reconnectTimerRef.current = window.setTimeout(() => {
       reconnectTimerRef.current = null;
@@ -95,6 +102,9 @@ export default function WatchlistSidebar({ isOpen, onClose }: WatchlistSidebarPr
   const connectWs = useCallback(async () => {
     if (!isAuthedRef.current || !isWebSocketSupportedOnHost()) {
       startFallbackPoll();
+      return;
+    }
+    if (!isBrowserOnline()) {
       return;
     }
 
@@ -214,8 +224,15 @@ export default function WatchlistSidebar({ isOpen, onClose }: WatchlistSidebarPr
     setLoading(true);
     fetchWatchlist();
     connectWs();
+    const onOnline = () => {
+      reconnectAttemptsRef.current = 0;
+      fetchWatchlist();
+      connectWs();
+    };
+    window.addEventListener('online', onOnline);
 
     return () => {
+      window.removeEventListener('online', onOnline);
       wsAttemptIdRef.current += 1;
       stopFallbackPoll();
       if (reconnectTimerRef.current !== null) {

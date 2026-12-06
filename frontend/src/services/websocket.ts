@@ -3,6 +3,7 @@
  * so persistent JWTs never sit in localStorage or appear in WebSocket URLs.
  */
 import { authApi } from './api'
+import { isBrowserOnline } from '../utils/network'
 
 export const isWebSocketSupportedOnHost = (): boolean => {
   if (typeof window !== 'undefined') {
@@ -14,14 +15,35 @@ export const isWebSocketSupportedOnHost = (): boolean => {
 }
 
 let _pendingTicketPromise: Promise<string | null> | null = null
+let _ticketCooldownUntil = 0
+
+export function _resetWsTicketState(): void {
+  _pendingTicketPromise = null
+  _ticketCooldownUntil = 0
+}
 
 export async function fetchWsTicketUrl(): Promise<string | null> {
-  if (typeof window === 'undefined' || !isWebSocketSupportedOnHost()) return null
+  if (typeof window === 'undefined' || !isWebSocketSupportedOnHost() || !isBrowserOnline()) return null
+  if (Date.now() < _ticketCooldownUntil) return null
   if (!_pendingTicketPromise) {
     _pendingTicketPromise = authApi
       .getWsTicket()
-      .then((res) => res.data?.ws_ticket || null)
-      .catch(() => null)
+      .then((res) => {
+        _ticketCooldownUntil = 0
+        return res.data?.ws_ticket || null
+      })
+      .catch((err: any) => {
+        const status = err?.response?.status
+        if (status === 401 || status === 403) {
+          _ticketCooldownUntil = Date.now() + 60000
+          if (status === 401 && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('auth_session_expired'))
+          }
+        } else {
+          _ticketCooldownUntil = Date.now() + 4000
+        }
+        return null
+      })
       .finally(() => {
         setTimeout(() => {
           _pendingTicketPromise = null
@@ -46,8 +68,8 @@ class AlertWebSocket {
   private maxAttempts = 2
 
   async connect(_unusedToken?: string) {
-    // If host doesn't support persistent WebSockets or failed attempts exceeded, gracefully return
-    if (!isWebSocketSupportedOnHost() || this.failedAttempts >= this.maxAttempts) {
+    // If host doesn't support persistent WebSockets, browser is offline, or failed attempts exceeded, gracefully return
+    if (!isWebSocketSupportedOnHost() || !isBrowserOnline() || this.failedAttempts >= this.maxAttempts) {
       return
     }
 
