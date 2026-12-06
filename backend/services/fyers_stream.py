@@ -676,6 +676,17 @@ class FyersStreamService:
             target_symbol = self._symbol_map.get(fyers_sym) or MarketDataService._normalise_yf_symbol(fyers_sym)
             clean_symbol = target_symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
 
+            # Guard against corrupt/outlier single WebSocket spikes (>22% vs prev_close or >12% instant jump)
+            if prev_close > 0 and abs(price - prev_close) / prev_close > 0.22:
+                logger.warning(f"Rejected anomalous Fyers tick for {target_symbol}: ltp=₹{price} vs prev_close=₹{prev_close}")
+                return
+            recent_q = get_fresh_memory_quote(target_symbol, max_age_seconds=15.0)
+            if recent_q:
+                recent_p = float(recent_q.get("price") or 0.0)
+                if recent_p > 0 and abs(price - recent_p) / recent_p > 0.12:
+                    logger.warning(f"Rejected sudden Fyers tick spike for {target_symbol}: ₹{price} vs recent ₹{recent_p}")
+                    return
+
             # Update in-memory Redis cache asynchronously
             if self._loop and self._loop.is_running():
                 from backend.api.websocket import broadcast_market_update

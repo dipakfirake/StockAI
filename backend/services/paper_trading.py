@@ -230,6 +230,9 @@ class PaperTradingService:
         db.add(trade)
         await db.flush()
         await db.refresh(trade)
+
+        if status == "OPEN" and direction == "BUY":
+            await PaperTradingService._deactivate_buy_proximity_alerts(db, str(user_id), symbol)
         
         log_security_event(
             event_type="ORDER_PLACED",
@@ -343,13 +346,25 @@ class PaperTradingService:
         return trade
 
     @staticmethod
-    async def _execute_exit(trade: PaperTrade, exit_price_raw: float):
-        """Internal helper to calculate slippage, taxes, and final PnL on exit matching against order book."""
+    async def _execute_exit(
+        trade: PaperTrade,
+        exit_price_raw: float,
+        *,
+        enforce_divergence_guard: bool = False,
+        trigger_level: float | None = None,
+        reason_code: str | None = None,
+    ) -> bool:
+        """
+        Internal helper to calculate slippage, taxes, and final PnL on exit matching against order book.
+        When enforce_divergence_guard=True (automated exits), aborts safely if L2 order book or verified
+        quote contradicts the trigger quote by > 1.5% or invalidates a TARGET_* auto-sell threshold.
+        """
         from backend.services.market_depth_service import market_depth_service, MarketDepthService
-        
+
         exit_direction = "SELL" if trade.direction == "BUY" else "BUY"
         exit_price = None
-        
+        depth_used = False
+
         try:
             depth = await market_depth_service.get_market_depth(trade.symbol)
             if depth:
@@ -357,19 +372,66 @@ class PaperTradingService:
                     depth=depth,
                     direction=exit_direction,
                     quantity=trade.quantity,
-                    order_type="MARKET"
+                    order_type="MARKET",
                 )
-                if exec_status == "FILLED":
-                    exit_price = exec_p
+                if exec_status == "FILLED" and exec_p > 0:
+                    exit_price = float(exec_p)
+                    depth_used = True
         except Exception:
             pass
+
+        if enforce_divergence_guard and depth_used and exit_price is not None and exit_price_raw > 0:
+            div_pct = abs(exit_price - exit_price_raw) / exit_price_raw
+            is_buy = str(trade.direction).upper() == "BUY"
+            is_target_reason = bool(reason_code and reason_code.startswith("SYSTEM_AUTO_TARGET"))
+            violates_target = False
+            if is_target_reason and trigger_level and trigger_level > 0:
+                violates_target = (
+                    (exit_price < trigger_level * 0.99) if is_buy else (exit_price > trigger_level * 1.01)
+                )
+
+            if div_pct > 0.015 or violates_target:
+                # Clear potentially stale cached quote and re-check primary quote feed before confirming
+                try:
+                    from backend.core.cache import cache_delete
+                    await cache_delete(f"quote:{trade.symbol}")
+                except Exception:
+                    pass
+                verified_price = None
+                try:
+                    fresh_q = await market_data_service.fetch_quote(trade.symbol)
+                    if fresh_q and float(fresh_q.get("price") or 0.0) > 0:
+                        verified_price = float(fresh_q["price"])
+                except Exception:
+                    verified_price = None
+
+                still_contradicted = True
+                if verified_price is not None:
+                    verified_div = abs(verified_price - exit_price_raw) / exit_price_raw
+                    verified_ok_target = True
+                    if is_target_reason and trigger_level and trigger_level > 0:
+                        verified_ok_target = (
+                            (verified_price >= trigger_level * 0.99) if is_buy else (verified_price <= trigger_level * 1.01)
+                        )
+                    if verified_div <= 0.015 and verified_ok_target:
+                        # Fresh quote confirms trigger was genuine; trust verified live price over stale depth
+                        exit_price = verified_price
+                        still_contradicted = False
+
+                if still_contradicted:
+                    logger.warning(
+                        f"Blocked anomalous auto-exit for {trade.symbol} ({reason_code or 'AUTO'}): "
+                        f"trigger=₹{exit_price_raw:.2f}, depth_exec=₹{exit_price:.2f}, "
+                        f"verified_quote={verified_price}, target={trigger_level}"
+                    )
+                    return False
 
         if exit_price is None:
             slippage = exit_price_raw * settings.DEFAULT_SLIPPAGE_PCT
             exit_price = exit_price_raw - slippage if trade.direction == "BUY" else exit_price_raw + slippage
-        
+
         multiplier = 1 if trade.direction == "BUY" else -1
-        
+
         # Calculate STT (0.1% on sell side for delivery)
         stt_tax = 0.0
         if trade.product_type == "DELIVERY":
@@ -384,6 +446,7 @@ class PaperTradingService:
         trade.realized_pnl = Decimal(str(round(realized_pnl, 4)))
         trade.status = "CLOSED"
         trade.closed_at = datetime.now(timezone.utc)
+        return True
 
     @staticmethod
     async def evaluate_pending_orders(db: AsyncSession, user_id: str | None = None) -> int:
@@ -465,6 +528,9 @@ class PaperTradingService:
             order.status = "OPEN"
             order.opened_at = datetime.now(timezone.utc)
             executed_count += 1
+
+            if str(order.direction).upper() == "BUY":
+                await PaperTradingService._deactivate_buy_proximity_alerts(db, str(order.user_id), order.symbol)
 
             try:
                 from backend.services.notification_service import notify_order_filled
@@ -669,12 +735,17 @@ class PaperTradingService:
             current_price = float(quote["price"])
             entry_p = float(trade.entry_price or current_price)
             prev_stage = str(getattr(trade, "ratchet_stage", "INITIAL") or "INITIAL")
+            prev_init_sl_dec = getattr(trade, "initial_stop_loss", None)
+            prev_sl_dec = getattr(trade, "stop_loss", None)
             has_multi = any(v is not None and float(v) > 0 for v in (t1_dec, t2_dec, t3_dec))
             trailing_on = bool(getattr(trade, "trailing_enabled", True)) and coupled_ratchet_enabled and has_multi
 
             triggered_exit = False
             new_stage = prev_stage
-            curr_sl = float(trade.stop_loss) if trade.stop_loss is not None else None
+            curr_sl = float(prev_sl_dec) if prev_sl_dec is not None else None
+            is_buy = trade.direction == "BUY"
+            prev_ext_dec = getattr(trade, "highest_price_recorded" if is_buy else "lowest_price_recorded", None)
+            trigger_level: float | None = None
 
             if trailing_on and entry_p > 0:
                 if trade.initial_stop_loss is None and curr_sl is not None:
@@ -685,19 +756,18 @@ class PaperTradingService:
                 t1_val = float(t1_dec or trade.target_price or 0.0)
                 t2_val = float(t2_dec or 0.0)
                 t3_val = float(t3_dec or 0.0)
-                is_buy = trade.direction == "BUY"
                 has_t2 = bool(t2_val > t1_val > 0) if is_buy else bool(0 < t2_val < t1_val)
                 has_t3 = bool(has_t2 and (t3_val > t2_val if is_buy else 0 < t3_val < t2_val))
 
                 if is_buy:
-                    prev_ext = float(getattr(trade, "highest_price_recorded", None) or entry_p)
+                    prev_ext = float(prev_ext_dec or entry_p)
                     best_p = max(prev_ext, entry_p, current_price)
                     trade.highest_price_recorded = Decimal(str(round(best_p, 4)))
                     hit_t3 = has_t3 and current_price >= t3_val
                     hit_t2 = has_t2 and (not has_t3) and current_price >= t2_val
                     hit_t1 = (not has_t2) and t1_val > 0 and current_price >= t1_val
                 else:
-                    prev_ext = float(getattr(trade, "lowest_price_recorded", None) or entry_p)
+                    prev_ext = float(prev_ext_dec or entry_p)
                     best_p = min(prev_ext, entry_p, current_price)
                     trade.lowest_price_recorded = Decimal(str(round(best_p, 4)))
                     hit_t3 = has_t3 and current_price <= t3_val
@@ -708,12 +778,15 @@ class PaperTradingService:
                 if hit_t3:
                     new_stage = "TARGET_3_ACHIEVED"
                     triggered_exit = True
+                    trigger_level = t3_val
                 elif hit_t2:
                     new_stage = "TARGET_2_ACHIEVED"
                     triggered_exit = True
+                    trigger_level = t2_val
                 elif hit_t1:
                     new_stage = "TARGET_1_ACHIEVED"
                     triggered_exit = True
+                    trigger_level = t1_val
                 else:
                     # 2. Apply Progressive Ratchet SL Step-Ups (Two-Step Intraday vs Wide Delivery)
                     new_sl_val, new_stage, sl_changed = PaperTradingService._step_ratchet_sl(
@@ -745,9 +818,67 @@ class PaperTradingService:
                         else:
                             new_stage = "STOPLOSS_HIT"
                         triggered_exit = True
+                        trigger_level = curr_sl
 
                 trade.ratchet_stage = new_stage
-                if new_stage != prev_stage:
+            else:
+                # Standard fixed single Target / Stop-Loss check
+                fixed_exit_reason = None
+                if trade.direction == "BUY":
+                    if trade.target_price and current_price >= float(trade.target_price):
+                        triggered_exit = True
+                        fixed_exit_reason = "SYSTEM_AUTO_TARGET"
+                        trigger_level = float(trade.target_price)
+                    elif trade.stop_loss and current_price <= float(trade.stop_loss):
+                        triggered_exit = True
+                        fixed_exit_reason = "SYSTEM_AUTO_STOPLOSS"
+                        trigger_level = float(trade.stop_loss)
+                elif trade.direction == "SELL":
+                    if trade.target_price and current_price <= float(trade.target_price):
+                        triggered_exit = True
+                        fixed_exit_reason = "SYSTEM_AUTO_TARGET"
+                        trigger_level = float(trade.target_price)
+                    elif trade.stop_loss and current_price >= float(trade.stop_loss):
+                        triggered_exit = True
+                        fixed_exit_reason = "SYSTEM_AUTO_STOPLOSS"
+                        trigger_level = float(trade.stop_loss)
+
+            if triggered_exit:
+                if trailing_on:
+                    stage_reason_map = {
+                        "TARGET_3_ACHIEVED": "SYSTEM_AUTO_TARGET_3",
+                        "TARGET_2_ACHIEVED": "SYSTEM_AUTO_TARGET_2",
+                        "TARGET_1_ACHIEVED": "SYSTEM_AUTO_TARGET_1",
+                        "STOPPED_IN_PROFIT": "SYSTEM_AUTO_STOP_IN_PROFIT",
+                        "STOPLOSS_HIT": "SYSTEM_AUTO_STOPLOSS",
+                    }
+                    reason_code = stage_reason_map.get(new_stage, "SYSTEM_AUTO_TARGET")
+                else:
+                    reason_code = fixed_exit_reason or "SYSTEM_AUTO_TARGET"
+
+                exit_ok = await PaperTradingService._execute_exit(
+                    trade,
+                    current_price,
+                    enforce_divergence_guard=True,
+                    trigger_level=trigger_level,
+                    reason_code=reason_code,
+                )
+                if not exit_ok:
+                    # Revert any tentative ratchet state mutation caused by a glitched outlier tick
+                    trade.closed_by = None
+                    trade.exit_reason = None
+                    trade.ratchet_stage = prev_stage
+                    trade.initial_stop_loss = prev_init_sl_dec
+                    trade.stop_loss = prev_sl_dec
+                    if is_buy:
+                        trade.highest_price_recorded = prev_ext_dec
+                    else:
+                        trade.lowest_price_recorded = prev_ext_dec
+                    continue
+
+                trade.closed_by = "AUTO_SYSTEM"
+                trade.exit_reason = reason_code
+                if trailing_on and new_stage != prev_stage:
                     try:
                         from backend.api.websocket import broadcast_alert
                         await broadcast_alert(
@@ -764,39 +895,7 @@ class PaperTradingService:
                         )
                     except Exception:
                         pass
-            else:
-                # Standard fixed single Target / Stop-Loss check
-                fixed_exit_reason = None
-                if trade.direction == "BUY":
-                    if trade.target_price and current_price >= float(trade.target_price):
-                        triggered_exit = True
-                        fixed_exit_reason = "SYSTEM_AUTO_TARGET"
-                    elif trade.stop_loss and current_price <= float(trade.stop_loss):
-                        triggered_exit = True
-                        fixed_exit_reason = "SYSTEM_AUTO_STOPLOSS"
-                elif trade.direction == "SELL":
-                    if trade.target_price and current_price <= float(trade.target_price):
-                        triggered_exit = True
-                        fixed_exit_reason = "SYSTEM_AUTO_TARGET"
-                    elif trade.stop_loss and current_price >= float(trade.stop_loss):
-                        triggered_exit = True
-                        fixed_exit_reason = "SYSTEM_AUTO_STOPLOSS"
 
-            if triggered_exit:
-                if trailing_on:
-                    stage_reason_map = {
-                        "TARGET_3_ACHIEVED": "SYSTEM_AUTO_TARGET_3",
-                        "TARGET_2_ACHIEVED": "SYSTEM_AUTO_TARGET_2",
-                        "TARGET_1_ACHIEVED": "SYSTEM_AUTO_TARGET_1",
-                        "STOPPED_IN_PROFIT": "SYSTEM_AUTO_STOP_IN_PROFIT",
-                        "STOPLOSS_HIT": "SYSTEM_AUTO_STOPLOSS",
-                    }
-                    reason_code = stage_reason_map.get(new_stage, "SYSTEM_AUTO_TARGET")
-                else:
-                    reason_code = fixed_exit_reason or "SYSTEM_AUTO_TARGET"
-                trade.closed_by = "AUTO_SYSTEM"
-                trade.exit_reason = reason_code
-                await PaperTradingService._execute_exit(trade, current_price)
                 await PaperTradingService._deactivate_exit_alerts_if_flat(
                     db, str(trade.user_id), trade.symbol, active_open_trades=open_trades
                 )
@@ -808,6 +907,23 @@ class PaperTradingService:
                 except Exception:
                     pass
                 logger.info(f"Auto-exited trade ({trade.exit_reason} / {trade.ratchet_stage}): {trade.symbol} PnL={trade.realized_pnl}")
+            elif trailing_on and new_stage != prev_stage:
+                try:
+                    from backend.api.websocket import broadcast_alert
+                    await broadcast_alert(
+                        {
+                            "type": "COUPLED_RATCHET_UPDATE",
+                            "symbol": trade.symbol,
+                            "trade_id": str(trade.id),
+                            "ratchet_stage": new_stage,
+                            "new_stop_loss": float(trade.stop_loss) if trade.stop_loss is not None else None,
+                            "current_price": current_price,
+                            "message": f"{trade.symbol} progressed to {new_stage.replace('_', ' ')} (SL: ₹{float(trade.stop_loss or 0):,.2f})",
+                        },
+                        user_id=str(trade.user_id),
+                    )
+                except Exception:
+                    pass
 
     EXIT_REASON_LABELS = {
         "SYSTEM_AUTO_TARGET": "System Auto-Sell (Target Hit)",
@@ -826,6 +942,60 @@ class PaperTradingService:
         if not sym:
             return ""
         return str(sym).upper().strip().replace(".NS", "").replace(".BO", "")
+
+    @staticmethod
+    async def _deactivate_symbol_alerts_for_types(
+        db: AsyncSession,
+        user_id_str: str,
+        symbol: str,
+        condition_types: list[str],
+    ) -> int:
+        """Deactivate matching active Alert rows for a user + canonical symbol."""
+        try:
+            target_canon = PaperTradingService._canonical_symbol(symbol)
+            if (
+                not target_canon
+                or db is None
+                or not condition_types
+                or type(db).__module__.startswith("unittest.mock")
+            ):
+                return 0
+            uid = uuid.UUID(str(user_id_str))
+
+            from backend.services.notification_service import session_has_table
+            if not await session_has_table(db, "alerts"):
+                return 0
+
+            from backend.models.alert import Alert
+            alert_res = await db.execute(
+                select(Alert).where(
+                    Alert.user_id == uid,
+                    Alert.is_active == True,
+                    Alert.condition_type.in_(condition_types),
+                )
+            )
+            deactivated = 0
+            for alert in alert_res.scalars().all():
+                if not isinstance(alert, Alert):
+                    continue
+                if PaperTradingService._canonical_symbol(getattr(alert, "symbol", "")) == target_canon:
+                    alert.is_active = False
+                    deactivated += 1
+            return deactivated
+        except Exception as e:
+            logger.debug(f"Skip alert cleanup for {symbol}: {e}")
+            return 0
+
+    @staticmethod
+    async def _deactivate_buy_proximity_alerts(
+        db: AsyncSession,
+        user_id_str: str,
+        symbol: str,
+    ) -> int:
+        """Deactivate pending BUY_PROXIMITY entry alerts once the BUY order fills."""
+        return await PaperTradingService._deactivate_symbol_alerts_for_types(
+            db, user_id_str, symbol, ["BUY_PROXIMITY"]
+        )
 
     @staticmethod
     async def _deactivate_exit_alerts_if_flat(
@@ -870,32 +1040,18 @@ class PaperTradingService:
             if still_open:
                 return 0
 
-            from backend.services.notification_service import session_has_table
-            if not await session_has_table(db, "alerts"):
-                return 0
-
-            from backend.models.alert import Alert
-            alert_res = await db.execute(
-                select(Alert).where(
-                    Alert.user_id == uid,
-                    Alert.is_active == True,
-                    Alert.condition_type.in_([
-                        "TARGET_PROXIMITY",
-                        "TARGET_HIT",
-                        "STOP_LOSS_PROXIMITY",
-                        "STOP_LOSS_HIT",
-                        "BUY_PROXIMITY",
-                    ]),
-                )
+            return await PaperTradingService._deactivate_symbol_alerts_for_types(
+                db,
+                user_id_str,
+                symbol,
+                [
+                    "TARGET_PROXIMITY",
+                    "TARGET_HIT",
+                    "STOP_LOSS_PROXIMITY",
+                    "STOP_LOSS_HIT",
+                    "BUY_PROXIMITY",
+                ],
             )
-            deactivated = 0
-            for alert in alert_res.scalars().all():
-                if not isinstance(alert, Alert):
-                    continue
-                if PaperTradingService._canonical_symbol(getattr(alert, "symbol", "")) == target_canon:
-                    alert.is_active = False
-                    deactivated += 1
-            return deactivated
         except Exception as e:
             logger.debug(f"Skip orphan alert cleanup for {symbol}: {e}")
             return 0

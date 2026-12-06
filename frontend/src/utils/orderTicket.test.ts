@@ -90,4 +90,51 @@ describe('orderTicket helpers — ASIANPAINT.NS SL-M & GTT regression guards', (
     expect(mktSummary).toContain('09:15–15:30 IST Mon–Fri')
     expect(mktSummary).toContain('Pending')
   })
+
+  it('syncs user-edited targetPrice over stale screener target1/target2/target3 props', () => {
+    const edited = buildPaperOrderPayload({
+      symbol: 'SAREGAMA.NS',
+      direction: 'BUY',
+      quantity: 10,
+      orderType: 'MARKET',
+      productType: 'CNC',
+      currentPrice: 613.75,
+      limitPrice: 613.75,
+      triggerPrice: 613.75,
+      enableGtt: true,
+      targetPrice: 660.0,
+      stopLoss: 590.0,
+      target1: 667.0,
+      target2: 715.38,
+      target3: 755.0,
+      idempotencyKey: 'edit-target-key',
+    })
+
+    expect(edited.target_price).toBe(660.0)
+    expect(edited.target_2).toBe(660.0)
+    expect(edited.target_1).toBe(639.19)
+    expect(edited.target_3).toBeUndefined()
+
+    const unedited = buildPaperOrderPayload({
+      symbol: 'SAREGAMA.NS',
+      direction: 'BUY',
+      quantity: 10,
+      orderType: 'MARKET',
+      productType: 'CNC',
+      currentPrice: 613.75,
+      limitPrice: 613.75,
+      triggerPrice: 613.75,
+      enableGtt: true,
+      targetPrice: 715.38,
+      stopLoss: 590.0,
+      target1: 667.0,
+      target2: 715.38,
+      target3: 755.0,
+      idempotencyKey: 'unedited-target-key',
+    })
+
+    expect(unedited.target_1).toBe(667.0)
+    expect(unedited.target_2).toBe(715.38)
+    expect(unedited.target_3).toBe(755.0)
+  })
 })

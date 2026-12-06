@@ -1243,8 +1243,15 @@ class MarketDataService:
                     if response.get("s") == "ok" and "d" in response:
                         MarketDataService._last_fyers_tick_time = now
                         for item in response["d"]:
+                            if not isinstance(item, dict):
+                                continue
+                            item_status = item.get("s")
+                            if item_status is not None and str(item_status).lower() != "ok":
+                                continue
                             fyers_sym = item.get("n", "")
                             quote_data = item.get("v", {})
+                            if not fyers_sym or not isinstance(quote_data, dict):
+                                continue
                             orig_symbols = fyers_to_orig.get(fyers_sym, [fyers_sym])
                             
                             last_price = float(quote_data.get("lp", 0.0) or 0.0)
@@ -1306,8 +1313,15 @@ class MarketDataService:
                                         if retry_resp.get("s") == "ok" and "d" in retry_resp:
                                             MarketDataService._last_fyers_tick_time = now
                                             for item in retry_resp["d"]:
+                                                if not isinstance(item, dict):
+                                                    continue
+                                                item_status = item.get("s")
+                                                if item_status is not None and str(item_status).lower() != "ok":
+                                                    continue
                                                 fyers_sym = item.get("n", "")
                                                 quote_data = item.get("v", {})
+                                                if not fyers_sym or not isinstance(quote_data, dict):
+                                                    continue
                                                 orig_symbols = fyers_to_orig.get(fyers_sym, [fyers_sym])
                                                 last_price = float(quote_data.get("lp", 0.0) or 0.0)
                                                 calc_change = float(quote_data.get("ch", 0.0) or 0.0)

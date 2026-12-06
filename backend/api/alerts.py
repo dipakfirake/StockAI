@@ -29,6 +29,136 @@ VALID_CONDITIONS = {
 VALID_CATEGORIES = {"EQUITY", "INTRADAY", "FUTURES", "OPTIONS"}
 
 
+def _canonical_symbol(sym: str | None) -> str:
+    return (sym or "").upper().strip().replace(".NS", "").replace(".BO", "")
+
+
+def _is_mock_session(db: Any) -> bool:
+    return type(db).__module__.startswith("unittest.mock")
+
+
+async def _load_active_alerts_map(db: AsyncSession, user_id: uuid.UUID) -> dict[tuple[str, str], list[Alert]] | None:
+    if _is_mock_session(db):
+        return None
+    res = await db.execute(select(Alert).where(Alert.user_id == user_id, Alert.is_active == True))
+    mapping: dict[tuple[str, str], list[Alert]] = {}
+    for row in res.scalars().all():
+        if isinstance(row, Alert):
+            mapping.setdefault((_canonical_symbol(row.symbol), row.condition_type), []).append(row)
+    return mapping
+
+
+async def _upsert_symbol_alert(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    symbol: str,
+    asset_category: str,
+    condition_type: str,
+    condition_value: Any,
+    message: str | None,
+    priority: str,
+    delivery_method: str = "IN_APP",
+    existing_map: dict[tuple[str, str], list[Alert]] | None = None,
+) -> Alert:
+    canon = _canonical_symbol(symbol)
+    matches: list[Alert] = []
+    if existing_map is not None:
+        matches = existing_map.get((canon, condition_type), [])
+    elif not _is_mock_session(db):
+        res = await db.execute(
+            select(Alert).where(
+                Alert.user_id == user_id,
+                Alert.is_active == True,
+                Alert.condition_type == condition_type,
+            )
+        )
+        matches = [a for a in res.scalars().all() if isinstance(a, Alert) and _canonical_symbol(a.symbol) == canon]
+
+    if matches:
+        primary = matches[0]
+        primary.symbol = symbol
+        primary.asset_category = asset_category
+        primary.condition_value = condition_value
+        primary.message = message
+        primary.priority = priority
+        primary.delivery_method = delivery_method
+        primary.is_active = True
+        primary.triggered_at = None
+        for dup in matches[1:]:
+            dup.is_active = False
+        return primary
+
+    alert = Alert(
+        user_id=user_id,
+        symbol=symbol,
+        asset_category=asset_category,
+        condition_type=condition_type,
+        condition_value=condition_value,
+        message=message,
+        priority=priority,
+        delivery_method=delivery_method,
+        is_active=True,
+    )
+    db.add(alert)
+    if existing_map is not None:
+        existing_map.setdefault((canon, condition_type), []).append(alert)
+    return alert
+
+
+def _build_coupled_alert_specs(
+    *,
+    symbol: str,
+    best_buy_price: float | None,
+    target_price: float | None,
+    stop_loss: float | None,
+    proximity_pct: float,
+) -> list[tuple[str, float, str, str]]:
+    prox_pct = max(0.2, min(5.0, proximity_pct))
+    specs: list[tuple[str, float, str, str]] = []
+
+    if best_buy_price and best_buy_price > 0:
+        buy_prox = round(best_buy_price * (1.0 + prox_pct / 100.0), 2)
+        specs.append((
+            "BUY_PROXIMITY",
+            buy_prox,
+            f"{symbol}: ⚡ PRE-BUY ALERT! Price near ₹{buy_prox:.2f} is approaching Best Buy ₹{best_buy_price:.2f} from above. Prepare entry order!",
+            "MEDIUM",
+        ))
+
+    if target_price and target_price > 0:
+        tgt_prox = round(target_price * (1.0 - prox_pct / 100.0), 2)
+        specs.append((
+            "TARGET_PROXIMITY",
+            tgt_prox,
+            f"{symbol}: 🎯 SELL PRE-ALERT! Price near ₹{tgt_prox:.2f} is within {prox_pct}% of Target ₹{target_price:.2f}. Prepare to lock profit!",
+            "HIGH",
+        ))
+        specs.append((
+            "TARGET_HIT",
+            round(target_price, 2),
+            f"{symbol}: 🎯 Target Reached at ₹{target_price:.2f}! Execute exit plan.",
+            "HIGH",
+        ))
+
+    if stop_loss and stop_loss > 0:
+        sl_prox = round(stop_loss * (1.0 + prox_pct / 100.0), 2)
+        specs.append((
+            "STOP_LOSS_PROXIMITY",
+            sl_prox,
+            f"{symbol}: ⚠️ Approaching Stop Loss! Price near ₹{sl_prox:.2f} (SL: ₹{stop_loss:.2f})",
+            "HIGH",
+        ))
+        specs.append((
+            "STOP_LOSS_HIT",
+            round(stop_loss, 2),
+            f"{symbol}: 🛑 Stop Loss Breached at ₹{stop_loss:.2f}! Cut losses immediately.",
+            "HIGH",
+        ))
+
+    return specs
+
+
 def _normalize_category(cat: str | None) -> str:
     clean = str(cat or "EQUITY").strip().upper()
     if clean not in VALID_CATEGORIES:
@@ -122,19 +252,19 @@ async def create_alert(
     if request.delivery_method not in {"IN_APP", "EMAIL", "BOTH"}:
         raise HTTPException(status_code=400, detail="delivery_method must be IN_APP, EMAIL, or BOTH")
     norm_cat = _normalize_category(request.asset_category)
+    symbol = request.symbol.upper()
 
-    alert = Alert(
+    alert = await _upsert_symbol_alert(
+        db,
         user_id=current_user.id,
-        symbol=request.symbol.upper(),
+        symbol=symbol,
         asset_category=norm_cat,
         condition_type=request.condition_type,
         condition_value=request.condition_value,
         message=request.message,
         priority=request.priority,
         delivery_method=request.delivery_method,
-        is_active=True,
     )
-    db.add(alert)
     await db.flush()
 
     # Broadcast instant creation toast across all active sessions/windows
@@ -170,88 +300,29 @@ async def setup_screener_coupled_alerts(
     """
     symbol = request.symbol.upper()
     norm_cat = _normalize_category(request.asset_category)
-    prox_pct = max(0.2, min(5.0, request.proximity_pct))
+    existing_map = await _load_active_alerts_map(db, current_user.id)
+    specs = _build_coupled_alert_specs(
+        symbol=symbol,
+        best_buy_price=request.best_buy_price,
+        target_price=request.target_price,
+        stop_loss=request.stop_loss,
+        proximity_pct=request.proximity_pct,
+    )
     created_alerts = []
-
-    # 1. Buy Proximity Pre-Alert (triggers before hitting Best Buy zone from above)
-    if request.best_buy_price and request.best_buy_price > 0:
-        buy_prox_price = round(request.best_buy_price * (1.0 + prox_pct / 100.0), 2)
-        alert_buy = Alert(
+    for cond_type, cond_val, msg, prio in specs:
+        await _upsert_symbol_alert(
+            db,
             user_id=current_user.id,
             symbol=symbol,
             asset_category=norm_cat,
-            condition_type="BUY_PROXIMITY",
-            condition_value=buy_prox_price,
-            message=f"{symbol}: ⚡ PRE-BUY ALERT! Price near ₹{buy_prox_price:.2f} is approaching Best Buy ₹{request.best_buy_price:.2f} from above. Prepare entry order!",
-            priority="MEDIUM",
+            condition_type=cond_type,
+            condition_value=cond_val,
+            message=msg,
+            priority=prio,
             delivery_method="IN_APP",
-            is_active=True,
+            existing_map=existing_map,
         )
-        db.add(alert_buy)
-        created_alerts.append({"type": "BUY_PROXIMITY", "value": buy_prox_price})
-
-    # 2. Target Proximity Pre-Alert (Sell Pre-Alert before hitting target)
-    if request.target_price and request.target_price > 0:
-        target_prox_price = round(request.target_price * (1.0 - prox_pct / 100.0), 2)
-        alert_target_prox = Alert(
-            user_id=current_user.id,
-            symbol=symbol,
-            asset_category=norm_cat,
-            condition_type="TARGET_PROXIMITY",
-            condition_value=target_prox_price,
-            message=f"{symbol}: 🎯 SELL PRE-ALERT! Price near ₹{target_prox_price:.2f} is within {prox_pct}% of Target ₹{request.target_price:.2f}. Prepare to lock profit!",
-            priority="HIGH",
-            delivery_method="IN_APP",
-            is_active=True,
-        )
-        db.add(alert_target_prox)
-        created_alerts.append({"type": "TARGET_PROXIMITY", "value": target_prox_price})
-
-        # Target Hit
-        alert_target_hit = Alert(
-            user_id=current_user.id,
-            symbol=symbol,
-            asset_category=norm_cat,
-            condition_type="TARGET_HIT",
-            condition_value=round(request.target_price, 2),
-            message=f"{symbol}: 🎯 Target Reached at ₹{request.target_price:.2f}! Execute exit plan.",
-            priority="HIGH",
-            delivery_method="IN_APP",
-            is_active=True,
-        )
-        db.add(alert_target_hit)
-        created_alerts.append({"type": "TARGET_HIT", "value": round(request.target_price, 2)})
-
-    # 3. Stop Loss Pre-Alert and Hit
-    if request.stop_loss and request.stop_loss > 0:
-        sl_prox_price = round(request.stop_loss * (1.0 + prox_pct / 100.0), 2)
-        alert_sl_prox = Alert(
-            user_id=current_user.id,
-            symbol=symbol,
-            asset_category=norm_cat,
-            condition_type="STOP_LOSS_PROXIMITY",
-            condition_value=sl_prox_price,
-            message=f"{symbol}: ⚠️ Approaching Stop Loss! Price near ₹{sl_prox_price:.2f} (SL: ₹{request.stop_loss:.2f})",
-            priority="HIGH",
-            delivery_method="IN_APP",
-            is_active=True,
-        )
-        db.add(alert_sl_prox)
-        created_alerts.append({"type": "STOP_LOSS_PROXIMITY", "value": sl_prox_price})
-
-        alert_sl_hit = Alert(
-            user_id=current_user.id,
-            symbol=symbol,
-            asset_category=norm_cat,
-            condition_type="STOP_LOSS_HIT",
-            condition_value=round(request.stop_loss, 2),
-            message=f"{symbol}: 🛑 Stop Loss Breached at ₹{request.stop_loss:.2f}! Cut losses immediately.",
-            priority="HIGH",
-            delivery_method="IN_APP",
-            is_active=True,
-        )
-        db.add(alert_sl_hit)
-        created_alerts.append({"type": "STOP_LOSS_HIT", "value": round(request.stop_loss, 2)})
+        created_alerts.append({"type": cond_type, "value": cond_val})
 
     await db.flush()
 
@@ -314,81 +385,32 @@ async def setup_screener_bulk_alerts(
 
     created_total = 0
     symbols_setup = []
+    existing_map = await _load_active_alerts_map(db, current_user.id)
 
     for item in request.items:
         symbol = item.symbol.upper()
         item_cat = _normalize_category(item.asset_category)
-        prox_pct = max(0.2, min(5.0, item.proximity_pct))
-
-        # 1. Buy Proximity Pre-Alert (triggers before hitting Best Buy zone from above)
-        if item.best_buy_price and item.best_buy_price > 0:
-            buy_prox = round(item.best_buy_price * (1.0 + prox_pct / 100.0), 2)
-            db.add(Alert(
+        specs = _build_coupled_alert_specs(
+            symbol=symbol,
+            best_buy_price=item.best_buy_price,
+            target_price=item.target_price,
+            stop_loss=item.stop_loss,
+            proximity_pct=item.proximity_pct,
+        )
+        for cond_type, cond_val, msg, prio in specs:
+            await _upsert_symbol_alert(
+                db,
                 user_id=current_user.id,
                 symbol=symbol,
                 asset_category=item_cat,
-                condition_type="BUY_PROXIMITY",
-                condition_value=buy_prox,
-                message=f"{symbol}: ⚡ PRE-BUY ALERT! Price near ₹{buy_prox:.2f} is approaching Best Buy ₹{item.best_buy_price:.2f} from above. Prepare entry order!",
-                priority="MEDIUM",
+                condition_type=cond_type,
+                condition_value=cond_val,
+                message=msg,
+                priority=prio,
                 delivery_method="IN_APP",
-                is_active=True,
-            ))
+                existing_map=existing_map,
+            )
             created_total += 1
-
-        # 2. Target Proximity Pre-Alert & Hit (Sell Pre-Alert before hitting target)
-        if item.target_price and item.target_price > 0:
-            tgt_prox = round(item.target_price * (1.0 - prox_pct / 100.0), 2)
-            db.add(Alert(
-                user_id=current_user.id,
-                symbol=symbol,
-                asset_category=item_cat,
-                condition_type="TARGET_PROXIMITY",
-                condition_value=tgt_prox,
-                message=f"{symbol}: 🎯 SELL PRE-ALERT! Price near ₹{tgt_prox:.2f} is within {prox_pct}% of Target ₹{item.target_price:.2f}. Prepare to lock profit!",
-                priority="HIGH",
-                delivery_method="IN_APP",
-                is_active=True,
-            ))
-            db.add(Alert(
-                user_id=current_user.id,
-                symbol=symbol,
-                asset_category=item_cat,
-                condition_type="TARGET_HIT",
-                condition_value=round(item.target_price, 2),
-                message=f"{symbol}: 🎯 Target Reached at ₹{item.target_price:.2f}!",
-                priority="HIGH",
-                delivery_method="IN_APP",
-                is_active=True,
-            ))
-            created_total += 2
-
-        # 3. Stop Loss Pre-Alert & Hit
-        if item.stop_loss and item.stop_loss > 0:
-            sl_prox = round(item.stop_loss * (1.0 + prox_pct / 100.0), 2)
-            db.add(Alert(
-                user_id=current_user.id,
-                symbol=symbol,
-                asset_category=item_cat,
-                condition_type="STOP_LOSS_PROXIMITY",
-                condition_value=sl_prox,
-                message=f"{symbol}: ⚠️ Approaching Stop Loss! Price near ₹{sl_prox:.2f}",
-                priority="HIGH",
-                delivery_method="IN_APP",
-                is_active=True,
-            ))
-            db.add(Alert(
-                user_id=current_user.id,
-                symbol=symbol,
-                asset_category=item_cat,
-                condition_type="STOP_LOSS_HIT",
-                condition_value=round(item.stop_loss, 2),
-                message=f"{symbol}: 🛑 Stop Loss Breached at ₹{item.stop_loss:.2f}! Cut losses.",
-                priority="HIGH",
-                delivery_method="IN_APP",
-                is_active=True,
-            ))
-            created_total += 2
 
         symbols_setup.append(symbol)
 

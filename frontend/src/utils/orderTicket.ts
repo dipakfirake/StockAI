@@ -151,12 +151,21 @@ export function buildPaperOrderPayload({
     limitPrice,
     triggerPrice,
   })
-  const effT2 = target2 && target2 > 0 ? Number(target2.toFixed(2)) : targetPrice
+  const hasEditedTarget =
+    Boolean(target2 && target2 > 0 && targetPrice > 0 && Math.abs(targetPrice - target2) > 0.01)
+  const effT2 = hasEditedTarget
+    ? Number(targetPrice.toFixed(2))
+    : target2 && target2 > 0
+      ? Number(target2.toFixed(2))
+      : targetPrice
   const effT1 =
-    target1 && target1 > 0
+    !hasEditedTarget && target1 && target1 > 0
       ? Number(target1.toFixed(2))
       : Number((activePrice + 0.55 * (effT2 - activePrice)).toFixed(2))
-  const effT3 = target3 && target3 > 0 ? Number(target3.toFixed(2)) : undefined
+  const effT3 =
+    !hasEditedTarget && target3 && target3 > 0
+      ? Number(target3.toFixed(2))
+      : undefined
 
   return {
     symbol: symbol.toUpperCase(),

@@ -6632,3 +6632,22 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend: `npx tsc --noEmit` + `npm run build` (`2004 modules`, `12.66s`), `npx vitest run` (`7 files, 35 passed`), `eslint` (`0` errors).
 - **Next Safe Step:**
   - User executes `git add` / `git commit` / `git push origin main` locally, pulls & rebuilds/restarts `frontend`, `backend`, `celery_worker`, `celery_beat` on Oracle Cloud VM, flushes `screener*`, `screener_lkg*`, `candles*`, and `stock:insight*` keys in Redis, and hard-refreshes `/screener` across `NIFTY_50`, `AUTO`, `IT`, Intraday, Futures, and Options tabs.
+
+### Session Entry 138
+- **Timestamp:** 2026-12-06 10:06 IST
+- **User Prompt Summary:** Diagnosed why `SAREGAMA.NS` (`Buy ₹613.75`) auto-sold at `₹620.60` labeled `System Auto-Sell (Target 3 Achieved)` in the same `12:27 PM IST` minute as `Target Reached at ₹715.38!`, why `TITAN.NS` (`12:28 PM`) fired `SL Breached at ₹4467.68`, why `ASIANPAINT.NS` repeatedly fired `PRE-BUY ALERT! Price near ₹2608.58` days after purchase, and why duplicate/simultaneous/static-price alerts appeared (`TITAN.NS` x4, `TCS.NS` x2 + SL double-trigger).
+- **Verified Live Market Forensics:** Checked real Yahoo Finance 5-min & daily OHLC bars for `2026-12-01..2026-12-04`: `SAREGAMA.NS` traded at `₹619.80–₹622.80` during `12:25–12:30 PM` on `03 Dec` (day high `₹631.30`, 3m high `₹693.40`, never `₹715.38`); `TITAN.NS` traded at `₹4572.20–₹4577.00` (day low `₹4538.00`, never `₹4467.68`).
+- **Root-Cause Fixes Applied:**
+  - `backend/services/paper_trading.py`: Added `enforce_divergence_guard` + trigger-level validation in `_execute_exit()` (blocks automated exits when L2 `get_market_depth` fill contradicts trigger quote by `> 1.5%` or fails `SYSTEM_AUTO_TARGET*` floor, re-checks uncached `fetch_quote()`, and reverts tentative ratchet/peak state); added `_deactivate_symbol_alerts_for_types` + `_deactivate_buy_proximity_alerts` on `BUY` fills (`place_order` / `evaluate_pending_orders`).
+  - `backend/services/market_data.py`: Enforced Fyers bulk item `"s" == "ok"` check before accepting quote records in `fetch_quotes_bulk`.
+  - `backend/services/fyers_stream.py`: Added WebSocket outlier tick filter in `_on_tick` rejecting unconfirmed single-tick jumps (`> 22%` vs `prev_close` or `> 12%` vs `< 15s` in-memory quote).
+  - `backend/api/alerts.py`: Consolidated coupled setup creation via `_build_coupled_alert_specs` + `_upsert_symbol_alert` to prevent `2x/4x` duplicate active alerts per `(user, symbol, condition_type)`.
+  - `backend/tasks/alert_tasks.py`: Auto-heals existing duplicate active alerts, deactivates lingering `BUY_PROXIMITY` on open `BUY` holdings, enforces strict `sl_bound < current_value <= cond_val` corridor on `STOP_LOSS_PROXIMITY`, cross-confirms live-feed `TARGET_HIT` / `STOP_LOSS_HIT` triggers, injects `Live ₹...` LTP into notification messages, and deactivates one-shot `TARGET_HIT` / `STOP_LOSS_HIT` alerts + sibling proximity alerts upon hit.
+  - `frontend/src/utils/orderTicket.ts`: Synced user-edited `targetPrice` cleanly over stale Screener `target1`/`target2`/`target3` props.
+  - Tests added: `backend/tests/test_auto_sell_integrity_and_alert_dedup.py` (4 backend regression tests) and `frontend/src/utils/orderTicket.test.ts` (+1 target-sync test).
+- **Verification Results:**
+  - `py_compile` (all 6 Python files): exited `0`.
+  - Backend 14-suite `pytest`: `91 passed, 3 warnings in 117.03s` (`0` failed).
+  - Frontend: `npx tsc --noEmit`, `npx vitest run` (`7 files, 36 passed`), `npm run build` (`2004 modules in 19.84s`), `npx eslint` (`0` errors).
+- **Next Safe Step:**
+  - User commits and pushes changes to `main`, pulls & rebuilds/restarts `frontend`, `backend`, `celery_worker`, `celery_beat` on Oracle Cloud VM, flushes `quote:*` / stale caches in Redis, and checks `/alerts` Notifications & Auto-Sells + `/portfolio`.

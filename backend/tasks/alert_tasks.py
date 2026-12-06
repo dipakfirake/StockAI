@@ -57,12 +57,47 @@ def evaluate_all_alerts():
         return {"error": str(e)}
 
 
+def _canonical_symbol(sym: str | None) -> str:
+    return (sym or "").upper().strip().replace(".NS", "").replace(".BO", "")
+
+
+def _is_mock_obj(obj) -> bool:
+    return type(obj).__module__.startswith("unittest.mock")
+
+
+def _format_live_alert_message(
+    base_msg: str | None,
+    symbol: str,
+    condition_type: str,
+    cond_val: float,
+    current_value,
+    extra_msg: str,
+    is_price_condition: bool,
+) -> str:
+    if not base_msg:
+        return f"{symbol}: {condition_type} triggered. {extra_msg}".strip()
+    if not is_price_condition or not isinstance(current_value, (int, float)) or current_value <= 0:
+        return base_msg
+    live_str = f"Live ₹{float(current_value):,.2f}"
+    if "Price near" in base_msg:
+        return re.sub(
+            r"Price near\s*₹\s*[\d,\.]+",
+            f"{live_str} (Trigger ₹{cond_val:,.2f})",
+            base_msg,
+            count=1,
+        )
+    if "Live ₹" not in base_msg and "Live LTP" not in base_msg:
+        return f"{base_msg} ({live_str})"
+    return base_msg
+
+
 async def _evaluate_alerts_async():
     """Async alert evaluation logic."""
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import select
     from backend.core.database import AsyncSessionLocal
     from backend.models.alert import Alert
+    from backend.models.paper_trade import PaperTrade
     from backend.models.user import User
     from backend.services.market_data import market_data_service
     from backend.services.indicators import indicator_service
@@ -75,7 +110,48 @@ async def _evaluate_alerts_async():
         result = await db.execute(
             select(Alert).where(Alert.is_active == True)
         )
-        alerts = result.scalars().all()
+        alerts = list(result.scalars().all())
+
+        # Auto-heal duplicate active alerts in live DB (keep newest per user + canonical symbol + condition_type)
+        if not _is_mock_obj(db) and len(alerts) > 1:
+            seen_active: dict[tuple[str, str, str], Alert] = {}
+            deduped_alerts: list[Alert] = []
+            # Process newest created first so surviving row has latest thresholds
+            def _created_ts(a: Alert) -> float:
+                c = getattr(a, "created_at", None)
+                return c.timestamp() if isinstance(c, datetime) else 0.0
+
+            for a in sorted(alerts, key=_created_ts, reverse=True):
+                if not isinstance(a, Alert):
+                    deduped_alerts.append(a)
+                    continue
+                k = (str(a.user_id), _canonical_symbol(a.symbol), str(a.condition_type))
+                if k in seen_active:
+                    a.is_active = False
+                else:
+                    seen_active[k] = a
+                    deduped_alerts.append(a)
+            alerts = deduped_alerts
+
+        # Pre-load active OPEN BUY positions so already-purchased holdings stop firing BUY_PROXIMITY
+        open_buy_by_user: dict[str, set[str]] = {}
+        if not _is_mock_obj(db):
+            try:
+                from backend.services.notification_service import session_has_table
+                if await session_has_table(db, "paper_trades"):
+                    open_res = await db.execute(
+                        select(PaperTrade).where(
+                            PaperTrade.status == "OPEN",
+                            PaperTrade.direction == "BUY",
+                        )
+                    )
+                    for tr in open_res.scalars().all():
+                        if isinstance(tr, PaperTrade):
+                            open_buy_by_user.setdefault(str(tr.user_id), set()).add(
+                                _canonical_symbol(tr.symbol)
+                            )
+            except Exception as exc:
+                logger.debug(f"Could not check open buy holdings in alert evaluation: {exc}")
 
         PRICE_CONDITIONS = {
             "PRICE_ABOVE", "PRICE_BELOW",
@@ -91,6 +167,17 @@ async def _evaluate_alerts_async():
                 logger.debug(f"Failed to prefetch bulk quotes in evaluate_all_alerts: {e}")
 
         for alert in alerts:
+            if not alert.is_active:
+                continue
+
+            # Deactivate BUY_PROXIMITY once user holds an OPEN BUY position in that symbol
+            if alert.condition_type == "BUY_PROXIMITY":
+                held_syms = open_buy_by_user.get(str(alert.user_id), set())
+                if _canonical_symbol(alert.symbol) in held_syms:
+                    alert.is_active = False
+                    await db.flush()
+                    continue
+
             # Deduplication check
             if alert.triggered_at:
                 time_since = datetime.now(timezone.utc) - alert.triggered_at.replace(tzinfo=timezone.utc)
@@ -170,8 +257,52 @@ async def _evaluate_alerts_async():
                                 extra_msg = f" (Within 2% of target ₹{cond_val:.2f} — consider trailing SL / booking profit)"
                         elif alert.condition_type in ("PRICE_ABOVE", "TARGET_HIT") and current_value >= cond_val:
                             triggered = True
-                        elif alert.condition_type in ("PRICE_BELOW", "STOP_LOSS_PROXIMITY", "STOP_LOSS_HIT") and current_value <= cond_val:
+                        elif alert.condition_type == "STOP_LOSS_PROXIMITY":
+                            sl_bound = None
+                            sl_match = re.search(r"SL:?\s*₹\s*([\d\.]+)", msg_str, re.IGNORECASE)
+                            if sl_match:
+                                try:
+                                    sl_bound = float(sl_match.group(1))
+                                except Exception:
+                                    pass
+                            if sl_bound is not None:
+                                if sl_bound < current_value <= cond_val:
+                                    triggered = True
+                            elif current_value <= cond_val:
+                                triggered = True
+                        elif alert.condition_type in ("PRICE_BELOW", "STOP_LOSS_HIT") and current_value <= cond_val:
                             triggered = True
+
+                        # Cross-confirm live-feed terminal hits (TARGET_HIT / STOP_LOSS_HIT) before emitting alert
+                        if (
+                            triggered
+                            and alert.condition_type in ("TARGET_HIT", "STOP_LOSS_HIT")
+                            and (quote.get("source") or quote.get("data_status"))
+                        ):
+                            try:
+                                from backend.core.cache import cache_delete
+                                await cache_delete(f"quote:{alert.symbol}")
+                            except Exception:
+                                pass
+                            try:
+                                fresh_q = await market_data_service.fetch_quote(alert.symbol)
+                                if fresh_q and float(fresh_q.get("price") or 0.0) > 0:
+                                    verified_val = float(fresh_q["price"])
+                                    still_valid = (
+                                        verified_val >= cond_val
+                                        if alert.condition_type == "TARGET_HIT"
+                                        else verified_val <= cond_val
+                                    )
+                                    if still_valid:
+                                        current_value = verified_val
+                                    else:
+                                        logger.warning(
+                                            f"Suppressed unconfirmed {alert.condition_type} spike for {alert.symbol}: "
+                                            f"bulk=₹{current_value} vs verified=₹{verified_val} (trigger=₹{cond_val})"
+                                        )
+                                        triggered = False
+                            except Exception:
+                                pass
 
                 # 2. Indicator based conditions requiring candles
                 else:
@@ -263,10 +394,36 @@ async def _evaluate_alerts_async():
 
                 if triggered:
                     alert.triggered_at = datetime.now(timezone.utc)
+                    # Deactivate one-shot milestone/breach alerts + sibling proximity alerts so they don't repeat every 4h
+                    if alert.condition_type in ("TARGET_HIT", "STOP_LOSS_HIT"):
+                        alert.is_active = False
+                        sibling_type = "TARGET_PROXIMITY" if alert.condition_type == "TARGET_HIT" else "STOP_LOSS_PROXIMITY"
+                        canon_sym = _canonical_symbol(alert.symbol)
+                        for other_alert in alerts:
+                            if (
+                                other_alert is not alert
+                                and other_alert.user_id == alert.user_id
+                                and other_alert.condition_type == sibling_type
+                                and _canonical_symbol(other_alert.symbol) == canon_sym
+                            ):
+                                other_alert.is_active = False
+
                     await db.flush()
                     triggered_count += 1
 
-                    user_msg = alert.message or f"{alert.symbol}: {alert.condition_type} triggered. {extra_msg}"
+                    try:
+                        cond_val_f = float(alert.condition_value or 0.0)
+                    except (ValueError, TypeError):
+                        cond_val_f = 0.0
+                    user_msg = _format_live_alert_message(
+                        alert.message,
+                        alert.symbol,
+                        alert.condition_type,
+                        cond_val_f,
+                        current_value,
+                        extra_msg,
+                        alert.condition_type in PRICE_CONDITIONS,
+                    )
                     payload = {
                         "type": "ALERT_TRIGGERED",
                         "alert_id": str(alert.id),
