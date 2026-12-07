@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Any
 from pathlib import Path
 
-from sqlalchemy import select, and_, or_, func, text, update
+from sqlalchemy import select, and_, or_, func, text, update, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -230,11 +230,57 @@ def classify_audit_row_visual_tier(audit: Any, dp_map: Optional[Dict[int, Any]] 
     return "NONE"
 
 
+def _is_corrupt_outlier_exit(a: Any) -> bool:
+    """
+    Detect closed trades contaminated by impossible unadjusted/cross-symbol spikes
+    (e.g., index LTP mapped onto an equity causing +136%..+5987% phantom T3 wins).
+    """
+    if not is_closed_audit(a):
+        return False
+    if "[CA_ADJ:" in str(getattr(a, "notes", "") or ""):
+        return False
+    buy_p = float(getattr(a, "buy_price", 0.0) or 0.0)
+    exit_p = float(getattr(a, "exit_price", 0.0) or 0.0)
+    pnl_pct = float(getattr(a, "profit_loss_pct", 0.0) or 0.0)
+    if pnl_pct >= 35.0:
+        return True
+    if buy_p > 0 and exit_p > 0 and (exit_p / buy_p) >= 1.35:
+        return True
+
+    # Inspect loaded daily price snapshots without triggering async lazy loads
+    loaded_dps = None
+    try:
+        from sqlalchemy.orm.attributes import instance_state
+        a_state = instance_state(a)
+        if "daily_prices" in a_state.dict and isinstance(a_state.dict["daily_prices"], list):
+            loaded_dps = a_state.dict["daily_prices"]
+    except Exception:
+        raw_ns = getattr(a, "__dict__", {})
+        if isinstance(raw_ns.get("daily_prices"), list):
+            loaded_dps = raw_ns["daily_prices"]
+
+    if loaded_dps:
+        for dp in loaded_dps:
+            chg_p = float(getattr(dp, "change_pct_from_buy", 0.0) or 0.0)
+            hi_p = float(getattr(dp, "high_price", 0.0) or getattr(dp, "close_price", 0.0) or 0.0)
+            cl_p = float(getattr(dp, "close_price", 0.0) or 0.0)
+            if abs(chg_p) >= 40.0:
+                return True
+            if buy_p > 0 and hi_p > 0 and (hi_p / buy_p) >= 1.40:
+                return True
+            if buy_p > 0 and cl_p > 0 and (cl_p / buy_p) <= 0.60:
+                return True
+    return False
+
+
 def _is_suspected_corp_action_exit(a: Any) -> bool:
     """
-    Detect closed STOPLOSS_HIT trades that likely triggered falsely from an unadjusted
-    bonus/split/demerger (>=22% single-step price reset) so Sync re-evaluates them once.
+    Detect closed trades requiring re-evaluation during Sync:
+    1. Unadjusted bonus/split/demerger STOPLOSS_HIT (>=22% single-step drop).
+    2. Closed trades triggered by corrupt outlier / cross-symbol spike ticks.
     """
+    if _is_corrupt_outlier_exit(a):
+        return True
     if str(getattr(a, "status", "") or "").strip().upper() != "STOPLOSS_HIT":
         return False
     if "[CA_ADJ:" in str(getattr(a, "notes", "") or ""):
@@ -243,6 +289,13 @@ def _is_suspected_corp_action_exit(a: Any) -> bool:
     exit_p = float(getattr(a, "exit_price", 0.0) or 0.0)
     pnl_pct = float(getattr(a, "profit_loss_pct", 0.0) or 0.0)
     return bool(buy_p > 0 and (pnl_pct <= -22.0 or (exit_p > 0 and (exit_p / buy_p) <= 0.78)))
+
+
+def _infer_entry_tag(trade_plan: dict) -> str:
+    etype = str(trade_plan.get("entry_type") or "").strip().upper()
+    if etype:
+        return f" [ENTRY:{etype}]"
+    return ""
 
 
 _schema_ensured = False
@@ -513,6 +566,11 @@ class SwingAuditService:
             u_price = user_buy_price if (user_buy_price and user_buy_price > 0) else float(buy_price)
             user_buy_dec = Decimal(str(round(u_price, 2)))
 
+        entry_tag = _infer_entry_tag(trade_plan)
+        base_note = notes or f"Generated via Swing Trade Analysis (Score: {total_score or 'N/A'})"
+        if entry_tag and "[ENTRY:" not in base_note:
+            base_note = f"{base_note}{entry_tag}"
+
         audit = SwingTradeAudit(
             cycle_id=cycle.id,
             symbol=norm_symbol,
@@ -533,7 +591,7 @@ class SwingAuditService:
             user_buy_price=user_buy_dec,
             user_buy_time=datetime.now(timezone.utc) if user_bought else None,
             fill_confirmed=True,
-            notes=notes or f"Generated via Swing Trade Analysis (Score: {total_score or 'N/A'})"
+            notes=base_note
         )
         db.add(audit)
         try:
@@ -676,6 +734,7 @@ class SwingAuditService:
             score_dec = Decimal(str(round(float(total_sc), 1))) if total_sc is not None else None
             sector_name = stock_data.get("sector")
 
+            entry_tag = _infer_entry_tag(trade_plan)
             audit = SwingTradeAudit(
                 cycle_id=cycle.id,
                 symbol=norm_symbol,
@@ -694,7 +753,7 @@ class SwingAuditService:
                 allocated_capital=default_cap,
                 user_bought=False,
                 fill_confirmed=True,
-                notes=f"Auto-cataloged from Swing Trade Screener (Score: {total_sc or 'N/A'})"
+                notes=f"Auto-cataloged from Swing Trade Screener (Score: {total_sc or 'N/A'}){entry_tag}"
             )
             db.add(audit)
             added_count += 1
@@ -875,7 +934,11 @@ class SwingAuditService:
                         except Exception as db_c_err:
                             logger.debug(f"DB candles hypertable fallback error: {db_c_err}")
 
-                    # Parse candle timestamps to dates and filter on/after recommendation_date
+                    # Track whether this closed trade is being healed for a corrupt outlier spike (not CA)
+                    corrupt_outlier_reopen = bool(is_closed_audit(audit) and _is_corrupt_outlier_exit(audit))
+
+                    # Parse candle timestamps to dates and split pre-rec baseline vs >= rec_date window
+                    pre_rec_candles = []
                     valid_candles = []
                     if candles and isinstance(candles, list):
                         for c in candles:
@@ -884,8 +947,13 @@ class SwingAuditService:
                                 c_date = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).date()
                             except Exception:
                                 continue
-                            if c_date >= rec_date:
+                            if c_date < rec_date:
+                                pre_rec_candles.append((c_date, c))
+                            else:
                                 valid_candles.append((c_date, c))
+
+                    pre_rec_candles.sort(key=lambda x: x[0])
+                    pre_rec_close = float(pre_rec_candles[-1][1].get("close") or 0.0) if pre_rec_candles else None
 
                     # Multi-tier fallback 3: Append trading day prices up through today
                     today_dt = date.today()
@@ -900,6 +968,24 @@ class SwingAuditService:
                     if quote and isinstance(quote, dict):
                         curr_price = float(quote.get("price") or quote.get("ltp") or quote.get("close") or 0.0)
                         prev_close = float(quote.get("previous_close") or curr_price)
+
+                    # Reject wildly mismatched live quotes (e.g., index tick contaminated quote cache)
+                    quote_anchor = (
+                        float(valid_candles[-1][1].get("close") or 0.0)
+                        if valid_candles
+                        else float(pre_rec_close or audit.buy_price or 0.0)
+                    )
+                    if curr_price > 0 and quote_anchor > 0:
+                        q_ratio = curr_price / quote_anchor
+                        # Allow verified corporate action splits (detected below in valid_candles/corp_actions)
+                        # but guard extreme multi-fold index-on-stock jumps unless corroborated by previous_close
+                        prev_c_chk = prev_close if prev_close > 0 else curr_price
+                        if (q_ratio >= 1.45 or q_ratio <= 0.45) and (abs(curr_price / prev_c_chk - 1.0) > 0.25 or corrupt_outlier_reopen):
+                            logger.warning(
+                                f"Rejected outlier live quote for audit {audit.symbol}: "
+                                f"quote=₹{curr_price} vs anchor=₹{quote_anchor}"
+                            )
+                            curr_price = 0.0
 
                     # Defensive fallback: If live quote is missing, use latest candle close or recommendation buy price
                     if curr_price <= 0:
@@ -960,8 +1046,34 @@ class SwingAuditService:
                         date_candle_dict[c_date] = c_data
                     valid_candles = sorted(date_candle_dict.items(), key=lambda x: x[0])
 
+                    # Repair any internal skipped trading days in real DB runs (prevents Day-N calendar drift)
+                    if not _is_mock_session(db) and len(valid_candles) >= 2:
+                        filled_candles = [valid_candles[0]]
+                        for next_dt, next_bar in valid_candles[1:]:
+                            cur_gap = filled_candles[-1][0] + timedelta(days=1)
+                            while cur_gap < next_dt:
+                                if is_trading_day(cur_gap):
+                                    prev_ref_c = float(filled_candles[-1][1].get("close") or 0.0)
+                                    if prev_ref_c > 0:
+                                        filled_candles.append((
+                                            cur_gap,
+                                            {
+                                                "timestamp": datetime(cur_gap.year, cur_gap.month, cur_gap.day, 10, 0, tzinfo=timezone.utc).isoformat(),
+                                                "open": prev_ref_c,
+                                                "high": prev_ref_c,
+                                                "low": prev_ref_c,
+                                                "close": prev_ref_c,
+                                                "volume": 0,
+                                            },
+                                        ))
+                                cur_gap += timedelta(days=1)
+                            filled_candles.append((next_dt, next_bar))
+                        valid_candles = filled_candles
+
                     # ── Corporate Action Continuity Guard (Bonus / Split / Demerger / Merger / Rights) ──
                     # Prevents fake -50% stop-loss hits when an open audited stock goes ex-bonus/split/demerger.
+                    ca_was_rescaled = False
+                    ca_meta = {}
                     try:
                         from backend.services.corporate_actions_service import corporate_actions_service
                         flat_candles = [dict(c_d) for _, c_d in valid_candles]
@@ -974,6 +1086,9 @@ class SwingAuditService:
                         )
                         if len(norm_flat) == len(valid_candles):
                             valid_candles = [(valid_candles[k][0], norm_flat[k]) for k in range(len(valid_candles))]
+                        ca_was_rescaled = bool((ca_meta or {}).get("adjusted"))
+                        if ca_was_rescaled and pre_rec_close and ca_meta.get("cumulative_factor"):
+                            pre_rec_close = round(pre_rec_close * float(ca_meta["cumulative_factor"]), 4)
 
                         raw_buy_chk = float(audit.buy_price or 0.0)
                         first_bar_close = float(valid_candles[0][1].get("close") or 0.0) if valid_candles else 0.0
@@ -1030,6 +1145,7 @@ class SwingAuditService:
                             )
                             ca_note = f"[CA_ADJ:{ca_tag_date}|{ev_type_lbl}|{adj_f:.4f}|orig_buy={orig_buy_snapshot:.2f}]"
                             audit.notes = f"{existing_notes}\n{ca_note}".strip() if existing_notes else ca_note
+                            ca_was_rescaled = True
                             # Recover any false STOPLOSS_HIT caused by the unadjusted bonus/split/demerger
                             if str(getattr(audit, "status", "") or "").upper() == "STOPLOSS_HIT":
                                 audit.status = "IN_PROGRESS"
@@ -1045,7 +1161,59 @@ class SwingAuditService:
                     except Exception as ca_err:
                         logger.debug(f"Corporate-action check skipped cleanly for {audit.symbol}: {ca_err}")
 
+                    # Recover corrupt outlier-triggered closed audits (e.g. false +5000% T3 wins) cleanly
+                    if corrupt_outlier_reopen and not ca_was_rescaled:
+                        logger.info(f"Re-opening outlier-corrupted closed audit {audit.symbol} ({audit.status}) for clean OHLC replay.")
+                        audit.status = "IN_PROGRESS"
+                        audit.exit_date = None
+                        audit.exit_price = None
+                        audit.exit_day_number = None
+                        audit.profit_loss_pct = Decimal("0.00")
+                        audit.realized_pnl_rupees = Decimal("0.00")
+                        audit.dynamic_stop_loss = None
+                        audit.highest_price_recorded = None
+                        audit.tranche_2_active = False
+                        audit.tranche_2_buy_price = None
+                        audit.tranche_2_stop_loss = None
+                        audit.ratchet_stage = "INITIAL"
+
+                    # Filter out any single-bar corrupt outlier candles (e.g. cached index-contaminated bars)
+                    running_anchor = float(
+                        audit.user_buy_price
+                        if (audit.user_bought and audit.user_buy_price is not None)
+                        else (pre_rec_close or audit.buy_price or 0.0)
+                    )
+                    sanitized_candles = []
+                    for candle_date, c_data in valid_candles:
+                        c_hi = float(c_data.get("high") or c_data.get("close") or 0.0)
+                        c_lo = float(c_data.get("low") or c_data.get("close") or 0.0)
+                        c_cl = float(c_data.get("close") or 0.0)
+                        if running_anchor > 0 and c_cl > 0:
+                            is_extreme_hi = (c_hi / running_anchor) >= 1.45
+                            is_extreme_cl = (c_cl / running_anchor) >= 1.40 or (c_cl / running_anchor) <= 0.55
+                            if is_extreme_hi or is_extreme_cl:
+                                logger.warning(
+                                    f"Skipped corrupt outlier audit candle for {audit.symbol} on {candle_date}: "
+                                    f"H={c_hi} L={c_lo} C={c_cl} vs anchor={running_anchor:.2f}"
+                                )
+                                continue
+                        sanitized_candles.append((candle_date, c_data))
+                        if c_cl > 0:
+                            running_anchor = c_cl
+                    valid_candles = sanitized_candles
+                    if not valid_candles:
+                        continue
+
                     existing_price_map = {p.day_number: p for p in audit.daily_prices}
+                    # Prune excess old daily price rows beyond current valid candle length
+                    if not _is_mock_session(db):
+                        for stale_day in [d_k for d_k in list(existing_price_map.keys()) if d_k > len(valid_candles[:11])]:
+                            stale_dp = existing_price_map.pop(stale_day)
+                            try:
+                                await db.delete(stale_dp)
+                            except Exception:
+                                pass
+
                     # Effective buy price: User's execution price if bought, else system recommendation price
                     raw_buy = audit.user_buy_price if (audit.user_bought and audit.user_buy_price is not None) else audit.buy_price
                     buy_val = float(raw_buy or 0.0)
@@ -1056,6 +1224,26 @@ class SwingAuditService:
                     has_t3 = bool(has_t2 and t3_val > t2_val)
                     initial_sl = float(audit.stop_loss or (buy_val * 0.96))
                     capital_val = float(audit.allocated_capital or algo_cfg.get("swing_capital_per_trade", 100000.0) or 100000.0)
+
+                    notes_upper = str(audit.notes or "").upper()
+                    is_breakout_trigger = (
+                        not bool(audit.user_bought)
+                        and (
+                            "[ENTRY:BREAKOUT" in notes_upper
+                            or (pre_rec_close is not None and pre_rec_close > 0 and buy_val > pre_rec_close * 1.015)
+                        )
+                    )
+                    is_deep_pullback = (
+                        not bool(audit.user_bought)
+                        and not is_breakout_trigger
+                        and (
+                            "[ENTRY:PULLBACK" in notes_upper
+                            or (pre_rec_close is not None and pre_rec_close > 0 and buy_val < pre_rec_close * 0.985)
+                        )
+                    )
+                    entry_filled = not (is_breakout_trigger or is_deep_pullback)
+                    if audit.user_bought:
+                        entry_filled = True
 
                     # Dynamic Coupled Ratchet & Trailing Stop state
                     # CRITICAL FIX (Chronological State Isolation):
@@ -1076,9 +1264,63 @@ class SwingAuditService:
                         low_p = float(c_data.get("low", 0.0) or 0.0)
                         close_p = float(c_data.get("close", 0.0) or 0.0)
 
-                        # Day-1 pullback/entry fill confirmation tracking
-                        if day_num == 1 and buy_val > 0 and open_p > 0 and low_p > 0:
-                            audit.fill_confirmed = bool(low_p <= buy_val * 1.005 or open_p <= buy_val * 1.005)
+                        # Entry trigger confirmation for unfilled limit pullbacks / breakout triggers
+                        just_filled_today = False
+                        if not entry_filled and buy_val > 0:
+                            if is_breakout_trigger:
+                                if high_p >= buy_val:
+                                    entry_filled = True
+                                    just_filled_today = True
+                            elif is_deep_pullback:
+                                if (low_p > 0 and low_p <= buy_val * 1.005) or (open_p > 0 and open_p <= buy_val * 1.005):
+                                    entry_filled = True
+                                    just_filled_today = True
+                        audit.fill_confirmed = bool(entry_filled)
+
+                        if not entry_filled:
+                            change_pct = round(((close_p - buy_val) / buy_val) * 100, 2) if buy_val > 0 else 0.0
+                            atr_val = round(max(high_p - low_p, 0.02 * close_p), 2)
+                            if day_num in existing_price_map:
+                                dp = existing_price_map[day_num]
+                                dp.trade_date = candle_date
+                                dp.open_price = Decimal(str(open_p))
+                                dp.high_price = Decimal(str(high_p))
+                                dp.low_price = Decimal(str(low_p))
+                                dp.close_price = Decimal(str(close_p))
+                                dp.change_pct_from_buy = Decimal(str(change_pct))
+                                dp.target_hit = False
+                                dp.stoploss_hit = False
+                                dp.dynamic_sl_day = Decimal(str(current_sl))
+                                dp.atr_value = Decimal(str(atr_val))
+                                dp.ratchet_event = None
+                            else:
+                                dp = SwingTradeAuditPrice(
+                                    audit_id=audit.id,
+                                    day_number=day_num,
+                                    trade_date=candle_date,
+                                    open_price=Decimal(str(open_p)),
+                                    high_price=Decimal(str(high_p)),
+                                    low_price=Decimal(str(low_p)),
+                                    close_price=Decimal(str(close_p)),
+                                    change_pct_from_buy=Decimal(str(change_pct)),
+                                    target_hit=False,
+                                    stoploss_hit=False,
+                                    dynamic_sl_day=Decimal(str(current_sl)),
+                                    atr_value=Decimal(str(atr_val)),
+                                    ratchet_event=None,
+                                )
+                                db.add(dp)
+                            if day_num == 11 and audit.status == "IN_PROGRESS":
+                                audit.status = "DAY_11_EXIT"
+                                audit.ratchet_stage = "DAY_11_EXIT"
+                                audit.exit_date = candle_date
+                                audit.exit_price = Decimal(str(round(buy_val, 2)))
+                                audit.exit_day_number = 11
+                                audit.profit_loss_pct = Decimal("0.00")
+                                audit.realized_pnl_rupees = Decimal("0.00")
+                                audit.notes = f"11-Day horizon completed on {candle_date} without entry fill trigger (Best Buy ₹{buy_val:.2f})."
+                                break
+                            continue
 
                         highest_p = max(highest_p, high_p)
                         atr_val = round(max(high_p - low_p, 0.02 * close_p), 2)
@@ -1090,8 +1332,10 @@ class SwingAuditService:
 
                         # Conservative tie-break: if opening below T1 and low breaches pre-existing SL before rallying,
                         # stop loss fills first instead of assuming best-case bottom-tick fill.
+                        # Note: if a breakout trigger filled intraday from below, don't fake morning SL before fill!
                         morning_sl_breach = bool(
-                            ratchet_stage == "INITIAL"
+                            not (just_filled_today and is_breakout_trigger)
+                            and ratchet_stage == "INITIAL"
                             and open_p > 0
                             and open_p < t1_val
                             and low_p <= prev_sl_for_morning
@@ -1369,11 +1613,14 @@ class SwingAuditService:
             gross_loss_rs = 0.0
             est_charges_rs = 0.0
             closed_pct_sum = 0.0
+            closed_allocated_capital = 0.0
+            total_allocated_capital = 0.0
 
             for a in audits:
                 pnl_pct = float(a.profit_loss_pct or 0.0)
                 pnl_rs = float(a.realized_pnl_rupees or 0.0)
                 cap_rs = float(getattr(a, "allocated_capital", 100000.0) or 100000.0)
+                total_allocated_capital += cap_rs
                 if a.status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or (a.status == "DAY_11_EXIT" and pnl_pct > 0):
                     win_trades += 1
                 elif a.status == "STOPLOSS_HIT" or (a.status == "DAY_11_EXIT" and pnl_pct < 0):
@@ -1388,6 +1635,7 @@ class SwingAuditService:
                     in_progress_trades += 1
                 else:
                     closed_pct_sum += pnl_pct
+                    closed_allocated_capital += cap_rs
                     est_charges_rs += _estimate_delivery_charges_rupees(cap_rs, max(0.0, cap_rs + pnl_rs))
                     if pnl_rs > 0:
                         gross_win_rs += pnl_rs
@@ -1401,12 +1649,14 @@ class SwingAuditService:
             win_rate = round((win_trades / closed_trades) * 100, 2) if closed_trades > 0 else 0.0
             profit_factor = round(gross_win_rs / gross_loss_rs, 2) if gross_loss_rs > 0 else (99.9 if gross_win_rs > 0 else 0.0)
             avg_return_pct = round(closed_pct_sum / max(1, total_trades - in_progress_trades), 2) if (total_trades - in_progress_trades) > 0 else 0.0
+            weighted_closed_return_pct = round((total_pnl / closed_allocated_capital) * 100.0, 2) if closed_allocated_capital > 0 else 0.0
+            cycle_capital_return_pct = round((total_pnl / total_allocated_capital) * 100.0, 2) if total_allocated_capital > 0 else 0.0
 
             cycle.total_trades = total_trades
             cycle.win_trades = win_trades
             cycle.loss_trades = loss_trades
             cycle.win_rate = Decimal(str(win_rate))
-            cycle.total_gain_loss_pct = Decimal(str(round(total_gain_loss, 2)))
+            cycle.total_gain_loss_pct = Decimal(str(weighted_closed_return_pct))
             cycle.total_pnl_rupees = Decimal(str(round(total_pnl, 2)))
 
             try:
@@ -1442,7 +1692,9 @@ class SwingAuditService:
                 "profit_factor": profit_factor,
                 "estimated_charges_rupees": round(est_charges_rs, 2),
                 "net_after_charges_pnl": round(total_pnl - est_charges_rs, 2),
-                "total_gain_loss_pct": round(total_gain_loss, 2),
+                "total_gain_loss_pct": weighted_closed_return_pct,
+                "cycle_capital_return_pct": cycle_capital_return_pct,
+                "sum_trade_return_pct": round(total_gain_loss, 2),
                 "total_pnl_rupees": round(total_pnl, 2),
                 "updated_count": updated_count,
                 "excel_file_path": str(excel_path) if excel_path else cycle.excel_file_path,
@@ -1485,6 +1737,13 @@ class SwingAuditService:
 
         if reset_exited:
             try:
+                if not _is_mock_session(db):
+                    cycle_audit_ids_stmt = select(SwingTradeAudit.id).where(SwingTradeAudit.cycle_id == cycle_id)
+                    cycle_audit_ids = list((await db.execute(cycle_audit_ids_stmt)).scalars().all())
+                    if cycle_audit_ids:
+                        await db.execute(
+                            delete(SwingTradeAuditPrice).where(SwingTradeAuditPrice.audit_id.in_(cycle_audit_ids))
+                        )
                 await db.execute(
                     update(SwingTradeAudit)
                     .where(SwingTradeAudit.cycle_id == cycle_id)
@@ -1504,7 +1763,7 @@ class SwingAuditService:
                     )
                 )
                 await db.commit()
-                logger.info(f"Reset audit trades in Cycle #{cycle_number} for chronological recalculation.")
+                logger.info(f"Reset audit trades & daily price snapshots in Cycle #{cycle_number} for chronological recalculation.")
             except Exception as reset_err:
                 logger.warning(f"Error resetting active cycle audits: {reset_err}")
                 await db.rollback()
@@ -1583,10 +1842,14 @@ class SwingAuditService:
         loss_trades = 0
         total_gain_loss = 0.0
         total_pnl = 0.0
+        closed_allocated_cap = 0.0
 
         for a in cycle_audits:
             pnl_pct = float(a.profit_loss_pct or 0.0)
             pnl_rs = float(a.realized_pnl_rupees or 0.0)
+            cap_rs = float(getattr(a, "allocated_capital", 100000.0) or 100000.0)
+            if a.status != "IN_PROGRESS":
+                closed_allocated_cap += cap_rs
             if a.status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or (a.status == "DAY_11_EXIT" and pnl_pct > 0):
                 win_trades += 1
             elif a.status == "STOPLOSS_HIT" or (a.status == "DAY_11_EXIT" and pnl_pct < 0):
@@ -1596,13 +1859,14 @@ class SwingAuditService:
 
         closed_trades = win_trades + loss_trades
         win_rate = round((win_trades / closed_trades) * 100, 2) if closed_trades > 0 else 0.0
+        weighted_closed_ret = round((total_pnl / closed_allocated_cap) * 100.0, 2) if closed_allocated_cap > 0 else 0.0
 
         cycle.status = "COMPLETED"
         cycle.total_trades = len(cycle_audits)
         cycle.win_trades = win_trades
         cycle.loss_trades = loss_trades
         cycle.win_rate = Decimal(str(win_rate))
-        cycle.total_gain_loss_pct = Decimal(str(round(total_gain_loss, 2)))
+        cycle.total_gain_loss_pct = Decimal(str(weighted_closed_ret))
         cycle.total_pnl_rupees = Decimal(str(round(total_pnl, 2)))
 
         # 4. Generate final permanent archive Excel workbook and remove orphan working copy
@@ -1867,13 +2131,24 @@ class SwingAuditService:
             net_after_charges = c_pnl - est_charges_total
             user_exec = [a for a in audits if getattr(a, "user_bought", False)]
             user_exec_pnl = sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in user_exec if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS")
+            closed_cap_xl = sum(
+                float(getattr(a, "allocated_capital", 100000.0) or 100000.0)
+                for a in audits
+                if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS"
+            )
+            closed_pnl_xl = sum(
+                float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0)
+                for a in audits
+                if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS"
+            )
+            weighted_closed_ret_xl = round((closed_pnl_xl / closed_cap_xl) * 100.0, 2) if closed_cap_xl > 0 else c_ret
 
             kpi_metrics = [
                 ("Total Recommendations", str(c_total_trades or len(audits)), card_fill),
                 ("Target Hits (Wins)", str(c_win_trades), emerald_fill),
                 ("Stop Loss Hits (Losses)", str(c_loss_trades), rose_fill),
                 ("Win Rate", f"{c_win_rate:.1f}%", emerald_fill if c_win_rate >= 50 else amber_fill),
-                ("Total Cycle Return", f"{c_ret:+.2f}%", emerald_fill if c_ret >= 0 else rose_fill),
+                ("Total Cycle Return", f"{weighted_closed_ret_xl:+.2f}%", emerald_fill if weighted_closed_ret_xl >= 0 else rose_fill),
                 ("Realized Gross P&L", f"₹{c_pnl:+,.2f}", emerald_fill if c_pnl >= 0 else rose_fill),
                 ("T2 Pyramiding Expansions", str(t2_expansions), emerald_fill if t2_expansions > 0 else card_fill),
                 ("Coupled Ratchet Wins", f"{stopped_in_profit_count} ({target_only_wins} Tgt / {ratchet_locks} Lock)", emerald_fill if stopped_in_profit_count > 0 else card_fill),
@@ -2114,7 +2389,7 @@ class SwingAuditService:
                     f"SW-{c_cycle_number:02d}-{r_idx - 1:03d}",
                     audit.symbol.replace(".NS", ""),
                     audit.company_name or audit.symbol,
-                    getattr(audit, "sector", None) or "Nifty 50 (Benchmark)",
+                    getattr(audit, "sector", None) or "Uncategorized",
                     rec_dt_str,
                     float(audit.buy_price or 0.0),
                     "YES" if audit.user_bought else "NO",
@@ -2194,10 +2469,10 @@ class SwingAuditService:
                     ws_ledger.cell(row=sum_row, column=col_c).fill = navy_fill
                     ws_ledger.cell(row=sum_row, column=col_c).border = thin_border
 
-                # Total Gain/Loss % formula or direct value
-                sum_pct_cell = ws_ledger.cell(row=sum_row, column=30, value=f"{c_ret:+.2f}%")
+                # Total Gain/Loss % (weighted closed capital return, never raw sum across trades)
+                sum_pct_cell = ws_ledger.cell(row=sum_row, column=30, value=f"{weighted_closed_ret_xl:+.2f}%")
                 sum_pct_cell.font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-                sum_pct_cell.fill = emerald_fill if c_ret >= 0 else rose_fill
+                sum_pct_cell.fill = emerald_fill if weighted_closed_ret_xl >= 0 else rose_fill
                 sum_pct_cell.alignment = Alignment(horizontal="right", vertical="center")
                 sum_pct_cell.border = thin_border
 
@@ -2263,7 +2538,7 @@ class SwingAuditService:
                     f"SW-{c_cycle_number:02d}-{r_i - 1:03d}",
                     c_trade.symbol.replace(".NS", ""),
                     c_trade.company_name or c_trade.symbol,
-                    getattr(c_trade, "sector", None) or "Nifty 50 (Benchmark)",
+                    getattr(c_trade, "sector", None) or "Uncategorized",
                     c_rec_dt_str,
                     float(c_trade.buy_price or 0.0),
                     "YES" if c_trade.user_bought else "NO",
@@ -2494,16 +2769,20 @@ class SwingAuditService:
             ws_cat.row_dimensions[cat_row].height = 22
             tot_alloc = sum(r["alloc"] for r in cat_stats_rows)
             tot_pnl = sum(r["pnl"] for r in cat_stats_rows)
+            tot_closed_cnt = sum(r["closed"] for r in cat_stats_rows)
+            tot_wins_cnt = sum(r["tgt_wins"] + r["ratchet_locks"] for r in cat_stats_rows)
+            tot_wr_pct = round((tot_wins_cnt / tot_closed_cnt) * 100.0, 1) if tot_closed_cnt > 0 else c_win_rate
+            tot_avg_ret = round((tot_pnl / closed_cap_xl) * 100.0, 2) if closed_cap_xl > 0 else 0.0
             tot_vals = [
                 "ALL CATEGORIES TOTAL",
                 sum(r["total"] for r in cat_stats_rows),
                 sum(r["open"] for r in cat_stats_rows),
-                sum(r["closed"] for r in cat_stats_rows),
+                tot_closed_cnt,
                 sum(r["tgt_wins"] for r in cat_stats_rows),
                 sum(r["ratchet_locks"] for r in cat_stats_rows),
                 sum(r["sl_hits"] for r in cat_stats_rows),
-                f"{c_win_rate:.1f}%",
-                f"{c_ret:+.2f}%",
+                f"{tot_wr_pct:.1f}%",
+                f"{tot_avg_ret:+.2f}%",
                 tot_alloc,
                 tot_pnl,
                 "100.0%" if cat_stats_rows else "0.0%",

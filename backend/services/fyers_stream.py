@@ -61,6 +61,32 @@ _HSM_TOKEN_MEMORY_CACHE: Dict[str, dict] = {}
 _MEMORY_QUOTES: Dict[str, dict] = {}
 _MEMORY_QUOTE_TIMES: Dict[str, float] = {}
 _LAST_REDIS_QUOTE_SYNC: Dict[str, float] = {}
+_REFERENCE_PRICES: Dict[str, float] = {}
+MAX_WS_SUBSCRIPTIONS = 80
+
+
+def seed_reference_price(symbol: str, price: float) -> None:
+    """Record a clean baseline price (e.g. from verified REST/candles) for WS outlier defense."""
+    try:
+        p = float(price or 0.0)
+        if symbol and p > 0:
+            _REFERENCE_PRICES[str(symbol).strip().upper()] = p
+    except Exception:
+        pass
+
+
+def _clear_fyers_socket_topic_state(sock: Any) -> None:
+    """
+    Reset FyersDataSocket internal topic_id lookup tables on connect/reconnect.
+    Prevents recycled HSM topic_ids after reconnect from mapping index packets
+    (e.g. Nifty Bank / Sensex) onto equity entries in self.scrips_sym/self.resp.
+    """
+    if sock is None:
+        return
+    for attr in ("scrips_sym", "index_sym", "dp_sym", "resp", "symbol_token", "literesp"):
+        tbl = getattr(sock, attr, None)
+        if isinstance(tbl, dict):
+            tbl.clear()
 
 
 def get_fresh_memory_quote(symbol: str, max_age_seconds: float = 5.0) -> Optional[dict]:
@@ -212,6 +238,41 @@ if FyersDataSocket is not None:
         _patch_fyers_symbol_conversion()
     except Exception as _patch_err:
         logger.warning(f"Could not apply Fyers symbol conversion patch: {_patch_err}")
+
+
+def _patch_fyers_data_ws_topic_isolation():
+    """
+    Hardens fyers_apiv3.FyersWebsocket.data_ws.FyersDataSocket against HSM topic_id
+    collisions across auto-reconnects by clearing stale topic lookup tables whenever a
+    socket opens or closes.
+    """
+    if FyersDataSocket is None or getattr(FyersDataSocket, "_is_stockai_topic_patched", False):
+        return
+
+    orig_on_open = getattr(FyersDataSocket, "_FyersDataSocket__on_open", None)
+    orig_on_close = getattr(FyersDataSocket, "_FyersDataSocket__on_close", None)
+
+    if callable(orig_on_open):
+        def _guarded_ws_on_open(self, ws):
+            _clear_fyers_socket_topic_state(self)
+            return orig_on_open(self, ws)
+        setattr(FyersDataSocket, "_FyersDataSocket__on_open", _guarded_ws_on_open)
+
+    if callable(orig_on_close):
+        def _guarded_ws_on_close(self, ws, close_code, close_reason):
+            _clear_fyers_socket_topic_state(self)
+            return orig_on_close(self, ws, close_code, close_reason)
+        setattr(FyersDataSocket, "_FyersDataSocket__on_close", _guarded_ws_on_close)
+
+    FyersDataSocket._is_stockai_topic_patched = True
+    logger.info("StockAI topic_id reconnect isolation patch applied to FyersDataSocket.")
+
+
+if FyersDataSocket is not None:
+    try:
+        _patch_fyers_data_ws_topic_isolation()
+    except Exception as _topic_patch_err:
+        logger.warning(f"Could not apply FyersDataSocket topic isolation patch: {_topic_patch_err}")
 
 
 
@@ -505,6 +566,7 @@ class FyersStreamService:
             logger.error(f"Error restoring primary feed health on Fyers open: {e}")
 
         try:
+            _clear_fyers_socket_topic_state(self._socket)
             # Prepare symbol mappings
             from backend.services.market_data import MarketDataService
             for f_sym in list(self._subscribed_symbols):
@@ -675,8 +737,26 @@ class FyersStreamService:
             # Resolve mapped symbol (e.g., NSE:NIFTY50-INDEX -> ^NSEI, NSE:PCJEWELLER-EQ -> PCJEWELLER.NS)
             target_symbol = self._symbol_map.get(fyers_sym) or MarketDataService._normalise_yf_symbol(fyers_sym)
             clean_symbol = target_symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
+            fyers_upper = str(fyers_sym).strip().upper()
+            msg_type = str(message.get("type") or "").strip().lower()
 
-            # Guard against corrupt/outlier single WebSocket spikes (>22% vs prev_close or >12% instant jump)
+            # Packet contract-type guard: reject index-packet <-> scrip-symbol cross-contamination
+            if fyers_upper.endswith("-INDEX") and msg_type == "sf":
+                logger.warning(f"Rejected mismatched scrip packet type='sf' for index {fyers_sym} (ltp=₹{price})")
+                return
+            if fyers_upper.endswith("-EQ") and msg_type == "if":
+                logger.warning(f"Rejected mismatched index packet type='if' for equity {fyers_sym} (ltp=₹{price})")
+                return
+
+            # Intra-tick OHLC consistency check (prevents corrupted unscaled/other-scrip LTP values)
+            if high_price is not None and low_price is not None and high_price > 0 and low_price > 0:
+                if price > high_price * 1.02 or price < low_price * 0.98:
+                    logger.warning(
+                        f"Rejected inconsistent Fyers tick for {target_symbol}: ltp=₹{price} outside [L=₹{low_price}, H=₹{high_price}]"
+                    )
+                    return
+
+            # Guard against corrupt/outlier single WebSocket spikes (>22% vs prev_close, >12% instant jump, or >28% vs reference)
             if prev_close > 0 and abs(price - prev_close) / prev_close > 0.22:
                 logger.warning(f"Rejected anomalous Fyers tick for {target_symbol}: ltp=₹{price} vs prev_close=₹{prev_close}")
                 return
@@ -686,6 +766,11 @@ class FyersStreamService:
                 if recent_p > 0 and abs(price - recent_p) / recent_p > 0.12:
                     logger.warning(f"Rejected sudden Fyers tick spike for {target_symbol}: ₹{price} vs recent ₹{recent_p}")
                     return
+            ref_p = _REFERENCE_PRICES.get(target_symbol.upper())
+            if ref_p and ref_p > 0 and abs(price - ref_p) / ref_p > 0.28:
+                logger.warning(f"Rejected cross-symbol Fyers tick outlier for {target_symbol}: ₹{price} vs baseline ₹{ref_p}")
+                return
+            _REFERENCE_PRICES[target_symbol.upper()] = price
 
             # Update in-memory Redis cache asynchronously
             if self._loop and self._loop.is_running():
@@ -877,8 +962,14 @@ class FyersStreamService:
                 self._symbol_map[f_sym] = yf_sym
 
                 if f_sym not in self._subscribed_symbols:
-                    self._subscribed_symbols.add(f_sym)
-                    new_fyers_symbols.append(f_sym)
+                    if len(self._subscribed_symbols) >= MAX_WS_SUBSCRIPTIONS:
+                        default_set = set(self._default_indices)
+                        evictable = [x for x in self._subscribed_symbols if x not in default_set]
+                        if evictable:
+                            self._subscribed_symbols.discard(evictable[0])
+                    if len(self._subscribed_symbols) < MAX_WS_SUBSCRIPTIONS:
+                        self._subscribed_symbols.add(f_sym)
+                        new_fyers_symbols.append(f_sym)
 
         # If currently connected to Fyers, send subscription packets non-blockingly
         if new_fyers_symbols and self._socket and self.is_connected:

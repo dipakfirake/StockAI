@@ -34,6 +34,8 @@ class TrackSwingAuditRequest(BaseModel):
     reward_to_risk: Optional[float] = None
     total_score: Optional[float] = None
     company_name: Optional[str] = None
+    sector: Optional[str] = None
+    entry_type: Optional[str] = None
     recommendation_date: Optional[date] = None
     allocated_capital: float = Field(100000.0, description="Capital allocation in ₹ for PnL tracking")
     user_bought: bool = Field(False, description="Whether user explicitly executed/bought this recommendation")
@@ -58,13 +60,15 @@ async def track_swing_recommendation(
             "target_1": req.target_1,
             "target_2": req.target_2 or req.target_price,
             "target_3": req.target_3,
-            "reward_to_risk": req.reward_to_risk or 2.0
+            "reward_to_risk": req.reward_to_risk or 2.0,
+            "entry_type": req.entry_type,
         }
         audit = await swing_audit_service.track_swing_trade(
             db=db,
             symbol=req.symbol,
             trade_plan=trade_plan,
             company_name=req.company_name,
+            sector=req.sector,
             recommendation_date=req.recommendation_date,
             total_score=req.total_score,
             allocated_capital=req.allocated_capital,

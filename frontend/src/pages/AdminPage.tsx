@@ -3373,7 +3373,7 @@ export default function AdminPage() {
                   <div style={{ fontSize: '1.25rem', fontWeight: 800, color: (auditCycle.total_gain_loss_pct || 0) >= 0 ? '#34d399' : '#f87171', marginTop: 4 }}>
                     {(auditCycle.total_gain_loss_pct || 0) > 0 ? `+${auditCycle.total_gain_loss_pct}` : auditCycle.total_gain_loss_pct ?? 0}%
                   </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: 4 }}>Across all cataloged setups</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: 4 }}>Closed portfolio return (weighted)</div>
                 </div>
 
                 <div style={{ padding: 14, borderRadius: 8, background: 'rgba(0, 0, 0, 0.25)', border: '1px solid rgba(255, 255, 255, 0.05)' }}>

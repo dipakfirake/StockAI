@@ -54,18 +54,29 @@ class MarketDataService:
                 return candles
 
             synced_candles = [dict(c) for c in candles]
+            ca_adjusted = False
             # Normalize pre-ex-date candles in memory if quote reflects an overnight Bonus/Split/Demerger
             if len(synced_candles) >= 2 or quote.get("previous_close"):
                 try:
                     from backend.services.corporate_actions_service import corporate_actions_service
-                    synced_candles, _ = corporate_actions_service.adjust_candles_for_corporate_actions(
+                    synced_candles, ca_meta = corporate_actions_service.adjust_candles_for_corporate_actions(
                         synced_candles,
                         symbol=str(quote.get("symbol") or ""),
                         live_quote=quote,
                     )
+                    ca_adjusted = bool((ca_meta or {}).get("adjusted"))
                 except Exception:
                     pass
             last_c = dict(synced_candles[-1])
+            ref_close = float(last_c.get("close") or 0.0)
+            if (not ca_adjusted) and ref_close > 0:
+                ratio = live_price / ref_close
+                if ratio >= 1.40 or ratio <= 0.60:
+                    logger.warning(
+                        f"Rejected unconfirmed outlier quote in synchronize_candle_tip for {quote.get('symbol')}: "
+                        f"live=₹{live_price} vs bar_close=₹{ref_close}"
+                    )
+                    return synced_candles
 
             quote_high = float(quote.get("high") or live_price)
             quote_low = float(quote.get("low") or live_price)
@@ -1157,6 +1168,80 @@ class MarketDataService:
         return None
 
     @staticmethod
+    async def _ingest_fyers_bulk_items(
+        items: list,
+        fyers_to_orig: dict[str, list[str]],
+        quotes_dict: dict[str, dict],
+        live_quote_ttl: int,
+    ) -> None:
+        """Validate and store Fyers bulk quote items into result dict and cache."""
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_status = item.get("s")
+            if item_status is not None and str(item_status).lower() != "ok":
+                continue
+            fyers_sym = str(item.get("n", "") or "").strip()
+            quote_data = item.get("v", {})
+            if not fyers_sym or not isinstance(quote_data, dict):
+                continue
+            inner_sym = str(quote_data.get("symbol") or "").strip().upper()
+            if inner_sym and inner_sym != fyers_sym.upper():
+                logger.warning(f"Rejected mismatched Fyers quote payload n={fyers_sym} vs v.symbol={inner_sym}")
+                continue
+
+            last_price = float(quote_data.get("lp", 0.0) or 0.0)
+            calc_change = float(quote_data.get("ch", 0.0) or 0.0)
+            calc_change_pct = float(quote_data.get("chp", 0.0) or 0.0)
+            prev_close = float(quote_data.get("prev_close_price", 0.0) or 0.0)
+            high_p = float(quote_data.get("high_price", 0.0) or 0.0)
+            low_p = float(quote_data.get("low_price", 0.0) or 0.0)
+
+            if last_price <= 0 or not math.isfinite(last_price):
+                continue
+            if high_p > 0 and low_p > 0 and (last_price > high_p * 1.02 or last_price < low_p * 0.98):
+                logger.warning(f"Rejected inconsistent Fyers bulk quote for {fyers_sym}: lp=₹{last_price} outside [{low_p}, {high_p}]")
+                continue
+
+            if calc_change != 0.0 and (prev_close <= 0.0 or abs(prev_close - last_price) < 1e-4):
+                prev_close = last_price - calc_change
+            elif prev_close <= 0.0:
+                prev_close = last_price
+
+            if prev_close > 0 and (last_price / prev_close >= 2.5 or last_price / prev_close <= 0.25):
+                logger.warning(f"Rejected extreme Fyers bulk outlier for {fyers_sym}: lp=₹{last_price} vs prev_close=₹{prev_close}")
+                continue
+
+            if calc_change == 0.0 and calc_change_pct != 0.0 and prev_close > 0.0:
+                calc_change = last_price - prev_close
+            elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
+                calc_change_pct = (calc_change / prev_close) * 100.0
+
+            orig_symbols = fyers_to_orig.get(fyers_sym, [fyers_sym])
+            for orig_sym in orig_symbols:
+                q_obj = {
+                    "symbol": orig_sym,
+                    "price": round(last_price, 2),
+                    "previous_close": round(prev_close, 2),
+                    "change": round(calc_change, 2),
+                    "change_pct": round(calc_change_pct, 2),
+                    "volume": int(quote_data.get("volume", 0)),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "data_status": "realtime",
+                    "source": "Fyers API",
+                }
+                quotes_dict[orig_sym] = q_obj
+                try:
+                    await cache_set(f"quote:{orig_sym}", q_obj, ttl=live_quote_ttl)
+                except Exception:
+                    pass
+                try:
+                    from backend.services.fyers_stream import seed_reference_price
+                    seed_reference_price(orig_sym, q_obj["price"])
+                except Exception:
+                    pass
+
+    @staticmethod
     async def fetch_quotes_bulk(symbols: list[str], use_fallback: bool = True, bypass_cache: bool = False) -> dict[str, dict]:
         """
         Fetch real-time quotes for multiple symbols in a single sub-100ms request via Fyers.
@@ -1235,58 +1320,16 @@ class MarketDataService:
                     data = {"symbols": fyers_symbols_str}
                     from backend.services.fyers_rate_governor import fyers_rate_governor, PRIORITY_INTERACTIVE
                     response = await fyers_rate_governor.execute(
-                        lambda: run_in_fast_executor(fyers.quotes, data),
+                        lambda d=data: run_in_fast_executor(fyers.quotes, d),
                         priority=PRIORITY_INTERACTIVE,
                         coalescing_key=f"bulk:{fyers_symbols_str}"
                     )
                     
                     if response.get("s") == "ok" and "d" in response:
                         MarketDataService._last_fyers_tick_time = now
-                        for item in response["d"]:
-                            if not isinstance(item, dict):
-                                continue
-                            item_status = item.get("s")
-                            if item_status is not None and str(item_status).lower() != "ok":
-                                continue
-                            fyers_sym = item.get("n", "")
-                            quote_data = item.get("v", {})
-                            if not fyers_sym or not isinstance(quote_data, dict):
-                                continue
-                            orig_symbols = fyers_to_orig.get(fyers_sym, [fyers_sym])
-                            
-                            last_price = float(quote_data.get("lp", 0.0) or 0.0)
-                            calc_change = float(quote_data.get("ch", 0.0) or 0.0)
-                            calc_change_pct = float(quote_data.get("chp", 0.0) or 0.0)
-                            prev_close = float(quote_data.get("prev_close_price", 0.0) or 0.0)
-                            
-                            if calc_change != 0.0 and (prev_close <= 0.0 or abs(prev_close - last_price) < 1e-4):
-                                prev_close = last_price - calc_change
-                            elif prev_close <= 0.0:
-                                prev_close = last_price
-
-                            if calc_change == 0.0 and calc_change_pct != 0.0 and prev_close > 0.0:
-                                calc_change = last_price - prev_close
-                            elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
-                                calc_change_pct = (calc_change / prev_close) * 100.0
-                            
-                            if last_price > 0:
-                                for orig_sym in orig_symbols:
-                                    q_obj = {
-                                        "symbol": orig_sym,
-                                        "price": round(last_price, 2),
-                                        "previous_close": round(prev_close, 2),
-                                        "change": round(calc_change, 2),
-                                        "change_pct": round(calc_change_pct, 2),
-                                        "volume": int(quote_data.get("volume", 0)),
-                                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                                        "data_status": "realtime",
-                                        "source": "Fyers API",
-                                    }
-                                    quotes_dict[orig_sym] = q_obj
-                                    try:
-                                        await cache_set(f"quote:{orig_sym}", q_obj, ttl=live_quote_ttl)
-                                    except Exception:
-                                        pass
+                        await MarketDataService._ingest_fyers_bulk_items(
+                            response["d"], fyers_to_orig, quotes_dict, live_quote_ttl
+                        )
                     elif response.get("code") in (429, -360):
                         MarketDataService.record_fyers_rate_limit(f"Fyers rate limit ({response.get('code')}) hit in bulk quotes", cooldown_seconds=5.0)
                         break
@@ -1306,50 +1349,15 @@ class MarketDataService:
                                     try:
                                         retry_str = ",".join(retry_keys)
                                         retry_resp = await fyers_rate_governor.execute(
-                                            lambda: run_in_fast_executor(fyers.quotes, {"symbols": retry_str}),
+                                            lambda r_str=retry_str: run_in_fast_executor(fyers.quotes, {"symbols": r_str}),
                                             priority=PRIORITY_INTERACTIVE,
                                             coalescing_key=f"bulk_retry:{retry_str}"
                                         )
                                         if retry_resp.get("s") == "ok" and "d" in retry_resp:
                                             MarketDataService._last_fyers_tick_time = now
-                                            for item in retry_resp["d"]:
-                                                if not isinstance(item, dict):
-                                                    continue
-                                                item_status = item.get("s")
-                                                if item_status is not None and str(item_status).lower() != "ok":
-                                                    continue
-                                                fyers_sym = item.get("n", "")
-                                                quote_data = item.get("v", {})
-                                                if not fyers_sym or not isinstance(quote_data, dict):
-                                                    continue
-                                                orig_symbols = fyers_to_orig.get(fyers_sym, [fyers_sym])
-                                                last_price = float(quote_data.get("lp", 0.0) or 0.0)
-                                                calc_change = float(quote_data.get("ch", 0.0) or 0.0)
-                                                calc_change_pct = float(quote_data.get("chp", 0.0) or 0.0)
-                                                prev_close = float(quote_data.get("prev_close_price", 0.0) or 0.0)
-                                                if calc_change != 0.0 and (prev_close <= 0.0 or abs(prev_close - last_price) < 1e-4):
-                                                    prev_close = last_price - calc_change
-                                                elif prev_close <= 0.0:
-                                                    prev_close = last_price
-                                                if calc_change == 0.0 and calc_change_pct != 0.0 and prev_close > 0.0:
-                                                    calc_change = last_price - prev_close
-                                                elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
-                                                    calc_change_pct = (calc_change / prev_close) * 100.0
-                                                if last_price > 0:
-                                                    for orig_sym in orig_symbols:
-                                                        q_obj = {
-                                                            "symbol": orig_sym,
-                                                            "price": round(last_price, 2),
-                                                            "previous_close": round(prev_close, 2),
-                                                            "change": round(calc_change, 2),
-                                                            "change_pct": round(calc_change_pct, 2),
-                                                            "volume": int(quote_data.get("volume", 0)),
-                                                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                                                            "data_status": "realtime",
-                                                            "source": "Fyers API",
-                                                        }
-                                                        quotes_dict[orig_sym] = q_obj
-                                                        await cache_set(f"quote:{orig_sym}", q_obj, ttl=live_quote_ttl)
+                                            await MarketDataService._ingest_fyers_bulk_items(
+                                                retry_resp["d"], fyers_to_orig, quotes_dict, live_quote_ttl
+                                            )
                                     except Exception:
                                         pass
                             logger.warning(f"Fyers reported invalid symbol parameter in chunk (quarantined {bad_list}): {chunk_keys[:5]}")
