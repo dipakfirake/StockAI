@@ -334,13 +334,13 @@ async def test_settings_env_write_ebusy_in_place_fallback(tmp_path):
     mock_session = MagicMock()
     mock_session.generate_token.return_value = {"s": "ok", "access_token": "fresh_live_token_abc"}
     mock_fyers = MagicMock()
-    mock_fyers.get_profile.return_value = {"s": "ok", "data": {"name": "Trader", "fy_id": "FY1"}}
+    mock_fyers.get_profile.return_value = {"s": "ok", "data": {"name": "Trader", "fy_id": "FY123456"}}
 
     with patch("backend.api.settings._find_env_path", return_value=fake_env), \
          patch("backend.api.settings.dotenv.dotenv_values", return_value={"FYERS_CLIENT_ID": "CID123", "FYERS_SECRET_KEY": "SEC123"}), \
          patch("backend.api.settings.dotenv.set_key", side_effect=OSError(errno.EBUSY, "Device or resource busy")), \
          patch("backend.core.cache.cache_delete", new_callable=AsyncMock), \
-         patch("backend.core.cache.cache_set", new_callable=AsyncMock), \
+         patch("backend.core.cache.cache_set", new_callable=AsyncMock) as mock_cache_set, \
          patch("backend.api.settings.log_security_event"), \
          patch("backend.services.fyers_stream.fyers_stream_service.restart", new_callable=AsyncMock), \
          patch("fyers_apiv3.fyersModel.SessionModel", return_value=mock_session), \
@@ -352,6 +352,10 @@ async def test_settings_env_write_ebusy_in_place_fallback(tmp_path):
         res = await settings_api.update_fyers_token(request=payload, db=mock_db, admin=admin_u)
         await settings_api.drain_bg_tasks(timeout=1.5)
         assert res["status"] == "success"
+        mock_cache_set.assert_awaited()
+        status_call = next((c for c in mock_cache_set.await_args_list if c.args and c.args[0] == "fyers_live_status_cache"), None)
+        assert status_call is not None
+        assert status_call.args[1]["masked_fy_id"] == "FY***56"
 
     updated_text = fake_env.read_text(encoding="utf-8")
     assert 'OTHER_KEY="keep_me"' in updated_text

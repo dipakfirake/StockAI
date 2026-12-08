@@ -321,9 +321,13 @@ class SentinelService:
                         brute_force_count += 1
                     if "RATE_LIMIT_BLOCKED" in evt or "RATE_LIMIT_EXCEEDED" in evt:
                         rate_limit_hits += 1
-                    if any(k in evt for k in ("AUTH_CREDENTIAL_STUFFING_ALERT", "AUTH_LOGIN_FRAUD_BLOCKED", "AUTH_GEO_VELOCITY_ANOMALY", "UNAUTHORIZED_ADMIN_ACCESS_ATTEMPT")) or sev == "CRITICAL":
+                    is_unhandled_500 = "UNHANDLED_EXCEPTION" in evt
+                    if not is_unhandled_500 and (
+                        any(k in evt for k in ("AUTH_CREDENTIAL_STUFFING_ALERT", "AUTH_LOGIN_FRAUD_BLOCKED", "AUTH_GEO_VELOCITY_ANOMALY", "UNAUTHORIZED_ADMIN_ACCESS_ATTEMPT"))
+                        or sev == "CRITICAL"
+                    ):
                         critical_sec_count += 1
-                    if "UNHANDLED_EXCEPTION" in evt:
+                    if is_unhandled_500:
                         unhandled_500_count += 1
 
                 if critical_sec_count >= 1 or brute_force_count >= 5:

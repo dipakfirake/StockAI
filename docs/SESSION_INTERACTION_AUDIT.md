@@ -6726,3 +6726,16 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`api.ts`, `Dashboard.tsx`, `OptionsChainPage.tsx`, `SwingScreenerPage.tsx`, `AdminPage.tsx`): `npx tsc --noEmit` (exit `0`), `npx eslint` (`0` warnings/errors), `npx vitest run` (`8 files, 43 tests passed in 2.66s`), `npm run build` (`2005 modules built in 18.79s`).
 - **Next Safe Step:**
   - User commits all changes, pushes `git push origin main`, pulls on Oracle Cloud VM (`cd ~/StockAI`), runs `docker compose exec backend alembic upgrade head` (`20261208_0004`), clears volatile `market:*`/`screener*`/`quote:*`/`candles*` Redis keys (preserving `fyers_creds`, quotas & auth sessions), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, verifies `EVAL-01..EVAL-22` and `/api/health`, then authorizes **Phase 2**.
+
+### Session Entry 143
+- **Timestamp:** 2026-12-08 14:30 IST
+- **User Prompt Summary:** Reported live Admin Threats/Failures/Logs Hub alerts from `09:11 AM – 02:19 PM IST`: repeated `UNHANDLED EXCEPTION (172.18.0.1)` on `/api/alerts/exit-radar` (`name 'asyncio' is not defined`), `Unhandled Backend 500 Exception(s) Logged`, and `High-Risk Security Threat / Brute-Force Activity Detected (1 critical security events and 0 failed/locked login events)`.
+- **Root Causes Diagnosed & Fixes Applied:**
+  1. **`/api/alerts/exit-radar` `NameError: asyncio`:** Confirmed `172.18.0.1` is Docker Nginx gateway forwarding `/api/alerts/exit-radar` on the already-deployed Phase 0 build before our local Phase 1 `import asyncio` fix in `backend/services/exit_radar_service.py` has been pushed/deployed.
+  2. **False-Positive `SECURITY_THREAT` Escalation (`backend/services/sentinel.py:324`):** `SentinelService._probe_security_logs()` matched `or sev == "CRITICAL"` without excluding `UNHANDLED_EXCEPTION`, double-counting an internal 500 crash as a critical security attack even with `0` failed logins. Guarded `critical_sec_count` with `not is_unhandled_500`.
+  3. **Dormant `_mask_id` Scope Bug (`backend/api/settings.py:865`):** Full-backend AST unbound-name scan uncovered `_mask_id` nested inside `get_fyers_status()` while called in `update_fyers_token()` (`L865` silent `except Exception: pass` prevented `fyers_live_status_cache` warming). Hoisted `_mask_id` to module level.
+- **Verification Results (Post-Final-Edit):**
+  - Full `backend/` AST unbound-name scan & `py_compile`: `0` missing stdlib/module imports; exit `0`.
+  - 5-suite `pytest` (`test_notifications_and_admin_hub.py`, `test_security_fixes_and_alerts_hub.py`, `test_professional_advisory_and_exit_radar.py`, `test_phase1_evals.py`, `test_phase0_evals.py`): **`29 passed, 3 warnings in 97.74s` (`0` failed)**, verifying isolated `UNHANDLED_EXCEPTION` -> `1 API_ENDPOINT` / `0 SECURITY` incident, `/api/alerts/exit-radar` `200`, `masked_fy_id == "FY***56"`, and `22/22` combined evals.
+- **Next Safe Step:**
+  - Push all Phase 1 + hotfix commits via `git push origin main`, pull and rebuild/restart `backend`, `celery_worker`, `celery_beat`, `frontend` on the Oracle Cloud VM, run `alembic upgrade head`, flush transient Redis caches, verify `/api/alerts/exit-radar` and `EVAL-01..EVAL-22`, then click **Acknowledge / Resolve** on the historical pre-deploy incidents in Admin Threats Hub.

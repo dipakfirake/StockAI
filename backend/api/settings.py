@@ -27,6 +27,14 @@ logger = get_logger(__name__)
 
 router = APIRouter()
 
+
+def _mask_id(val: str) -> str:
+    """Mask Fyers app/client ID for safe display in status payloads."""
+    s = str(val or "").strip()
+    if len(s) > 4:
+        return s[:2] + "***" + s[-2:]
+    return s
+
 # Strong references to running background tasks to prevent garbage-collection and allow clean test draining
 _bg_tasks: set[asyncio.Task] = set()
 
@@ -301,12 +309,6 @@ async def get_fyers_status(
     now_ist = now_utc + datetime.timedelta(hours=5, minutes=30)
     checked_at_ist = now_ist.strftime("%I:%M:%S %p IST")
     checked_at_iso = now_utc.isoformat()
-
-    def _mask_id(val: str) -> str:
-        s = str(val or "").strip()
-        if len(s) > 4:
-            return s[:2] + "***" + s[-2:]
-        return s
 
     if not client_id or not access_token:
         MarketDataService.mark_fyers_token_expired("Fyers credentials unconfigured or missing token")

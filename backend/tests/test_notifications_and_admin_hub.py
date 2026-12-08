@@ -279,6 +279,21 @@ async def test_admin_hub_captures_wrong_logs_security_threats_and_blocks_non_adm
         assert sec_res["active_threats"] >= 2
         assert mock_inc.call_count >= 2
 
+    # Verify standalone UNHANDLED_EXCEPTION (severity=CRITICAL) triggers ONLY API_ENDPOINT, NOT SECURITY threat
+    sentinel_service._security_log_watermark = None
+    fake_audit_500 = tmp_path / "security_audit_only500.log"
+    fake_audit_500.write_text(
+        json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "event_type": "UNHANDLED_EXCEPTION", "severity": "CRITICAL", "ip_address": "172.18.0.1"}) + "\n",
+        encoding="utf-8",
+    )
+    with patch("backend.core.audit_logger.AUDIT_LOG_PATH", str(fake_audit_500)), \
+         patch.object(sentinel_service, "_record_incident", new_callable=AsyncMock) as mock_inc_500:
+        sec_res_500 = await sentinel_service._probe_security_logs()
+        assert sec_res_500["threat_level"] == "MEDIUM"
+        assert sec_res_500["active_threats"] == 1
+        assert mock_inc_500.call_count == 1
+        assert mock_inc_500.call_args.kwargs.get("subsystem") == "API_ENDPOINT"
+
     # Test DB persistence, deduplication, mark-seen, resolve, and strict non-admin HTTP 403 isolation
     engine, sync_s, db = _create_test_session()
     try:
