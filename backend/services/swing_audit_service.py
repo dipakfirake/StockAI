@@ -78,7 +78,7 @@ async def _get_swing_algo_settings(db: AsyncSession) -> Dict[str, Any]:
     """Load persisted Coupled Ratchet & capital parameters from SystemSettings (with safe defaults)."""
     defaults: Dict[str, Any] = {
         "enable_coupled_ratchet": True,
-        "enable_t2_pyramiding": True,
+        "enable_t2_pyramiding": False,
         "swing_atr_multiplier": 1.5,
         "swing_capital_per_trade": 100000.0,
     }
@@ -713,7 +713,7 @@ class SwingAuditService:
                 continue
 
             clean_sym = symbol.replace(".NS", "").replace(".BO", "").strip().upper()
-            norm_symbol = f"{clean_sym}.NS"
+            norm_symbol = f"{clean_sym}.BO" if symbol.strip().upper().endswith(".BO") else f"{clean_sym}.NS"
 
             # Check if symbol has already been audited in this cycle
             if clean_sym in existing_clean_symbols:
@@ -1373,13 +1373,14 @@ class SwingAuditService:
                                         ratchet_stage = "T2_RATCHET_ACTIVE"
                                         day_ratchet_event = "T2_RATCHET_ACTIVE"
 
-                                # Stage 3 (when Target 3 configured): At T2 -> lock near T2 & trail toward Target 3!
+                                # Stage 3 (when Target 3 configured): Give T2 runners volatility breathing room before T3
                                 if has_t3 and (high_p >= t2_val or ratchet_stage == "T3_RATCHET_ACTIVE"):
-                                    t2_lock_floor = round(max(t1_val, t2_val * 0.992), 2)
-                                    half_way_t3 = t2_val + 0.35 * (t3_val - t2_val)
+                                    t2_lock_floor = round(max(t1_val, t2_val * 0.975), 2)
+                                    half_way_t3 = t2_val + 0.40 * (t3_val - t2_val)
                                     if high_p >= half_way_t3:
                                         t2_lock_floor = max(t2_lock_floor, round(t2_val, 2))
-                                    t3_new_sl = round(max(current_sl, t2_lock_floor, atr_trail_floor), 2)
+                                    stage3_trail_floor = round(highest_p - (max(atr_mult, 1.8) * atr_val), 2)
+                                    t3_new_sl = round(max(current_sl, t2_lock_floor, stage3_trail_floor), 2)
                                     if t3_new_sl > current_sl:
                                         current_sl = t3_new_sl
                                         just_ratcheted = True
@@ -2930,8 +2931,8 @@ class SwingAuditService:
             # Save workbook to destination path
             audit_dir = get_audit_dir()
             filename = (
-                Path(c_excel_file_path).name 
-                if c_excel_file_path 
+                Path(c_excel_file_path).name
+                if isinstance(c_excel_file_path, str) and c_excel_file_path.strip()
                 else f"Swing_Trade_Audit_{c_from_date}_to_{c_to_date}.xlsx"
             )
             target_path = audit_dir / filename

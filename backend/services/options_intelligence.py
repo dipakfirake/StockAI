@@ -205,6 +205,18 @@ class OptionsIntelligenceService:
                 except Exception as exc:
                     logger.warning("Failed loading options %s model: %s", key, exc)
 
+    @staticmethod
+    def compute_effective_iv(symbol: str, candles: List[dict], vix_level: float = 15.0) -> float:
+        """Compute underlying-specific annualized implied vol baseline from HV20 and India VIX."""
+        is_index = symbol.upper() in ("^NSEI", "^NSEBANK", "^CNXIT", "^FINNIFTY", "^BSESN", "NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX")
+        if is_index or not candles or len(candles) < 20:
+            return float(vix_level)
+        fdf = extract_options_features(candles, vix_level=vix_level)
+        if fdf is None or fdf.empty:
+            return float(vix_level)
+        hv20 = float(fdf.iloc[-1]["hv_20"])
+        return float(max(float(vix_level), min(65.0, hv20 * 1.08)))
+
     def analyze_option_setup(
         self,
         *,
@@ -223,9 +235,9 @@ class OptionsIntelligenceService:
             return None
 
         latest = fdf.iloc[-1]
-        X = pd.DataFrame([latest[OPTIONS_FEATURES].to_dict()], columns=OPTIONS_FEATURES)
+        X = np.asarray([latest[OPTIONS_FEATURES].to_numpy(dtype=np.float32)], dtype=np.float32)
         hv20 = float(latest["hv_20"])
-        is_index = symbol.upper() in ("^NSEI", "^NSEBANK", "^CNXIT", "NIFTY", "BANKNIFTY")
+        is_index = symbol.upper() in ("^NSEI", "^NSEBANK", "^CNXIT", "^FINNIFTY", "^BSESN", "NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX")
         effective_iv = float(vix_level) if is_index else max(float(vix_level), min(65.0, hv20 * 1.08))
 
         if chain_data is None:

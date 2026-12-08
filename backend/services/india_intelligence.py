@@ -60,6 +60,29 @@ class IndiaIntelligenceService:
         - Market breadth (advance/decline)
         - Sector rotation strength
         """
+        cache_key = "market:india_intelligence:v2"
+        try:
+            from backend.core.cache_manager import cache_manager
+            from backend.core.cache import cache_get, cache_set
+            cached = await cache_get(cache_key)
+            if isinstance(cached, dict) and cached.get("regime"):
+                return cached
+            return await cache_manager.single_flight.execute(
+                cache_key, lambda: IndiaIntelligenceService._compute_comprehensive_regime(cache_key)
+            )
+        except Exception:
+            return await IndiaIntelligenceService._compute_comprehensive_regime(cache_key)
+
+    @staticmethod
+    async def _compute_comprehensive_regime(cache_key: str = "market:india_intelligence:v2") -> dict:
+        try:
+            from backend.core.cache import cache_get
+            recheck = await cache_get(cache_key)
+            if isinstance(recheck, dict) and recheck.get("regime"):
+                return recheck
+        except Exception:
+            pass
+
         regime_data = {}
         signals = []
         bullish_count = 0
@@ -126,7 +149,20 @@ class IndiaIntelligenceService:
             dec = sum(1 for q in quotes.values() if q.get("change", 0) < 0)
             ratio = round(adv / (dec if dec > 0 else 1), 2)
             bdir = "bullish" if ratio > 1.2 else "bearish" if ratio < 0.8 else "neutral"
-            breadth = {"advancing": adv, "declining": dec, "advance_decline_ratio": ratio, "pct_above_200ema": 68.0, "breadth_signal": bdir}
+            pct_200 = None
+            try:
+                from backend.api.market import compute_real_pct_above_200ema
+                pct_200 = await compute_real_pct_above_200ema(nifty_sample)
+            except Exception:
+                pct_200 = None
+            breadth = {
+                "advancing": adv,
+                "declining": dec,
+                "advance_decline_ratio": ratio,
+                "pct_above_200ema": pct_200 if pct_200 is not None else round((adv / max(1, len(quotes))) * 100.0, 1),
+                "pct_above_200ema_estimated": pct_200 is None,
+                "breadth_signal": bdir,
+            }
             regime_data["market_breadth"] = breadth
             if bdir == "bullish":
                 bullish_count += 1
@@ -189,7 +225,7 @@ class IndiaIntelligenceService:
         else:
             regime, confidence = "SIDEWAYS", 0.50
 
-        return {
+        payload = {
             "regime": regime,
             "confidence": round(confidence, 2),
             "bullish_signals": bullish_count,
@@ -199,6 +235,13 @@ class IndiaIntelligenceService:
             "is_market_open": nse_scraper.is_market_open(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        try:
+            from backend.core.cache import cache_set
+            ttl = 60 if nse_scraper.is_market_open() else 300
+            await cache_set(cache_key, payload, ttl=ttl)
+        except Exception:
+            pass
+        return payload
 
     @staticmethod
     def get_today_events() -> list[dict]:

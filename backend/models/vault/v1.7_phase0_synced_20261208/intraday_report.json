@@ -1,0 +1,23 @@
+{
+  "splits": "Train<=2026-10-23 | Val=2026-10-26..2026-11-06 | BlindOOS>=2026-11-11",
+  "regimes": {
+    "trend": {
+      "artifact": "lgb_intraday_trend.txt",
+      "train_samples": 8683,
+      "val_samples": 2727,
+      "oos_samples": 4020,
+      "trees": 65,
+      "oos_auc": 0.5355,
+      "oos_brier": 0.2502
+    },
+    "reversion": {
+      "artifact": "lgb_intraday_reversion.txt",
+      "train_samples": 2325,
+      "val_samples": 633,
+      "oos_samples": 1006,
+      "trees": 65,
+      "oos_auc": 0.5374,
+      "oos_brier": 0.252
+    }
+  }
+}

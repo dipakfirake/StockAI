@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import { toast } from '../components/Toast'
 import ZerodhaOrderModal from '../components/ZerodhaOrderModal'
-import { extractConciseVetoAdvice, formatAdvisoryLabels } from '../utils/screenerDisplay'
+import { extractConciseVetoAdvice, formatAdvisoryLabels, selectDefaultScreenerTab } from '../utils/screenerDisplay'
 
 interface TargetLevel {
   level: string
@@ -151,6 +151,7 @@ export default function SwingScreenerPage() {
   const [scanProgress, setScanProgress] = useState<number | null>(null)
   const [scanMeta, setScanMeta] = useState<{ stage?: string; completed?: number; total?: number; elapsedSec?: number }>({})
   const scanGenerationRef = useRef(0)
+  const userSelectedTabRef = useRef(false)
   const [syncingAudit, setSyncingAudit] = useState(false)
   const [tradingSymbol, setTradingSymbol] = useState<string | null>(null)
   const [showArchiveModal, setShowArchiveModal] = useState(false)
@@ -268,27 +269,29 @@ export default function SwingScreenerPage() {
     }
   }
 
-  const applyScreenerResult = (payload: ScreenerResponse) => {
+  const handleSelectTab = (tab: 'BUY' | 'SELL' | 'HOLD' | 'ALL') => {
+    userSelectedTabRef.current = true
+    setActiveTab(tab)
+  }
+
+  const applyScreenerResult = (payload: ScreenerResponse, preserveUserTab = false) => {
     setData(payload)
-    // Auto-select BUY whenever a scan produces BUY setups so users are never stuck on a prior empty-BUY HOLD tab
-    const buyLen = payload?.buy_stocks?.length ?? 0
-    const sellLen = payload?.sell_stocks?.length ?? 0
-    const holdLen = payload?.hold_stocks?.length ?? 0
+    // Auto-select BUY > SELL > HOLD > ALL whenever a fresh scan runs unless the user explicitly clicked a tab during polling
     const allLen = payload?.all_results?.length ?? 0
-    if (allLen > 0) {
-      setActiveTab(() => {
-        if (buyLen > 0) return 'BUY'
-        if (sellLen > 0 && holdLen === 0) return 'SELL'
-        if (holdLen > 0) return 'HOLD'
-        return 'ALL'
-      })
+    if (allLen > 0 && !(preserveUserTab && userSelectedTabRef.current)) {
+      setActiveTab(selectDefaultScreenerTab(payload))
     }
   }
 
   const fetchScreener = async (forceRefresh = false) => {
     const gen = ++scanGenerationRef.current
-    if (forceRefresh) setRefreshing(true)
-    else setLoading(true)
+    if (forceRefresh) {
+      userSelectedTabRef.current = false
+      setRefreshing(true)
+    } else {
+      userSelectedTabRef.current = false
+      setLoading(true)
+    }
     setScanProgress(null)
     setScanMeta({})
     const scanStartedAt = Date.now()
@@ -308,7 +311,7 @@ export default function SwingScreenerPage() {
 
       // Immediately show LKG snapshot while background scan progresses if available
       if (initialJob?.cached_data) {
-        applyScreenerResult(initialJob.cached_data)
+        applyScreenerResult(initialJob.cached_data, false)
         setLoading(false)
       }
       const initPct = typeof initialJob?.progress === 'number' ? initialJob.progress : 5
@@ -372,7 +375,7 @@ export default function SwingScreenerPage() {
         })
 
         if (job?.status === 'completed' && job?.result) {
-          applyScreenerResult(job.result)
+          applyScreenerResult(job.result, true)
           setScanProgress(null)
           setScanMeta({})
           if (forceRefresh) toast.success('Market scan updated successfully')
@@ -828,7 +831,7 @@ export default function SwingScreenerPage() {
               cursor: 'pointer',
               background: activeTab === 'BUY' ? 'var(--color-bullish-dim)' : undefined
             }}
-            onClick={() => setActiveTab('BUY')}
+            onClick={() => handleSelectTab('BUY')}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--color-bullish)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -852,7 +855,7 @@ export default function SwingScreenerPage() {
               cursor: 'pointer',
               background: activeTab === 'SELL' ? 'var(--color-bearish-dim)' : undefined
             }}
-            onClick={() => setActiveTab('SELL')}
+            onClick={() => handleSelectTab('SELL')}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--color-bearish)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -876,7 +879,7 @@ export default function SwingScreenerPage() {
               cursor: 'pointer',
               background: activeTab === 'HOLD' ? 'var(--color-neutral-dim)' : undefined
             }}
-            onClick={() => setActiveTab('HOLD')}
+            onClick={() => handleSelectTab('HOLD')}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--color-neutral)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -922,28 +925,28 @@ export default function SwingScreenerPage() {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <div className="mobile-scroll-tabs" style={{ display: 'flex', gap: 6, maxWidth: '100%' }}>
             <button
-              onClick={() => setActiveTab('BUY')}
+              onClick={() => handleSelectTab('BUY')}
               className={`btn ${activeTab === 'BUY' ? 'btn-primary' : 'btn-ghost'} no-shrink`}
               style={{ fontSize: 12.5, padding: '6px 12px', whiteSpace: 'nowrap' }}
             >
               <TrendingUp size={14} /> BUY ({data?.summary?.buy_count ?? 0})
             </button>
             <button
-              onClick={() => setActiveTab('SELL')}
+              onClick={() => handleSelectTab('SELL')}
               className={`btn ${activeTab === 'SELL' ? 'btn-primary' : 'btn-ghost'} no-shrink`}
               style={{ fontSize: 12.5, padding: '6px 12px', whiteSpace: 'nowrap' }}
             >
               <TrendingDown size={14} /> SELL ({data?.summary?.sell_count ?? 0})
             </button>
             <button
-              onClick={() => setActiveTab('HOLD')}
+              onClick={() => handleSelectTab('HOLD')}
               className={`btn ${activeTab === 'HOLD' ? 'btn-primary' : 'btn-ghost'} no-shrink`}
               style={{ fontSize: 12.5, padding: '6px 12px', whiteSpace: 'nowrap' }}
             >
               <Minus size={14} /> HOLD ({data?.summary?.hold_count ?? 0})
             </button>
             <button
-              onClick={() => setActiveTab('ALL')}
+              onClick={() => handleSelectTab('ALL')}
               className={`btn ${activeTab === 'ALL' ? 'btn-primary' : 'btn-ghost'} no-shrink`}
               style={{ fontSize: 12.5, padding: '6px 12px', whiteSpace: 'nowrap' }}
             >

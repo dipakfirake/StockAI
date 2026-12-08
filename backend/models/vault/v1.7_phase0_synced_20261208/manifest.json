@@ -1,0 +1,110 @@
+{
+  "created_at": "2026-12-08T02:49:48.358679+00:00",
+  "created_by": "phase0_recalibrator",
+  "description": "Phase 0: Meta-stacker & Queue B resynchronized cleanly across all 4 active 90-tree LightGBMs without slope fabrication.",
+  "file_count": 25,
+  "files": {
+    "dl_training_report.json": {
+      "bytes": 491,
+      "sha256": "bb54f3a3e12a918d94af64f67765d56c0cedebeff9871729f7c3c290dfffe587"
+    },
+    "ensemble_oos_report.json": {
+      "bytes": 2578,
+      "sha256": "072cfa752e45f3309f2a1bdf639d6715b53ce574312aee0e05e53cb9888f146a"
+    },
+    "futures_report.json": {
+      "bytes": 596,
+      "sha256": "83a79e7b5136f4948a6880cb47c87f4a90093e911e0471b6358fbf168fb8d1ab"
+    },
+    "hgb_prebuy_fill.pkl": {
+      "bytes": 689195,
+      "sha256": "eec693b11e742387989b028616013bd928574548b2295c4f45be0861074c0e6c"
+    },
+    "hgb_t2_given_entry.pkl": {
+      "bytes": 197761,
+      "sha256": "bedd0aee17ce81f93ef12ff6b4cc79be54e6adddb929c35a5087762ff17ed3cd"
+    },
+    "intraday_report.json": {
+      "bytes": 572,
+      "sha256": "446e96771b1dbe1a30dd3ddd68739dbd5c7b4a26acc59b25b0db7f8bfbc10a84"
+    },
+    "lgb_futures_index.txt": {
+      "bytes": 98860,
+      "sha256": "3466b3edc5b997b0121ee4210bce9abb68af4a49714a0ba4e456ee2c3a8304df"
+    },
+    "lgb_futures_stock.txt": {
+      "bytes": 118535,
+      "sha256": "b7d629056d9bf91610a780725ca727be66d51ab10829d9d53ae34273a11a20db"
+    },
+    "lgb_intraday_reversion.txt": {
+      "bytes": 76602,
+      "sha256": "f5038afed71acf447a44c64caeb063b695d9cabb8a2dd44b6273487c01558dfd"
+    },
+    "lgb_intraday_trend.txt": {
+      "bytes": 92630,
+      "sha256": "489f4215379057491911f5092c4920fb0cdb95b0711bbc2f122fc863fa488594"
+    },
+    "lgb_model.txt": {
+      "bytes": 6562,
+      "sha256": "3fece1f8b1dee015766b6972d4775d21f300a50c833d4a0023c1a81b008fca90"
+    },
+    "lgb_model_largecap.txt": {
+      "bytes": 151779,
+      "sha256": "3e6a1729b42eb0787e418249a3dfd541efde555d2ffeac55d8f3331dd8cae438"
+    },
+    "lgb_model_microcap.txt": {
+      "bytes": 140978,
+      "sha256": "790e775805e30c1a61f137d699ee065775ac64dfd0015c1bdd07caa5dd6e6049"
+    },
+    "lgb_model_midcap.txt": {
+      "bytes": 140676,
+      "sha256": "9cd21e3a5203597fd9f12f357d50aae947d768393f0a31756287be80f006a712"
+    },
+    "lgb_model_smallcap.txt": {
+      "bytes": 143592,
+      "sha256": "2700676fef93185f08e162e053d6f7edf2ad8b66cb092243f42ed64ee65f640d"
+    },
+    "lgb_options_ce.txt": {
+      "bytes": 123114,
+      "sha256": "453eb4873b142fb99bd5e40454981a093a38a059c611cb25748dc3bdf007117a"
+    },
+    "lgb_options_pe.txt": {
+      "bytes": 122838,
+      "sha256": "1291111d2a34933d4bfb88a2a5ea159d43525d3999fbdf47a8d1c311f7743755"
+    },
+    "lgb_options_vol.txt": {
+      "bytes": 126473,
+      "sha256": "c285f98cff41b25bcf497fdf8f3faad4888e29d3adde7733769a3c5eb12a06e9"
+    },
+    "lstm_model.pt": {
+      "bytes": 5378677,
+      "sha256": "682eec0df66248666e31231b1873e70ccba6ea1eb3a68d33d702f77f55e75284"
+    },
+    "meta_calibrator.pkl": {
+      "bytes": 1982,
+      "sha256": "b6ecac0bd3fa0bb351b66ae8b8d138b981cdc91b7a812308dca8ec751ec9a9e2"
+    },
+    "ml_report.json": {
+      "bytes": 902,
+      "sha256": "214be21c988cb1ee1831737de4420853464d630efd5c6f9eabdcdf3c19508fd1"
+    },
+    "multi_cap_report.json": {
+      "bytes": 1106,
+      "sha256": "b3be52f5032fb443d05d91e9adf650fb5887d1c21384ecc0b7cc841118541910"
+    },
+    "options_report.json": {
+      "bytes": 811,
+      "sha256": "7d562e403bcdff4789c747e44be50c0bc31ee8b1abdbe9d0b6a9f44985c370a8"
+    },
+    "queue_b_params.json": {
+      "bytes": 446,
+      "sha256": "1e2c6037797c71fe57314c7277571442a13791483b956ce478cb10a8cab7a984"
+    },
+    "transformer_model.pt": {
+      "bytes": 860803,
+      "sha256": "ffda24305fe2766fcdcbc4ad584fcaf5ea492c934c3e4439ddbc41d59b17405f"
+    }
+  },
+  "tag": "v1.7_phase0_synced_20261208",
+  "total_bytes": 8478559
+}

@@ -509,10 +509,11 @@ class SystemValidatorService:
         """SYS-005: Machine Learning Scoring & Pipeline Health."""
         t0 = time.perf_counter()
         try:
-            from backend.services.ml.feature_engineering import N_FEATURES
+            from backend.services.ml.feature_engineering import N_FEATURES, FEATURE_NAMES
 
             duration = (time.perf_counter() - t0) * 1000
-            if N_FEATURES == 36:
+            expected_dim = len(FEATURE_NAMES)
+            if N_FEATURES == expected_dim and N_FEATURES >= 48:
                 return TestResult(
                     test_id="SYS-005",
                     name="Machine Learning Scoring & Pipeline Health",
@@ -520,7 +521,7 @@ class SystemValidatorService:
                     status="PASSED",
                     duration_ms=duration,
                     details=f"Universal scale-invariant feature engine calibrated at {N_FEATURES} normalized features.",
-                    telemetry={"feature_count": N_FEATURES, "model_architecture": "Scale-Invariant BiLSTM/Transformer"},
+                    telemetry={"feature_count": N_FEATURES, "model_architecture": "Scale-Invariant LightGBM + BiLSTM + Transformer"},
                 )
             else:
                 return TestResult(
@@ -529,7 +530,7 @@ class SystemValidatorService:
                     category="QUANT",
                     status="WARNING",
                     duration_ms=duration,
-                    details=f"Feature dimension count ({N_FEATURES}) does not match expected 36-feature tensor.",
+                    details=f"Feature dimension count ({N_FEATURES}) does not match expected {expected_dim}-feature tensor.",
                     recommendation="Check backend/services/ml/feature_engineering.py constants.",
                 )
         except Exception as e:

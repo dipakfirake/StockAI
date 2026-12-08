@@ -7,12 +7,12 @@
   "round_trip_cost_pct": 0.2,
   "sector_multipliers": {},
   "validation_metrics": {
-    "trades": 2608,
-    "win_rate_pct": 59.36,
-    "profit_factor": 1.957,
-    "expectancy_pct": 1.467,
-    "total_return_pct": 4286.5,
-    "max_drawdown_pct": 7.68,
-    "whipsaw_losses": 612
+    "trades": 4669,
+    "win_rate_pct": 51.98,
+    "profit_factor": 1.295,
+    "expectancy_pct": 0.513,
+    "total_return_pct": 933.29,
+    "max_drawdown_pct": 17.89,
+    "whipsaw_losses": 1540
   }
 }

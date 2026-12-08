@@ -56,3 +56,17 @@ export function formatAdvisoryLabels(adv?: AdvisoryPanelLike | null): FormattedA
 
   return { ca, cfa, risk, security };
 }
+
+export function selectDefaultScreenerTab(payload?: {
+  buy_stocks?: unknown[];
+  sell_stocks?: unknown[];
+  hold_stocks?: unknown[];
+} | null): 'BUY' | 'SELL' | 'HOLD' | 'ALL' {
+  const buyLen = payload?.buy_stocks?.length ?? 0;
+  const sellLen = payload?.sell_stocks?.length ?? 0;
+  const holdLen = payload?.hold_stocks?.length ?? 0;
+  if (buyLen > 0) return 'BUY';
+  if (sellLen > 0) return 'SELL';
+  if (holdLen > 0) return 'HOLD';
+  return 'ALL';
+}

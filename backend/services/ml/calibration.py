@@ -85,13 +85,18 @@ class ProbabilityCalibrator:
                 logits = np.log(p_arr / (1.0 - p_arr)).reshape(-1, 1)
                 lr = LogisticRegression(C=1.0, max_iter=300)
                 lr.fit(logits, y_arr)
-                # Preserve positive rank monotonicity even under noisy validation sub-periods
-                if float(lr.coef_[0][0]) < 0.25:
-                    slope = 0.45
-                    base_rate = float(np.clip(np.mean(y_arr), 0.05, 0.95))
-                    target_logit = float(np.log(base_rate / (1.0 - base_rate)))
-                    lr.coef_[0][0] = slope
-                    lr.intercept_[0] = target_logit - slope * float(np.mean(logits))
+                fitted_slope = float(lr.coef_[0][0])
+                # Never fabricate positive correlation on zero/inverted heads: drop head instead of faking edge.
+                if fitted_slope <= 0.0:
+                    logger.warning(
+                        "Calibrator rejected non-positive slope (%.4f) for head=%s; leaving uncalibrated.",
+                        fitted_slope,
+                        head_name,
+                    )
+                    self.head_calibrators.pop(head_name, None)
+                    if head_name == "binary":
+                        self.is_fitted = bool(self.head_calibrators or self.meta_stacker is not None)
+                    return
                 self.head_calibrators[head_name] = lr
                 if head_name == "binary":
                     self.calibrator = lr

@@ -130,11 +130,23 @@ class SignalEngine:
 
         # --- 6. SuperTrend Directional Confluence ---
         st_dir = None
+        raw_dir = None
         if isinstance(supertrend_raw, dict):
-            st_dir = supertrend_raw.get("direction") or supertrend_raw.get("Direction")
-        elif supertrend_raw is not None:
+            raw_dir = supertrend_raw.get("direction") if "direction" in supertrend_raw else supertrend_raw.get("Direction")
+        else:
+            raw_dir = supertrend_raw
+
+        if isinstance(raw_dir, str):
+            norm_st = raw_dir.strip().lower()
+            if norm_st in ("up", "bullish", "1", "+1"):
+                st_dir = 1
+            elif norm_st in ("down", "bearish", "-1"):
+                st_dir = -1
+        elif raw_dir is not None:
             try:
-                st_dir = int(supertrend_raw)
+                val = int(raw_dir)
+                if val in (1, -1):
+                    st_dir = val
             except (ValueError, TypeError):
                 st_dir = None
 

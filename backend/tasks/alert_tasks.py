@@ -166,6 +166,22 @@ async def _evaluate_alerts_async():
             except Exception as e:
                 logger.debug(f"Failed to prefetch bulk quotes in evaluate_all_alerts: {e}")
 
+        # Pre-fetch daily candles once for non-price indicator alerts to avoid serial loops
+        ind_candles_map: dict[str, list[dict]] = {}
+        ind_symbols = list({
+            a.symbol for a in alerts
+            if getattr(a, "is_active", False) and a.condition_type not in PRICE_CONDITIONS and a.symbol
+        })
+        if ind_symbols:
+            try:
+                from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                ind_candles_map = await asyncio.wait_for(
+                    bhavcopy_service.prefetch_local_daily_candles(ind_symbols, min_bars=60, max_stale_days=7),
+                    timeout=2.0,
+                ) or {}
+            except Exception:
+                ind_candles_map = {}
+
         for alert in alerts:
             if not alert.is_active:
                 continue
@@ -306,7 +322,11 @@ async def _evaluate_alerts_async():
 
                 # 2. Indicator based conditions requiring candles
                 else:
-                    candles = await market_data_service.fetch_candles(alert.symbol, "1d", limit=100)
+                    candles = ind_candles_map.get(alert.symbol)
+                    if not candles or len(candles) < 50:
+                        candles = await market_data_service.fetch_candles(alert.symbol, "1d", limit=100)
+                        if candles:
+                            ind_candles_map[alert.symbol] = candles
                     if len(candles) >= 50:
                         indicators = indicator_service.compute_all(candles)
                         

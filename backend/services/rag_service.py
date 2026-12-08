@@ -55,6 +55,9 @@ COMMON_TICKER_MAP = {
     "state bank": "SBIN.NS",
     "tata motors": "TATAMOTORS.NS",
     "tatamotors": "TATAMOTORS.NS",
+    "tmpv": "TMPV.NS",
+    "tmcv": "TMCV.NS",
+    "ltm": "LTM.NS",
     "tata steel": "TATASTEEL.NS",
     "tatasteel": "TATASTEEL.NS",
     "maruti": "MARUTI.NS",
@@ -364,7 +367,7 @@ class FinancialRAGService:
             "SELL", "HOLD", "TELL", "ABOUT", "TRADE", "PLAN", "FORECAST", "PREDICTION", "CMP",
             "SUPPORT", "RESISTANCE", "PLEASE", "NOW", "TOMORROW", "THIS", "WEEK", "OR", "NEED",
             "TO", "DROP", "IDEA", "IN", "CURRENT", "SITUATION", "BEST", "WOULD", "COULD", "WILL",
-            "SHALL", "CALL", "PUT", "OPTION", "FALLING", "RISING", "CHART", "REPORT", "NOT"
+            "SHALL", "FALLING", "RISING", "CHART", "REPORT", "NOT"
         }
 
         # 3A. Priority #1: Explicit '@' Mention in Query (e.g., @PCJEWELLER, @TCS, @RELIANCE)

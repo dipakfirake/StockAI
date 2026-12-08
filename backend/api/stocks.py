@@ -428,8 +428,8 @@ async def get_candles(
     """Get OHLCV candlestick data with indicator series. Guarantees minimum 2-year 1D data."""
     safe_symbol = sanitize_symbol(symbol)
     safe_tf = validate_timeframe(timeframe)
-    # Ensure minimum 2-year historical data (~500-750 trading bars) for daily/weekly/monthly view
-    effective_limit = 750 if (safe_tf in ("1d", "1w", "1mo") and limit <= 300) else limit
+    # Promote standard 1Y requests (250/300) cleanly to 500 bars (~2Y within 2 chunks) without expanding short windows
+    effective_limit = 500 if (safe_tf in ("1d", "1w", "1mo") and limit in (250, 300)) else limit
 
     cache_key = f"candles_series:{safe_symbol}:{safe_tf}:{effective_limit}"
     use_cache = not anchor_date and not start_date and not end_date
@@ -512,12 +512,15 @@ async def get_ai_score(
         raise HTTPException(status_code=422, detail="Insufficient data to compute AI score")
     if not isinstance(quote, Exception) and quote:
         candles = market_data_service.synchronize_candle_tip(candles, quote)
-    indicators = indicator_service.compute_all(candles)
     fundamentals = info if not isinstance(info, Exception) else {}
-    score = ai_engine_service.score(
-        indicators, safe_symbol, candles=candles, trading_mode=mode, segment=segment, fundamentals=fundamentals
-    )
-    return score
+
+    def _run_ai_score():
+        indicators = indicator_service.compute_all(candles)
+        return ai_engine_service.score(
+            indicators, safe_symbol, candles=candles, trading_mode=mode, segment=segment, fundamentals=fundamentals
+        )
+
+    return await run_in_ml_executor(_run_ai_score)
 
 
 @router.get("/{symbol}/info")
@@ -546,17 +549,16 @@ async def get_patterns(
     candles = await market_data_service.fetch_candles(safe_symbol, safe_tf, limit=limit)
     if len(candles) < 10:
         return {"symbol": safe_symbol, "patterns": []}
-        
-    df = candles_to_df(candles)
-    patterns_series = detect_candlestick_patterns(df)
-    
-    result = []
-    for ts, pattern in patterns_series.dropna().items():
-        result.append({
-            "timestamp": ts.isoformat(),
-            "pattern": pattern
-        })
-        
+
+    def _compute_pats():
+        df = candles_to_df(candles)
+        patterns_series = detect_candlestick_patterns(df)
+        out = []
+        for ts, pattern in patterns_series.dropna().items():
+            out.append({"timestamp": ts.isoformat(), "pattern": pattern})
+        return out
+
+    result = await run_in_ml_executor(_compute_pats)
     return {"symbol": safe_symbol, "timeframe": safe_tf, "patterns": result}
 
 
@@ -564,23 +566,31 @@ async def get_patterns(
 async def get_volume_profile(
     symbol: str,
     timeframe: str = Query("1d"),
-    limit: int = Query(250),
-    num_bins: int = Query(50),
+    limit: int = Query(250, ge=20, le=1000),
+    num_bins: int = Query(50, ge=10, le=200),
     current_user=Depends(get_current_user),
 ):
-    """Compute volume profile (POC, VAH, VAL) for a symbol."""
+    """Compute volume profile (POC, VAH, VAL) for a symbol cleanly off the asyncio loop with Redis cache."""
     from backend.services.volume_profile import calculate_volume_profile
     from backend.services.indicators import candles_to_df
 
     safe_symbol = sanitize_symbol(symbol)
     safe_tf = validate_timeframe(timeframe)
+    vp_key = f"stocks:vp:v1:{safe_symbol}:{safe_tf}:{limit}:{num_bins}"
+    cached = await cache_get(vp_key)
+    if isinstance(cached, dict) and cached.get("symbol"):
+        return cached
+
     candles = await market_data_service.fetch_candles(safe_symbol, safe_tf, limit=limit)
     if len(candles) < 10:
         raise HTTPException(status_code=422, detail="Insufficient data for volume profile")
 
-    df = candles_to_df(candles)
-    profile = calculate_volume_profile(df, num_bins=num_bins)
-    return {"symbol": safe_symbol, "timeframe": safe_tf, **profile}
+    profile = await run_in_ml_executor(
+        lambda: calculate_volume_profile(candles_to_df(candles), num_bins=num_bins)
+    )
+    payload = {"symbol": safe_symbol, "timeframe": safe_tf, **profile}
+    await cache_set(vp_key, payload, ttl=60)
+    return payload
 
 
 @router.get("/{symbol}/depth")

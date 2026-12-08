@@ -259,6 +259,7 @@ async def scan_intraday_category(
     15m bars (<= 12 symbols) respecting Fyers/Yahoo free-tier rate limits cleanly.
     """
     from backend.services.ml.intraday_engine import INTRADAY_ELIGIBLE_UNIVERSE, intraday_engine
+    from backend.core.executors import run_in_ml_executor
 
     capped = max(1, min(int(limit or 12), 12))
     universe = INTRADAY_ELIGIBLE_UNIVERSE[:35]
@@ -277,7 +278,7 @@ async def scan_intraday_category(
         async with sem:
             try:
                 bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "15m", limit=70), timeout=12.0)
-                return intraday_engine.analyze_intraday_symbol(sym, bars or [])
+                return await run_in_ml_executor(intraday_engine.analyze_intraday_symbol, sym, bars or [])
             except Exception:
                 return None
 
@@ -331,10 +332,11 @@ async def scan_futures_category(
         STOCK_FUTURES_UNIVERSE,
         futures_engine,
     )
+    from backend.core.executors import run_in_ml_executor
 
     capped = max(1, min(int(limit or 12), 14))
     universe = INDEX_FUTURES_UNIVERSE[:2] + STOCK_FUTURES_UNIVERSE[:24]
-    quotes = await market_data_service.fetch_quotes_bulk(universe)
+    quotes = await market_data_service.fetch_quotes_bulk(list(dict.fromkeys([*universe, "^INDIAVIX"])))
     vix_q = quotes.get("^INDIAVIX") if isinstance(quotes, dict) else None
     vix_val = float((vix_q or {}).get("price") or 15.0)
     dte = _days_to_monthly_expiry()
@@ -364,12 +366,14 @@ async def scan_futures_category(
                 if not bars:
                     bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "1d", limit=90), timeout=12.0)
                 q = quotes.get(sym) or {}
-                return futures_engine.analyze_futures_contract(
-                    symbol=sym,
-                    candles=bars or [],
-                    spot_price=float(q.get("price") or 0.0) or None,
-                    days_to_expiry=dte,
-                    vix_level=vix_val,
+                return await run_in_ml_executor(
+                    lambda: futures_engine.analyze_futures_contract(
+                        symbol=sym,
+                        candles=bars or [],
+                        spot_price=float(q.get("price") or 0.0) or None,
+                        days_to_expiry=dte,
+                        vix_level=vix_val,
+                    )
                 )
             except Exception:
                 return None
@@ -397,10 +401,11 @@ async def scan_options_category(
     Runs 1 batched quote fetch across ~F&O universe, then bounded daily volatility + Black-Scholes PoP analysis.
     """
     from backend.services.options_intelligence import OPTION_ELIGIBLE_UNIVERSE, options_intelligence
+    from backend.core.executors import run_in_ml_executor
 
     capped = max(1, min(int(limit or 10), 12))
     universe = OPTION_ELIGIBLE_UNIVERSE[:26]
-    quotes = await market_data_service.fetch_quotes_bulk(universe)
+    quotes = await market_data_service.fetch_quotes_bulk(list(dict.fromkeys([*universe, "^INDIAVIX"])))
     vix_q = quotes.get("^INDIAVIX") if isinstance(quotes, dict) else None
     vix_val = float((vix_q or {}).get("price") or 14.5)
 
@@ -432,11 +437,13 @@ async def scan_options_category(
                 spot = float(q.get("price") or (bars[-1].get("close") if bars else 0.0) or 0.0)
                 if spot <= 0:
                     return None
-                return options_intelligence.analyze_option_setup(
-                    symbol=sym,
-                    spot_price=spot,
-                    candles=bars or [],
-                    vix_level=vix_val,
+                return await run_in_ml_executor(
+                    lambda: options_intelligence.analyze_option_setup(
+                        symbol=sym,
+                        spot_price=spot,
+                        candles=bars or [],
+                        vix_level=vix_val,
+                    )
                 )
             except Exception:
                 return None

@@ -140,11 +140,13 @@ class OptionsChainGenerator:
         else: return 50
 
     LOT_SIZES = {
-        "^NSEI": 50, "NIFTY": 50, "NIFTY50": 50, "NIFTY.NS": 50,
-        "^NSEBANK": 15, "BANKNIFTY": 15, "NIFTYBANK": 15, "BANKNIFTY.NS": 15,
-        "^FINNIFTY": 40, "FINNIFTY": 40, "FINNIFTY.NS": 40,
+        "^NSEI": 75, "NIFTY": 75, "NIFTY50": 75, "NIFTY.NS": 75,
+        "^NSEBANK": 30, "BANKNIFTY": 30, "NIFTYBANK": 30, "BANKNIFTY.NS": 30,
+        "^FINNIFTY": 65, "FINNIFTY": 65, "FINNIFTY.NS": 65,
+        "^CNXMIDCAP": 120, "MIDCPNIFTY": 120, "^NSEMDCP50": 120,
+        "^BSESN": 20, "SENSEX": 20,
         "^CNXIT": 25, "NIFTYIT": 25, "NIFTYIT.NS": 25,
-        "RELIANCE": 250, "RELIANCE.NS": 250,
+        "RELIANCE": 500, "RELIANCE.NS": 500,
         "TCS": 175, "TCS.NS": 175,
         "HDFCBANK": 550, "HDFCBANK.NS": 550,
         "ICICIBANK": 700, "ICICIBANK.NS": 700,
@@ -152,7 +154,9 @@ class OptionsChainGenerator:
         "SBIN": 750, "SBIN.NS": 750,
         "BHARTIARTL": 475, "BHARTIARTL.NS": 475,
         "ITC": 1600, "ITC.NS": 1600,
-        "TATAMOTORS": 700, "TATAMOTORS.NS": 700, "TMPV": 700, "TMPV.NS": 700, "TMCV": 700, "TMCV.NS": 700,
+        "MARUTI": 50, "MARUTI.NS": 50,
+        "BAJFINANCE": 125, "BAJFINANCE.NS": 125,
+        "TMPV": 700, "TMPV.NS": 700, "TMCV": 700, "TMCV.NS": 700,
     }
 
     @staticmethod
@@ -196,9 +200,12 @@ class OptionsChainGenerator:
             days_ahead += 7
         
         expiry_date = now + timedelta(days=days_ahead)
-        T = max(0.01, days_ahead / 365.0)  # Time to expiry in years
+        T = max(1.0 / 365.0, days_ahead / 365.0)  # Realistic DTE down to 1 day without artificial 3.65d clamp
         
         chain = []
+        import hashlib
+        sym_clean = str(symbol or "").upper().strip()
+        spot_bucket = int(round(spot_price / max(step * 0.5, 1.0)))
         for K in strikes:
             # Introduce IV skew (OTM puts have higher IV, OTM calls slightly lower)
             moneyness = K / spot_price
@@ -209,12 +216,15 @@ class OptionsChainGenerator:
             call_data = BlackScholesEngine.calculate_greeks(spot_price, K, T, r, sigma_call, is_call=True)
             put_data = BlackScholesEngine.calculate_greeks(spot_price, K, T, r, sigma_put, is_call=False)
             
-            # Synthetic OI based on proximity to ATM and round numbers
+            # Deterministic synthetic OI model based on proximity to ATM and strike rounding
             base_oi = 1000000 if K == atm_strike else 500000 / (abs(K - atm_strike) / step + 1)
             if K % (step * 2) == 0: base_oi *= 1.5 # Round number bias
-            
-            call_oi = int(base_oi * np.random.uniform(0.8, 1.2) * (1.2 if K >= spot_price else 0.4))
-            put_oi = int(base_oi * np.random.uniform(0.8, 1.2) * (1.2 if K <= spot_price else 0.4))
+            ce_h = int(hashlib.md5(f"CE:{sym_clean}:{K}:{spot_bucket}".encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+            pe_h = int(hashlib.md5(f"PE:{sym_clean}:{K}:{spot_bucket}".encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+            ce_mult = 0.8 + (0.4 * ce_h)
+            pe_mult = 0.8 + (0.4 * pe_h)
+            call_oi = int(base_oi * ce_mult * (1.2 if K >= spot_price else 0.4))
+            put_oi = int(base_oi * pe_mult * (1.2 if K <= spot_price else 0.4))
             
             chain.append({
                 "strike": K,
@@ -270,6 +280,8 @@ class OptionsChainGenerator:
             "pcr": pcr,
             "max_pain": max_pain_strike,
             "lot_size": lot_size,
+            "is_simulated_chain": True,
+            "chain_source": "Black-Scholes Modeled Chain",
             "chain": chain
         }
 

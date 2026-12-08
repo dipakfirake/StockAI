@@ -102,6 +102,70 @@ async def compute_canonical_market_regime() -> dict:
             }
 
 
+_NIFTY25_FALLBACK_MCAP = {
+    "RELIANCE.NS": 19_500_000_000_000, "TCS.NS": 14_800_000_000_000, "HDFCBANK.NS": 13_200_000_000_000,
+    "ICICIBANK.NS": 9_100_000_000_000, "BHARTIARTL.NS": 9_300_000_000_000, "SBIN.NS": 7_400_000_000_000,
+    "INFY.NS": 7_800_000_000_000, "LT.NS": 5_000_000_000_000, "HINDUNILVR.NS": 5_600_000_000_000,
+    "ITC.NS": 5_900_000_000_000, "BAJFINANCE.NS": 4_500_000_000_000, "MARUTI.NS": 3_900_000_000_000,
+    "HCLTECH.NS": 4_900_000_000_000, "KOTAKBANK.NS": 3_600_000_000_000, "SUNPHARMA.NS": 4_400_000_000_000,
+    "M&M.NS": 3_700_000_000_000, "AXISBANK.NS": 3_600_000_000_000, "ULTRACEMCO.NS": 3_300_000_000_000,
+    "NTPC.NS": 3_600_000_000_000, "TITAN.NS": 3_100_000_000_000, "TMPV.NS": 3_000_000_000_000,
+    "BAJAJFINSV.NS": 2_800_000_000_000, "TATASTEEL.NS": 2_000_000_000_000, "POWERGRID.NS": 2_900_000_000_000,
+    "ASIANPAINT.NS": 2_400_000_000_000,
+}
+
+
+def _normalize_fno_underlying(symbol: str) -> str:
+    safe_symbol = sanitize_symbol(symbol)
+    idx_map = {
+        "NIFTY": "^NSEI", "NIFTY50": "^NSEI", "NIFTY.NS": "^NSEI", "^NSEI": "^NSEI",
+        "BANKNIFTY": "^NSEBANK", "NIFTYBANK": "^NSEBANK", "NSEBANK": "^NSEBANK", "^NSEBANK": "^NSEBANK",
+        "FINNIFTY": "^CNXFIN", "NIFTYFINSERVICE": "^CNXFIN", "^CNXFIN": "^CNXFIN",
+        "MIDCPNIFTY": "^NSEMDCP50", "NIFTYMIDCAP": "^NSEMDCP50", "^NSEMDCP50": "^NSEMDCP50",
+        "NIFTYIT": "^CNXIT", "CNXIT": "^CNXIT", "^CNXIT": "^CNXIT",
+        "SENSEX": "^BSESN", "BSESN": "^BSESN", "^BSESN": "^BSESN",
+    }
+    if safe_symbol in idx_map:
+        return idx_map[safe_symbol]
+    if not safe_symbol.startswith("^") and not safe_symbol.endswith(".NS") and not safe_symbol.endswith(".BO"):
+        return f"{safe_symbol}.NS"
+    return safe_symbol
+
+
+async def compute_real_pct_above_200ema(symbols: list[str]) -> Optional[float]:
+    """Compute true % of tracked benchmark equities closing above 200-EMA using local Bhavcopy DB (cached 10m)."""
+    cache_key = "market:pct_above_200ema:v1"
+    cached = await cache_get(cache_key)
+    if isinstance(cached, dict) and "pct" in cached:
+        return float(cached["pct"])
+    try:
+        from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        bars_map = await asyncio.wait_for(
+            bhavcopy_service.prefetch_local_daily_candles(symbols, min_bars=205, max_stale_days=14),
+            timeout=2.5,
+        )
+        above, valid = 0, 0
+        for sym, bars in (bars_map or {}).items():
+            if not bars or len(bars) < 200:
+                continue
+            closes = [float(b.get("close") or 0.0) for b in bars if b.get("close")]
+            if len(closes) < 200:
+                continue
+            import pandas as _pd
+            ema200 = float(_pd.Series(closes, dtype=float).ewm(span=200, adjust=False).mean().iloc[-1])
+            if ema200 > 0:
+                valid += 1
+                if closes[-1] > ema200:
+                    above += 1
+        if valid >= 5:
+            pct = round((above / valid) * 100.0, 1)
+            await cache_set(cache_key, {"pct": pct, "valid": valid}, ttl=600)
+            return pct
+    except Exception:
+        pass
+    return None
+
+
 @router.get("/regime")
 async def get_market_regime(current_user=Depends(get_current_user)):
     """
@@ -194,20 +258,23 @@ async def get_market_breadth(current_user=Depends(get_current_user)):
         dec = sum(1 for q in quotes.values() if q.get("change", 0) < 0)
         unch = len(quotes) - adv - dec
         ratio = round(adv / (dec if dec > 0 else 1), 2)
-        
+        real_200 = await compute_real_pct_above_200ema(nifty_sample)
+        pct_200 = real_200 if real_200 is not None else round((adv / max(1, len(quotes))) * 100.0, 1)
+
         result = {
             "advancing": adv,
             "declining": dec,
             "unchanged": unch,
             "advance_decline_ratio": ratio,
-            "pct_above_200ema": 68.0,
+            "pct_above_200ema": pct_200,
+            "pct_above_200ema_estimated": real_200 is None,
             "breadth_signal": "bullish" if ratio > 1.2 else "bearish" if ratio < 0.8 else "neutral",
             "sample_size": len(quotes),
         }
         await cache_set(cache_key, result, ttl=60)
         return result
     except Exception as e:
-        return {"advancing": 28, "declining": 20, "unchanged": 2, "advance_decline_ratio": 1.4, "pct_above_200ema": 65.0, "breadth_signal": "neutral", "sample_size": 50}
+        return {"advancing": 0, "declining": 0, "unchanged": 0, "advance_decline_ratio": 1.0, "pct_above_200ema": None, "breadth_signal": "neutral", "sample_size": 0}
 
 
 @router.get("/sectors")
@@ -440,68 +507,86 @@ async def get_advanced_indicators(
     Get advanced indicators: SuperTrend, Ichimoku, OBV, CMF,
     Pivot Levels, Support/Resistance, Candlestick Patterns.
     """
+    from backend.core.executors import run_in_ml_executor
+
     safe_symbol = sanitize_symbol(symbol)
     safe_tf = validate_timeframe(timeframe)
     candles = await market_data_service.fetch_candles(safe_symbol, safe_tf, limit=300)
     if len(candles) < 50:
         return {"symbol": safe_symbol, "error": "Insufficient data for advanced indicators"}
 
-    df = candles_to_df(candles)
+    def _compute_adv():
+        df = candles_to_df(candles)
+        st_df = AdvancedIndicators.compute_supertrend(df)
+        ichimoku = AdvancedIndicators.compute_ichimoku(df)
+        obv = AdvancedIndicators.compute_obv(df)
+        cmf = AdvancedIndicators.compute_cmf(df)
+        pivots = AdvancedIndicators.compute_pivot_levels(df)
+        sr_levels = AdvancedIndicators.detect_support_resistance(df)
+        patterns = AdvancedIndicators.detect_candlestick_patterns(df)
+        market_structure = AdvancedIndicators.compute_market_structure(df)
+        volatility_squeeze = AdvancedIndicators.compute_volatility_squeeze(df)
+        supertrend_latest = None
+        if st_df is not None and not st_df.empty and len(st_df) > 0:
+            try:
+                row = st_df.iloc[-1]
+                supertrend_latest = {
+                    "value": round(float(row.iloc[0]), 4) if hasattr(row, "iloc") else None,
+                    "direction": "bullish" if (row.iloc[1] == 1 if hasattr(row, "iloc") else False) else "bearish",
+                }
+            except Exception:
+                pass
+        return {
+            "symbol": safe_symbol,
+            "timeframe": safe_tf,
+            "supertrend": supertrend_latest,
+            "ichimoku": ichimoku,
+            "obv": round(obv, 0) if obv else None,
+            "cmf": cmf,
+            "pivot_levels": pivots,
+            "support_resistance": sr_levels,
+            "candlestick_patterns": patterns,
+            "market_structure": market_structure,
+            "volatility_squeeze": volatility_squeeze,
+        }
 
-    # Compute all advanced indicators
-    st_df = AdvancedIndicators.compute_supertrend(df)
-    ichimoku = AdvancedIndicators.compute_ichimoku(df)
-    obv = AdvancedIndicators.compute_obv(df)
-    cmf = AdvancedIndicators.compute_cmf(df)
-    pivots = AdvancedIndicators.compute_pivot_levels(df)
-    sr_levels = AdvancedIndicators.detect_support_resistance(df)
-    patterns = AdvancedIndicators.detect_candlestick_patterns(df)
-    market_structure = AdvancedIndicators.compute_market_structure(df)
-    volatility_squeeze = AdvancedIndicators.compute_volatility_squeeze(df)
-
-    supertrend_latest = None
-    if st_df is not None and not st_df.empty and len(st_df) > 0:
-        try:
-            row = st_df.iloc[-1]
-            supertrend_latest = {
-                "value": round(float(row.iloc[0]), 4) if hasattr(row, 'iloc') else None,
-                "direction": "bullish" if (row.iloc[1] == 1 if hasattr(row, 'iloc') else False) else "bearish",
-            }
-        except Exception:
-            pass
-
-    return {
-        "symbol": safe_symbol,
-        "timeframe": safe_tf,
-        "supertrend": supertrend_latest,
-        "ichimoku": ichimoku,
-        "obv": round(obv, 0) if obv else None,
-        "cmf": cmf,
-        "pivot_levels": pivots,
-        "support_resistance": sr_levels,
-        "candlestick_patterns": patterns,
-        "market_structure": market_structure,
-        "volatility_squeeze": volatility_squeeze,
-    }
+    return await run_in_ml_executor(_compute_adv)
 
 @router.get("/heatmap")
 async def get_market_heatmap(current_user=Depends(get_current_user)):
-    """Get Nifty 50 heatmap data via ultra-fast Fyers bulk quotes with Redis caching."""
+    """Get Nifty 50 heatmap data via ultra-fast Fyers bulk quotes with Redis caching and genuine market_cap weighting."""
     cache_key = "market:heatmap"
     cached = await cache_get(cache_key)
     if cached and cached.get("heatmap"):
         return cached
 
-    top_symbols = [
-        "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
-        "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "HINDUNILVR.NS", "LT.NS",
-        "BAJFINANCE.NS", "HCLTECH.NS", "ASIANPAINT.NS", "AXISBANK.NS", "MARUTI.NS",
-        "KOTAKBANK.NS", "SUNPHARMA.NS", "TITAN.NS", "M&M.NS", "ULTRACEMCO.NS",
-        "TMPV.NS", "NTPC.NS", "TATASTEEL.NS", "POWERGRID.NS", "BAJAJFINSV.NS"
-    ]
-    
+    top_symbols = list(_NIFTY25_FALLBACK_MCAP.keys())
+    cap_map = dict(_NIFTY25_FALLBACK_MCAP)
+    try:
+        cap_cache = await cache_get("market:nifty25_mcap:v1")
+        if isinstance(cap_cache, dict) and cap_cache:
+            cap_map.update(cap_cache)
+        else:
+            from backend.core.database import AsyncSessionLocal
+            from backend.models.stock import Stock
+            from sqlalchemy import select
+            async with AsyncSessionLocal() as db:
+                rows = (await db.execute(select(Stock.symbol, Stock.market_cap).where(Stock.symbol.in_(top_symbols)))).all()
+                db_caps = {str(r[0]): float(r[1]) for r in rows if r[1] and float(r[1]) > 0}
+                if db_caps:
+                    cap_map.update(db_caps)
+                    await cache_set("market:nifty25_mcap:v1", db_caps, ttl=3600)
+    except Exception:
+        pass
+
     quotes_map = await market_data_service.fetch_quotes_bulk(top_symbols)
-    heatmap = [q for q in quotes_map.values() if q.get("price", 0) > 0]
+    heatmap = []
+    for sym, q in quotes_map.items():
+        if q.get("price", 0) > 0:
+            item = dict(q)
+            if not item.get("market_cap"):
+                item["market_cap"] = cap_map.get(sym, 1e12)
+            heatmap.append(item)
     result = {"heatmap": heatmap}
     if heatmap:
         await cache_set(cache_key, result, ttl=5)
@@ -513,72 +598,76 @@ async def get_options_chain(
     symbol: str,
     current_user=Depends(get_current_user)
 ):
-    """Dynamically generate realistic options chain using Black-Scholes and live Fyers data."""
+    """Dynamically generate realistic options chain using Black-Scholes, underlying effective IV, and live Fyers/Yahoo data."""
     from backend.services.options_engine import options_engine
-    
+    from backend.services.options_intelligence import options_intelligence
+    from backend.core.executors import run_in_ml_executor
+
     try:
         safe_symbol = sanitize_symbol(symbol)
-        sym_clean = safe_symbol
-        # Normalise index queries
-        if sym_clean in ["NIFTY", "NIFTY50", "NIFTY.NS", "^NSEI"]:
-            sym_clean = "^NSEI"
-        elif sym_clean in ["BANKNIFTY", "NIFTYBANK", "NSEBANK", "^NSEBANK"]:
-            sym_clean = "^NSEBANK"
-        elif not sym_clean.startswith("^") and not sym_clean.endswith(".NS") and not sym_clean.endswith(".BO"):
-            sym_clean = f"{sym_clean}.NS"
+        sym_clean = _normalize_fno_underlying(safe_symbol)
 
-        quote = await market_data_service.fetch_quote(sym_clean)
-        if not quote or not quote.get("price"):
+        opt_cache_key = f"market:options_chain:v1:{sym_clean}"
+        cached_opt = await cache_get(opt_cache_key)
+        if isinstance(cached_opt, dict) and cached_opt.get("chain"):
+            return cached_opt
+
+        quote, vix_quote, bars = await asyncio.gather(
+            market_data_service.fetch_quote(sym_clean),
+            market_data_service.fetch_quote("^INDIAVIX"),
+            market_data_service.fetch_candles(sym_clean, "1d", limit=90),
+            return_exceptions=True,
+        )
+        if isinstance(quote, Exception) or not quote or not quote.get("price"):
             raise HTTPException(status_code=404, detail=f"Price data not found for {safe_symbol}")
-            
+
         spot_price = float(quote["price"])
-        
-        # Get live VIX from Fyers
-        vix_quote = await market_data_service.fetch_quote("^INDIAVIX")
-        current_vix = float(vix_quote["price"]) if vix_quote and vix_quote.get("price") else 14.5
-        
-        chain_data = options_engine.generate_chain(safe_symbol, spot_price, current_vix)
-        if not isinstance(chain_data, dict):
-            chain_data = {
-                "symbol": symbol.upper(),
-                "spot_price": spot_price,
-                "chain": [],
-                "pcr": 1.0,
-                "max_pain": spot_price,
-            }
-        
-        # Inject AI Options Strategy Recommendation & Category #4 Options Intelligence (PoP + CE/PE + OI Walls)
-        if chain_data.get("chain"):
-            try:
-                from backend.services.options_intelligence import options_intelligence
-                bars = await market_data_service.fetch_candles(sym_clean, "1d", limit=90)
-                opt_intel = options_intelligence.analyze_option_setup(
-                    symbol=sym_clean,
-                    spot_price=spot_price,
-                    candles=bars or [],
-                    vix_level=current_vix,
-                    chain_data=chain_data,
-                )
-                if isinstance(opt_intel, dict):
-                    chain_data["options_intelligence"] = opt_intel
-                    if opt_intel.get("strategy"):
-                        chain_data["ai_strategy"] = opt_intel["strategy"]
-            except Exception as e:
-                logger.warning(f"Could not generate options intelligence for {sym_clean}: {e}")
+        current_vix = float(vix_quote["price"]) if (not isinstance(vix_quote, Exception) and vix_quote and vix_quote.get("price")) else 14.5
+        bar_list = bars if (not isinstance(bars, Exception) and isinstance(bars, list)) else []
 
-            if not chain_data.get("ai_strategy"):
+        def _build_chain_and_intel():
+            effective_iv = options_intelligence.compute_effective_iv(sym_clean, bar_list, current_vix)
+            chain_obj = options_engine.generate_chain(safe_symbol, spot_price, effective_iv)
+            if not isinstance(chain_obj, dict):
+                chain_obj = {"symbol": symbol.upper(), "spot_price": spot_price, "chain": [], "pcr": 1.0, "max_pain": spot_price}
+            chain_obj["effective_iv"] = round(effective_iv, 2)
+            chain_obj["india_vix"] = round(current_vix, 2)
+            intel = None
+            if chain_obj.get("chain") and len(bar_list) >= 60:
                 try:
-                    from backend.services.screener import screener_service
-                    ai_insight = await screener_service._analyze_symbol(sym_clean)
-                    if isinstance(ai_insight, dict):
-                        action = ai_insight.get("action", "HOLD")
-                        score = float(ai_insight.get("total_score", 50.0))
-                        strategy = options_engine.recommend_strategy(chain_data, action, score, current_vix)
-                        if strategy:
-                            chain_data["ai_strategy"] = strategy
-                except Exception as e:
-                    logger.warning(f"Could not generate fallback AI option strategy for {sym_clean}: {e}")
+                    intel = options_intelligence.analyze_option_setup(
+                        symbol=sym_clean,
+                        spot_price=spot_price,
+                        candles=bar_list,
+                        vix_level=current_vix,
+                        chain_data=chain_obj,
+                    )
+                except Exception as ex:
+                    logger.warning(f"Options intelligence note for {sym_clean}: {ex}")
+            return chain_obj, intel
 
+        chain_data, opt_intel = await run_in_ml_executor(_build_chain_and_intel)
+        if isinstance(opt_intel, dict):
+            chain_data["options_intelligence"] = opt_intel
+            if opt_intel.get("strategy"):
+                chain_data["ai_strategy"] = opt_intel["strategy"]
+
+        if chain_data.get("chain") and not chain_data.get("ai_strategy"):
+            try:
+                ai_insight = await screener_service._analyze_symbol(sym_clean)
+                if isinstance(ai_insight, dict):
+                    action = ai_insight.get("action", "HOLD")
+                    score = float(ai_insight.get("total_score", 50.0))
+                    eff_iv = float(chain_data.get("effective_iv") or current_vix)
+                    strategy = options_engine.recommend_strategy(chain_data, action, score, eff_iv)
+                    if strategy:
+                        chain_data["ai_strategy"] = strategy
+            except Exception as e:
+                logger.warning(f"Could not generate fallback AI option strategy for {sym_clean}: {e}")
+
+        if chain_data.get("chain"):
+            ttl_sec = 20 if nse_scraper.is_market_open() else 180
+            await cache_set(opt_cache_key, chain_data, ttl=ttl_sec)
         return chain_data
     except HTTPException:
         raise
@@ -590,37 +679,46 @@ async def get_options_chain(
 @router.get("/futures/{symbol}")
 async def get_futures_contract_analysis(
     symbol: str,
-    days_to_expiry: int = 15,
+    days_to_expiry: int = Query(15, ge=1, le=90),
     current_user=Depends(get_current_user),
 ):
     """Category #3 Futures Basis, Cost-of-Carry, OI Quadrant & MTM Risk Advisory."""
     from backend.services.futures_engine import futures_engine
+    from backend.core.executors import run_in_ml_executor
 
     safe_symbol = sanitize_symbol(symbol)
-    sym_clean = safe_symbol
-    if sym_clean in ["NIFTY", "NIFTY50", "NIFTY.NS", "^NSEI"]:
-        sym_clean = "^NSEI"
-    elif sym_clean in ["BANKNIFTY", "NIFTYBANK", "NSEBANK", "^NSEBANK"]:
-        sym_clean = "^NSEBANK"
-    elif not sym_clean.startswith("^") and not sym_clean.endswith(".NS") and not sym_clean.endswith(".BO"):
-        sym_clean = f"{sym_clean}.NS"
+    sym_clean = _normalize_fno_underlying(safe_symbol)
+    dte_clamped = max(1, min(int(days_to_expiry or 15), 90))
+    fut_cache_key = f"market:futures:v1:{sym_clean}:{dte_clamped}"
+    cached_fut = await cache_get(fut_cache_key)
+    if isinstance(cached_fut, dict) and cached_fut.get("symbol"):
+        return cached_fut
 
-    bars = await market_data_service.fetch_candles(sym_clean, "1d", limit=90)
-    if not bars or len(bars) < 55:
+    bars, quote, vix_quote = await asyncio.gather(
+        market_data_service.fetch_candles(sym_clean, "1d", limit=90),
+        market_data_service.fetch_quote(sym_clean),
+        market_data_service.fetch_quote("^INDIAVIX"),
+        return_exceptions=True,
+    )
+    bar_list = bars if (not isinstance(bars, Exception) and isinstance(bars, list)) else []
+    if len(bar_list) < 55:
         raise HTTPException(status_code=404, detail=f"Insufficient historical data for {safe_symbol} futures")
-    quote = await market_data_service.fetch_quote(sym_clean)
-    vix_quote = await market_data_service.fetch_quote("^INDIAVIX")
-    vix_val = float(vix_quote["price"]) if vix_quote and vix_quote.get("price") else 15.0
+    spot_val = float(quote["price"]) if (not isinstance(quote, Exception) and quote and quote.get("price")) else None
+    vix_val = float(vix_quote["price"]) if (not isinstance(vix_quote, Exception) and vix_quote and vix_quote.get("price")) else 15.0
 
-    analysis = futures_engine.analyze_futures_contract(
-        symbol=sym_clean,
-        candles=bars,
-        spot_price=float(quote["price"]) if quote and quote.get("price") else None,
-        days_to_expiry=max(1, min(int(days_to_expiry or 15), 90)),
-        vix_level=vix_val,
+    analysis = await run_in_ml_executor(
+        lambda: futures_engine.analyze_futures_contract(
+            symbol=sym_clean,
+            candles=bar_list,
+            spot_price=spot_val,
+            days_to_expiry=dte_clamped,
+            vix_level=vix_val,
+        )
     )
     if not analysis:
         raise HTTPException(status_code=404, detail=f"Could not compute futures analytics for {safe_symbol}")
+    ttl_sec = 20 if nse_scraper.is_market_open() else 180
+    await cache_set(fut_cache_key, analysis, ttl=ttl_sec)
     return analysis
 
 @router.post("/screener/scan", status_code=202)

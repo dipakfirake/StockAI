@@ -128,13 +128,18 @@ def compute_live_audit_attribution(audits: Iterable[Any]) -> Dict[str, Any]:
     total = 0
     for a in audits:
         sector = str(getattr(a, "sector", None) or "Unclassified")
-        ret = float(getattr(a, "actual_return_pct", None) or getattr(a, "current_return_pct", None) or 0.0)
+        raw_ret = getattr(a, "profit_loss_pct", None)
+        if raw_ret is None:
+            raw_ret = getattr(a, "actual_return_pct", None)
+        if raw_ret is None:
+            raw_ret = getattr(a, "current_return_pct", None)
+        ret = float(raw_ret or 0.0)
         status = str(getattr(a, "status", "") or "").upper()
         if "[CA_ADJ:" in str(getattr(a, "notes", "") or "") and status == "STOPLOSS_HIT" and ret <= -22.0:
             continue
         total += 1
         by_sector[sector].append(ret)
-        if status in ("TARGET_ACHIEVED", "STOPPED_IN_PROFIT") or ret > 0:
+        if status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or ret > 0:
             by_sector_wins[sector] += 1
         elif status == "STOPLOSS_HIT":
             by_sector_sl[sector] += 1

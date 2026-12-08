@@ -254,9 +254,21 @@ class SMC_Engine:
         except Exception as re_err:
             logger.debug(f"[SMC Engine] Benchmark regime lookup fallback: {re_err}")
 
+        local_daily: dict[str, list[dict]] = {}
+        try:
+            from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+            local_daily = await asyncio.wait_for(
+                bhavcopy_service.prefetch_local_daily_candles(symbols, min_bars=60, max_stale_days=7),
+                timeout=2.5,
+            ) or {}
+        except Exception:
+            local_daily = {}
+
         for symbol in symbols:
             try:
-                candles = await market_data_service.fetch_candles(symbol, "1d", limit=90)
+                candles = local_daily.get(symbol)
+                if not candles:
+                    candles = await market_data_service.fetch_candles(symbol, "1d", limit=90)
                 if not candles or len(candles) < 15:
                     logger.debug(f"[SMC] Not enough daily candles for {symbol}")
                     continue

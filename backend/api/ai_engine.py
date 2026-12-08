@@ -3,6 +3,8 @@
 import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Query
 from backend.core.auth import get_current_user, require_pro_tier
+from backend.core.executors import run_in_ml_executor
+from backend.core.param_validator import sanitize_symbol, validate_timeframe
 from backend.services.market_data import market_data_service
 from backend.services.indicators import indicator_service
 from backend.services.ai_engine import ai_engine_service
@@ -17,15 +19,21 @@ async def get_ai_score(
     current_user=Depends(require_pro_tier),
 ):
     """Get AI buy/hold/sell score with SHAP-style explanation and Tri-Model Ensemble (LightGBM + BiLSTM + Transformer)."""
-    quote_task = market_data_service.fetch_quote(symbol.upper())
-    candles_task = market_data_service.fetch_candles(symbol.upper(), timeframe, limit=250)
+    safe_symbol = sanitize_symbol(symbol)
+    safe_tf = validate_timeframe(timeframe)
+    quote_task = market_data_service.fetch_quote(safe_symbol)
+    candles_task = market_data_service.fetch_candles(safe_symbol, safe_tf, limit=250)
     quote, candles = await asyncio.gather(quote_task, candles_task, return_exceptions=True)
     if isinstance(candles, Exception) or len(candles) < 30:
         raise HTTPException(status_code=422, detail="Insufficient data for AI scoring")
     if not isinstance(quote, Exception) and quote:
         candles = market_data_service.synchronize_candle_tip(candles, quote)
-    indicators = indicator_service.compute_all(candles)
-    return ai_engine_service.score(indicators, symbol.upper(), candles=candles)
+
+    def _compute():
+        indicators = indicator_service.compute_all(candles)
+        return ai_engine_service.score(indicators, safe_symbol, candles=candles)
+
+    return await run_in_ml_executor(_compute)
 
 
 @router.get("/scan")
@@ -34,26 +42,39 @@ async def scan_stocks(
     timeframe: str = Query("1d"),
     current_user=Depends(require_pro_tier),
 ):
-    """Scan multiple stocks and return AI scores for each."""
-    symbol_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    """Scan multiple stocks using 1 bulk quote call + bounded concurrency off the event loop."""
+    safe_tf = validate_timeframe(timeframe)
+    symbol_list = [sanitize_symbol(s) for s in symbols.split(",") if s.strip()]
     if len(symbol_list) > 20:
         raise HTTPException(status_code=400, detail="Maximum 20 symbols per scan")
+    if not symbol_list:
+        return {"scan_results": [], "total": 0}
 
-    results = []
-    for sym in symbol_list:
-        try:
-            quote_task = market_data_service.fetch_quote(sym)
-            candles_task = market_data_service.fetch_candles(sym, timeframe, limit=250)
-            quote, candles = await asyncio.gather(quote_task, candles_task, return_exceptions=True)
-            if not isinstance(candles, Exception) and len(candles) >= 30:
-                if not isinstance(quote, Exception) and quote:
-                    candles = market_data_service.synchronize_candle_tip(candles, quote)
-                indicators = indicator_service.compute_all(candles)
-                score = ai_engine_service.score(indicators, sym, candles=candles)
-                results.append(score)
-        except Exception:
-            results.append({"symbol": sym, "score": "ERROR", "confidence": 0})
+    quotes_map = await market_data_service.fetch_quotes_bulk(symbol_list)
+    sem = asyncio.Semaphore(4)
 
+    async def _scan_one(sym: str):
+        async with sem:
+            try:
+                candles = await asyncio.wait_for(
+                    market_data_service.fetch_candles(sym, safe_tf, limit=250), timeout=12.0
+                )
+                if not candles or len(candles) < 30:
+                    return None
+                q = quotes_map.get(sym) if isinstance(quotes_map, dict) else None
+                if q:
+                    candles = market_data_service.synchronize_candle_tip(candles, q)
+
+                def _score():
+                    ind = indicator_service.compute_all(candles)
+                    return ai_engine_service.score(ind, sym, candles=candles, compute_shap=False)
+
+                return await run_in_ml_executor(_score)
+            except Exception:
+                return {"symbol": sym, "score": "ERROR", "confidence": 0}
+
+    raw_results = await asyncio.gather(*[_scan_one(s) for s in symbol_list], return_exceptions=True)
+    results = [r for r in raw_results if isinstance(r, dict)]
     return {"scan_results": results, "total": len(results)}
 
 

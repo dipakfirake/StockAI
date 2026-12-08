@@ -166,6 +166,40 @@ async def build_user_exit_radar(db: AsyncSession, user_id) -> Dict[str, Any]:
     except Exception as exc:
         logger.debug("Exit radar bulk quote error: %s", exc)
 
+    # Prefetch daily candles once from Bhavcopy DB + bounded Semaphore(4) fallback (zero N+1 loops)
+    candles_by_sym: Dict[str, List[dict]] = {}
+    try:
+        from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        candles_by_sym = await asyncio.wait_for(
+            bhavcopy_service.prefetch_local_daily_candles(symbols[:45], min_bars=45, max_stale_days=7),
+            timeout=2.0,
+        ) or {}
+    except Exception:
+        candles_by_sym = {}
+
+    missing_syms = [s for s in symbols[:45] if len(candles_by_sym.get(s) or []) < 20]
+    if missing_syms:
+        sem = asyncio.Semaphore(4)
+        async def _load_miss(sym: str):
+            async with sem:
+                try:
+                    c = await asyncio.wait_for(market_data_service.fetch_candles(sym, "1d", limit=60), timeout=6.0)
+                    if c:
+                        candles_by_sym[sym] = c
+                except Exception:
+                    pass
+        await asyncio.gather(*[_load_miss(s) for s in missing_syms], return_exceptions=True)
+
+    # Check cached macro regime lock without external calls
+    macro_crash_lock = False
+    try:
+        from backend.core.cache import cache_get
+        reg = await cache_get("market:regime:v3")
+        if isinstance(reg, dict) and str(reg.get("regime", "")).upper() in ("BEAR_CRASH", "SEVERE_CRASH", "HIGH_VOL_CRASH"):
+            macro_crash_lock = True
+    except Exception:
+        macro_crash_lock = False
+
     items: List[Dict[str, Any]] = []
     for trade in open_trades:
         q = quotes.get(trade.symbol) or {}
@@ -173,7 +207,7 @@ async def build_user_exit_radar(db: AsyncSession, user_id) -> Dict[str, Any]:
         entry_p = float(trade.entry_price or cmp_p or 0.0)
         indicators: Dict[str, Any] = {}
         try:
-            candles = await market_data_service.fetch_candles(trade.symbol, "1d", limit=60)
+            candles = candles_by_sym.get(trade.symbol) or []
             if candles and len(candles) >= 20:
                 indicators = indicator_service.compute_all(candles) or {}
         except Exception:
@@ -191,6 +225,7 @@ async def build_user_exit_radar(db: AsyncSession, user_id) -> Dict[str, Any]:
             target_price=float(trade.target_price) if trade.target_price is not None else None,
             ratchet_stage=str(getattr(trade, "ratchet_stage", "INITIAL") or "INITIAL"),
             indicators=indicators,
+            macro_crash_lock=macro_crash_lock,
         )
         ev["trade_id"] = str(trade.id)
         items.append(ev)

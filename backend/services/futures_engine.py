@@ -322,7 +322,7 @@ class FuturesEngineService:
         model_key = "index" if is_index else "stock"
         model = self.models.get(model_key) or self.models.get("stock") or self.models.get("index")
         if model is not None:
-            X = pd.DataFrame([latest[FUTURES_FEATURES].to_dict()], columns=FUTURES_FEATURES)
+            X = np.asarray([latest[FUTURES_FEATURES].to_numpy(dtype=np.float32)], dtype=np.float32)
             raw_prob = float(np.clip(model.predict(X)[0], 0.02, 0.98))
             model_used = os.path.basename(FUTURES_INDEX_PATH if model_key == "index" else FUTURES_STOCK_PATH)
         else:

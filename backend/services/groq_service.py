@@ -66,8 +66,8 @@ class GroqService:
         }
 
         models_to_try = [settings.GROQ_MODEL]
-        for fallback in ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
-            if fallback not in models_to_try:
+        for fallback in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+            if fallback and fallback not in models_to_try:
                 models_to_try.append(fallback)
 
         start_time = time.perf_counter()
@@ -99,8 +99,8 @@ class GroqService:
                         logger.debug(f"[Groq AI] Model {target_model} not found (404). Trying next available model...")
                         continue
                     elif response.status_code == 429:
-                        logger.warning(f"⚠️ [Groq AI] Rate limit reached (HTTP 429). Falling back to deterministic RAG engine.")
-                        return None
+                        logger.warning(f"⚠️ [Groq AI] Rate limit (HTTP 429) on {target_model}. Cascading to next fallback model...")
+                        continue
                     elif response.status_code == 401:
                         logger.error(f"❌ [Groq AI] Authentication error (HTTP 401). Please check GROQ_API_KEY in .env.")
                         return None

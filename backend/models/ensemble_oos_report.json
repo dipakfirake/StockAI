@@ -2,34 +2,46 @@
   "n_features": 48,
   "universe_symbols": 143,
   "split_counts": {
-    "train": 49049,
-    "val": 28028,
-    "oos_test": 25883
+    "train": 32747,
+    "val": 9438,
+    "oos_test": 8580
   },
-  "lightgbm": {
+  "validation_method": "Date-Grouped Purged 5-Fold CV + 24d Embargo (Zero Positive-Slope Fabrication)",
+  "lightgbm_4cap": {
     "largecap": {
-      "samples_train": 19208,
-      "samples_oos": 10136,
-      "trees": 27,
-      "auc_roc": 0.4758,
-      "brier_score": 0.1651
+      "samples_train": 12824,
+      "samples_oos": 3360,
+      "trees": 90,
+      "auc_roc": 0.4609,
+      "brier_score": 0.1638
+    },
+    "midcap": {
+      "samples_train": 11679,
+      "samples_oos": 3060,
+      "trees": 90,
+      "auc_roc": 0.497,
+      "brier_score": 0.1659
     },
     "smallcap": {
-      "samples_train": 29841,
-      "samples_oos": 15747,
-      "trees": 3,
-      "auc_roc": 0.4416,
-      "brier_score": 0.1698
+      "samples_train": 8244,
+      "samples_oos": 2160,
+      "trees": 90,
+      "auc_roc": 0.4948,
+      "brier_score": 0.1729
     }
+  },
+  "lightgbm_combined_oos": {
+    "auc_roc": 0.4843,
+    "brier_score": 0.1668
   },
   "specialized_prebuy": {
     "prebuy_fill": {
-      "auc_roc": 0.7733,
-      "brier_score": 0.1059
+      "auc_roc": 0.7377,
+      "brier_score": 0.1149
     },
     "t2_given_entry": {
-      "auc_roc": 0.5263,
-      "brier_score": 0.2572
+      "auc_roc": 0.5314,
+      "brier_score": 0.2564
     }
   },
   "dl_training": {
@@ -44,32 +56,37 @@
       "reused_checkpoint": true
     }
   },
+  "fitted_calibration_heads": [
+    "directional_buy",
+    "ensemble_sell",
+    "prebuy_fill"
+  ],
   "oos_classification": {
     "ensemble_raw": {
-      "auc_roc": 0.6031,
-      "brier_score": 0.1632
+      "auc_roc": 0.572,
+      "brier_score": 0.1669
     },
     "ensemble_calibrated": {
-      "auc_roc": 0.6031,
-      "brier_score": 0.163
+      "auc_roc": 0.572,
+      "brier_score": 0.1669
     },
     "lstm_oos": {
-      "auc_roc": 0.4881,
-      "brier_score": 0.1696
+      "auc_roc": 0.4954,
+      "brier_score": 0.1687
     },
     "transformer_oos": {
-      "auc_roc": 0.4547,
-      "brier_score": 0.1728
+      "auc_roc": 0.4549,
+      "brier_score": 0.1719
     }
   },
   "oos_portfolio_net_of_cost": {
-    "trades": 4770,
-    "win_rate_pct": 50.63,
-    "profit_factor": 1.156,
-    "expectancy_pct": 0.348,
-    "total_return_pct": 384.56,
-    "max_drawdown_pct": 21.67,
-    "whipsaw_losses": 1806
+    "trades": 4829,
+    "win_rate_pct": 46.84,
+    "profit_factor": 0.967,
+    "expectancy_pct": -0.076,
+    "total_return_pct": -35.92,
+    "max_drawdown_pct": 67.54,
+    "whipsaw_losses": 1953
   },
   "queue_b_params": {
     "sl_atr_mult": 1.75,
@@ -80,14 +97,14 @@
     "round_trip_cost_pct": 0.2,
     "sector_multipliers": {},
     "validation_metrics": {
-      "trades": 2608,
-      "win_rate_pct": 59.36,
-      "profit_factor": 1.957,
-      "expectancy_pct": 1.467,
-      "total_return_pct": 4286.5,
-      "max_drawdown_pct": 7.68,
-      "whipsaw_losses": 612
+      "trades": 4669,
+      "win_rate_pct": 51.98,
+      "profit_factor": 1.295,
+      "expectancy_pct": 0.513,
+      "total_return_pct": 933.29,
+      "max_drawdown_pct": 17.89,
+      "whipsaw_losses": 1540
     }
   },
-  "timestamp_utc": 1796194244.7120337
+  "timestamp_utc": 1796698187.3808973
 }

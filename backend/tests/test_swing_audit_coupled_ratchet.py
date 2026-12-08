@@ -112,7 +112,8 @@ async def test_multi_target_coupled_ratchet_activation(mock_db):
 
     with patch("backend.services.market_data.market_data_service.fetch_candles", new_callable=AsyncMock) as mock_fetch, \
          patch("backend.services.swing_audit_service.market_data_service.fetch_quotes_bulk", new_callable=AsyncMock, return_value={}), \
-         patch("backend.services.swing_audit_service.market_data_service.fetch_quote", new_callable=AsyncMock, return_value=None):
+         patch("backend.services.swing_audit_service.market_data_service.fetch_quote", new_callable=AsyncMock, return_value=None), \
+         patch("backend.services.swing_audit_service._get_swing_algo_settings", new_callable=AsyncMock, return_value={"enable_coupled_ratchet": True, "enable_t2_pyramiding": True, "swing_atr_multiplier": 1.5, "swing_capital_per_trade": 100000.0}):
         mock_fetch.return_value = mock_candles
 
         mock_exec = MagicMock()
@@ -227,7 +228,8 @@ async def test_multi_target_continuation_hits_target_2(mock_db):
 
     with patch("backend.services.market_data.market_data_service.fetch_candles", new_callable=AsyncMock) as mock_fetch, \
          patch("backend.services.swing_audit_service.market_data_service.fetch_quotes_bulk", new_callable=AsyncMock, return_value={}), \
-         patch("backend.services.swing_audit_service.market_data_service.fetch_quote", new_callable=AsyncMock, return_value=None):
+         patch("backend.services.swing_audit_service.market_data_service.fetch_quote", new_callable=AsyncMock, return_value=None), \
+         patch("backend.services.swing_audit_service._get_swing_algo_settings", new_callable=AsyncMock, return_value={"enable_coupled_ratchet": True, "enable_t2_pyramiding": True, "swing_atr_multiplier": 1.5, "swing_capital_per_trade": 100000.0}):
         mock_fetch.return_value = mock_candles
 
         mock_exec = MagicMock()

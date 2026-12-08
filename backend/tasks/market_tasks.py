@@ -59,13 +59,25 @@ async def _eod_processing_async():
     from backend.services.market_data import market_data_service
     from backend.services.indicators import indicator_service
     
-    # 1. Clear caches to ensure fresh data for the next day
+    # 1. Clear transient price/candle/screener caches selectively WITHOUT flushdb()
+    # Preserves fyers_creds, fyers:daily_count:*, fyers:rate_limit:*, info:*, news_v3:*, ai_quota:*, revoked_jti:*
     try:
         r = await get_redis()
-        await r.flushdb()
-        logger.info("EOD: Redis cache cleared")
+        cleared_keys = 0
+        for pat in ("quote:*", "candles:*", "candles_daily_base:*", "candles_series:*", "market:*", "stock:insight:*", "screener_analysis:*", "screener_results_*"):
+            batch = []
+            async for k in r.scan_iter(match=pat, count=200):
+                batch.append(k)
+                if len(batch) >= 200:
+                    await r.delete(*batch)
+                    cleared_keys += len(batch)
+                    batch.clear()
+            if batch:
+                await r.delete(*batch)
+                cleared_keys += len(batch)
+        logger.info(f"EOD: Selectively cleared {cleared_keys} transient market cache keys (preserved creds, rate limits & 12h fundamentals)")
     except Exception as e:
-        logger.warning(f"EOD: Could not flush Redis cache: {e}")
+        logger.warning(f"EOD: Could not flush selective Redis caches: {e}")
         
     # 2. Ingest one final time for the day to get the true EOD candle
     total_inserted = 0
@@ -89,7 +101,8 @@ def analyze_market_bulk():
     logger.info("Running bulk market analysis...")
     try:
         results = run_in_worker_loop(_analyze_market_bulk_async())
-        return {"status": "Bulk analysis complete", "stocks_analyzed": len(results)}
+        count = len(results.get("all_results", [])) if isinstance(results, dict) else (len(results) if isinstance(results, list) else 0)
+        return {"status": "Bulk analysis complete", "stocks_analyzed": count}
     except Exception as e:
         logger.error(f"Bulk analysis failed: {e}")
         return {"error": str(e)}
@@ -110,7 +123,9 @@ async def _analyze_market_bulk_async():
     # Skip redundant bulk full-basket refreshes outside live market hours if Redis already holds a snapshot
     if not nse_scraper.is_market_open():
         existing_bulk = await cache_get("screener:bulk:latest")
-        if existing_bulk and isinstance(existing_bulk, list) and len(existing_bulk) > 0:
+        has_warm_dict = isinstance(existing_bulk, dict) and bool(existing_bulk.get("all_results") or existing_bulk.get("all_stocks") or existing_bulk.get("buy_stocks"))
+        has_warm_list = isinstance(existing_bulk, list) and len(existing_bulk) > 0
+        if has_warm_dict or has_warm_list:
             logger.info("Market closed and bulk screener snapshot already warm in Redis; skipping heavy recompute.")
             return existing_bulk
 
@@ -119,7 +134,8 @@ async def _analyze_market_bulk_async():
 
     # Save the entire massive JSON payload to Redis
     await cache_set("screener:bulk:latest", screener_results, ttl=3600)
-    logger.info(f"Bulk analysis finished for {len(screener_results)} stocks and cached to Redis")
+    total_cnt = len(screener_results.get("all_results", [])) if isinstance(screener_results, dict) else len(screener_results or [])
+    logger.info(f"Bulk analysis finished for {total_cnt} stocks and cached to Redis")
     return screener_results
 
 

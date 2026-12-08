@@ -115,6 +115,28 @@ def resolve_stock_sector(symbol: str, raw_sector: Optional[str] = None) -> str:
     return "Nifty 50 (Benchmark)"
 
 
+def _strip_bloat_from_result(result_obj: Any) -> Any:
+    """Strip internal 48-float feature vectors from screener polling job payloads."""
+    if not isinstance(result_obj, dict):
+        return result_obj
+    trimmed = dict(result_obj)
+    for bucket in ("buy_stocks", "sell_stocks", "hold_stocks", "all_results"):
+        items = trimmed.get(bucket)
+        if isinstance(items, list):
+            cleaned_items = []
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("ml_score"), dict) and "latest_feature_vector" in item["ml_score"]:
+                    item_copy = dict(item)
+                    ml_copy = dict(item["ml_score"])
+                    ml_copy.pop("latest_feature_vector", None)
+                    item_copy["ml_score"] = ml_copy
+                    cleaned_items.append(item_copy)
+                else:
+                    cleaned_items.append(item)
+            trimmed[bucket] = cleaned_items
+    return trimmed
+
+
 class ScreenerService:
     _scan_jobs: dict[str, dict] = {}
     _active_sector_jobs: dict[str, str] = {}
@@ -184,6 +206,8 @@ class ScreenerService:
     async def _persist_scan_job(job_state: dict, ttl: int = 900) -> dict:
         """Persist lightweight scan job progress/state to in-memory mirror and Redis safely."""
         persisted = {k: v for k, v in job_state.items() if k != "cached_data"}
+        if isinstance(persisted.get("result"), dict):
+            persisted["result"] = _strip_bloat_from_result(persisted["result"])
         job_id = str(persisted.get("job_id") or "")
         if not job_id:
             return persisted
@@ -715,23 +739,32 @@ class ScreenerService:
             logger.info(f"Starting Swing Trade Screener for {len(target_symbols)} symbols ({norm_sector})...")
             await _notify_progress(0, len(target_symbols), stage="Fetching live bulk quotes", pct=10)
 
-            # 1. Pre-fetch real-time quotes in bulk (1 single Fyers API call instead of N separate calls)
+            # 1. Pre-fetch real-time quotes in bulk (1 single Fyers API call instead of N separate calls) + India VIX
             quotes_map = {}
             try:
-                quotes_map = await asyncio.wait_for(market_data_service.fetch_quotes_bulk(target_symbols), timeout=8.0)
+                bulk_req = list(dict.fromkeys([*target_symbols, "^INDIAVIX"]))
+                quotes_map = await asyncio.wait_for(market_data_service.fetch_quotes_bulk(bulk_req), timeout=8.0)
             except Exception as e:
                 logger.debug(f"Failed to prefetch bulk quotes for {norm_sector}: {e}")
+            vix_quote = quotes_map.pop("^INDIAVIX", None) if isinstance(quotes_map, dict) else None
 
             await _notify_progress(0, len(target_symbols), stage="Evaluating Nifty 50 regime", pct=16)
 
-            # 2. Pre-fetch benchmark Nifty 50 indicators ONCE on bounded ML executor (limit=120 -> converged EMA-50 in 1 chunk)
+            # 2. Pre-fetch benchmark Nifty 50 + India VIX candles ONCE (limit=120 -> converged EMA-50 in 1 chunk)
             nifty_indicators = {}
+            vix_candles = []
             try:
-                nifty_candles = await asyncio.wait_for(market_data_service.fetch_candles("^NSEI", "1d", limit=120), timeout=8.0)
-                if nifty_candles and len(nifty_candles) >= 20:
+                n_res, v_res = await asyncio.gather(
+                    asyncio.wait_for(market_data_service.fetch_candles("^NSEI", "1d", limit=120), timeout=8.0),
+                    asyncio.wait_for(market_data_service.fetch_candles("^INDIAVIX", "1d", limit=30), timeout=5.0),
+                    return_exceptions=True,
+                )
+                nifty_candles = n_res if isinstance(n_res, list) else []
+                vix_candles = v_res if isinstance(v_res, list) else []
+                if len(nifty_candles) >= 20:
                     nifty_indicators = await run_in_ml_executor(indicator_service.compute_all, nifty_candles)
             except Exception as e:
-                logger.debug(f"Failed to prefetch Nifty indicators: {e}")
+                logger.debug(f"Failed to prefetch Nifty/VIX regime data: {e}")
 
             await _notify_progress(0, len(target_symbols), stage=f"Scanning {len(target_symbols)} symbols", pct=20)
 
@@ -808,7 +841,11 @@ class ScreenerService:
             n_close = float(nifty_indicators.get("close") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
             n_ema20 = float(nifty_indicators.get("ema_21") or nifty_indicators.get("ema_20") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
             n_ema50 = float(nifty_indicators.get("ema_50") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
-            n_vix = 15.0
+            n_vix = float(
+                (vix_quote or {}).get("price")
+                or (vix_candles[-1].get("close") if vix_candles and isinstance(vix_candles[-1], dict) else 0.0)
+                or 15.0
+            )
             above_50_cnt = sum(
                 1 for r in all_results
                 if float((r.get("indicators") or {}).get("ema_50") or 0.0) > 0
@@ -1490,17 +1527,27 @@ class ScreenerService:
                 min_dist = min(max_dist * 0.85, max(entry_px * min_pct, min(sl_atr_mult, 1.45) * atr_safe))
                 return max(min_dist, min(max_dist, raw_dist))
 
-            # High-Precision BUY Vetoes (Data Hygiene + Trend/200-EMA + Overbought + Falling Knives)
+            # High-Precision BUY & Safety Vetoes (Data Hygiene + Advisory Hard-Block + Trend/200-EMA + Overbought)
             buy_veto_reason: Optional[str] = None
             hygiene_report = committee["hygiene"]
-            if total_score >= buy_threshold:
+            adv_obj = committee.get("professional_advisory") or {}
+            adv_consensus = str(adv_obj.get("consensus") or "").upper()
+            if total_score > 40:
+                # Universal safety vetoes block BUY and strip misleading "accumulation near Support" advice on HOLD
                 if atr_pct > 0.14 or has_anomalous_spike or not hygiene_report.is_valid:
                     buy_veto_reason = (
                         f"Data Integrity / Anomalous Spike Veto ({hygiene_report.veto_reason or f'ATR {atr_pct * 100:.1f}%/day'}); held for data safety."
                     )
                 elif not hygiene_report.is_tradable:
                     buy_veto_reason = f"Liquidity / Circuit-Lock Firewall Veto ({hygiene_report.veto_reason})."
-                elif committee["is_high_uncertainty"]:
+                elif adv_consensus == "DO_NOT_ENTER":
+                    ca_flags = ", ".join((adv_obj.get("ca_forensic") or {}).get("red_flags") or [])
+                    sec_flags = ", ".join((adv_obj.get("security_analyst") or {}).get("integrity_alerts") or [])
+                    detail = ca_flags or sec_flags or "CA/Security hard-block"
+                    buy_veto_reason = f"Advisory Panel Hard-Block Veto -> HOLD ({detail})."
+
+            if buy_veto_reason is None and total_score >= buy_threshold:
+                if committee["is_high_uncertainty"]:
                     buy_veto_reason = f"High ML Model Disagreement ({committee['model_disagreement']:.2f}); awaiting clearer consensus."
                 elif ml_p_sell >= 0.58 and ml_conf >= 0.55:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
@@ -1685,7 +1732,7 @@ class ScreenerService:
 
             else:
                 action = "HOLD"
-                entry_type = "CONSOLIDATION"
+                entry_type = "WAIT_VETOED" if buy_veto_reason else "CONSOLIDATION"
                 
                 # Structural support & resistance calculated from market structure & indicators
                 supp = swing_low_safe if swing_low_safe > 0 else (bb_mid - 0.5 * atr_safe if bb_mid > 0 else current_price - (1.0 * atr_safe))
@@ -1819,13 +1866,19 @@ class ScreenerService:
             )
             if action in ("BUY", "SELL") and not risk_final["physics_ok"]:
                 action = "HOLD"
+                entry_type = "WAIT_VETOED"
                 buy_veto_reason = f"Physics Invariant Guard -> HOLD ({risk_final['physics_err']})"
                 entry_advice = f"{buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                trade_plan_payload["entry_type"] = entry_type
+                trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Support ₹{stop_loss:.2f})"
                 trade_plan_payload["entry_advice"] = entry_advice
             elif action == "BUY" and risk_final["expected_value_pct"] < float(committee.get("min_ev_pct_buy", 1.5)):
                 action = "HOLD"
+                entry_type = "WAIT_VETOED"
                 buy_veto_reason = f"Net Expected Value EV {risk_final['expected_value_pct']:+.2f}% < +{committee.get('min_ev_pct_buy', 1.5):.1f}% floor."
                 entry_advice = f"Expectancy Gate -> HOLD: {buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                trade_plan_payload["entry_type"] = entry_type
+                trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Await EV >= +{committee.get('min_ev_pct_buy', 1.5):.1f}%)"
                 trade_plan_payload["entry_advice"] = entry_advice
 
             trade_plan_payload["expected_value_pct"] = risk_final["expected_value_pct"]
@@ -1835,17 +1888,24 @@ class ScreenerService:
             trade_plan_payload["t2_hit_prob_at_best_buy"] = committee["t2_hit_prob_at_best_buy"]
 
             from backend.services.market_funnel import classify_best_buy_eligibility
-            bb_eval = classify_best_buy_eligibility(
-                current_price=current_price,
-                best_buy_price=optimal_entry_price,
-                target_price=target,
-                stop_loss=stop_loss,
-                entry_type=entry_type,
-                expected_value_pct=float(risk_final["expected_value_pct"]),
-            )
-            trade_plan_payload["best_buy_eligibility_mode"] = bb_eval.mode
-            trade_plan_payload["best_buy_eligible"] = bb_eval.eligible
-            trade_plan_payload["best_buy_eligibility_reason"] = bb_eval.reason
+            if action == "BUY":
+                bb_eval = classify_best_buy_eligibility(
+                    current_price=current_price,
+                    best_buy_price=optimal_entry_price,
+                    target_price=target,
+                    stop_loss=stop_loss,
+                    entry_type=entry_type,
+                    expected_value_pct=float(risk_final["expected_value_pct"]),
+                )
+                trade_plan_payload["best_buy_eligibility_mode"] = bb_eval.mode
+                trade_plan_payload["best_buy_eligible"] = bb_eval.eligible
+                trade_plan_payload["best_buy_eligibility_reason"] = bb_eval.reason
+            else:
+                trade_plan_payload["best_buy_eligibility_mode"] = "WAIT_HOLD" if action == "HOLD" else "SELL_SETUP"
+                trade_plan_payload["best_buy_eligible"] = False
+                trade_plan_payload["best_buy_eligibility_reason"] = buy_veto_reason or (
+                    "Range-bound HOLD setup awaiting confirmation." if action == "HOLD" else "Bearish SELL setup."
+                )
 
             high_profit_rank_score = round(
                 min(24.0, max(0.0, gain_pct * 1.35))

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractConciseVetoAdvice, formatAdvisoryLabels } from './screenerDisplay';
+import { extractConciseVetoAdvice, formatAdvisoryLabels, selectDefaultScreenerTab } from './screenerDisplay';
 
 describe('screenerDisplay utilities', () => {
   it('preserves decimal percentages and INR amounts when extracting concise veto advice', () => {
@@ -47,5 +47,12 @@ describe('screenerDisplay utilities', () => {
       risk: 'MODERATE (VaR -2.5%)',
       security: 'CLEAR',
     });
+  });
+
+  it('prioritizes BUY > SELL > HOLD > ALL without trapping users in HOLD when SELL setups exist', () => {
+    expect(selectDefaultScreenerTab({ buy_stocks: [{}], sell_stocks: [{}], hold_stocks: [{}] })).toBe('BUY');
+    expect(selectDefaultScreenerTab({ buy_stocks: [], sell_stocks: [{}], hold_stocks: [{}, {}] })).toBe('SELL');
+    expect(selectDefaultScreenerTab({ buy_stocks: [], sell_stocks: [], hold_stocks: [{}] })).toBe('HOLD');
+    expect(selectDefaultScreenerTab({ buy_stocks: [], sell_stocks: [], hold_stocks: [] })).toBe('ALL');
   });
 });

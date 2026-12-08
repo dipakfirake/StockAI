@@ -569,6 +569,35 @@ def compute_target_3class(
     return compute_target_volatility_adaptive(df, horizon=horizon)
 
 
+_RATIO_MULT_20 = frozenset({
+    "atr_pct", "ema9_ratio", "ema21_ratio", "ema_cross", "golden_death_cont",
+    "price_return_5d", "price_return_20d", "price_acceleration", "rs_momentum_20d",
+    "garman_klass_vol_14", "idiosyncratic_alpha_20d", "nifty_trend_regime", "downside_dev_20d",
+})
+
+
+def _scale_feature_value(name: str, val: float) -> float:
+    """Scale a single feature using the exact production normalization rules."""
+    v = float(val) if np.isfinite(val) else 0.0
+    if name in ("rsi_14", "stoch_k", "mfi_14"):
+        v = (v - 50.0) / 25.0
+    elif name == "williams_r":
+        v = (v + 50.0) / 25.0
+    elif name == "cci_20":
+        v = v / 100.0
+    elif name == "adx_14":
+        v = (v - 25.0) / 15.0
+    elif name in _RATIO_MULT_20:
+        v = v * 20.0
+    return float(np.clip(v, -10.0, 10.0))
+
+
+def normalize_feature_dict(feat_map: dict[str, float], col_names: list[str] | None = None) -> list[float]:
+    """Scale a single raw feature dict identically to normalize_feature_matrix."""
+    names = col_names or FEATURE_NAMES
+    return [_scale_feature_value(name, float(feat_map.get(name, 0.0) or 0.0)) for name in names]
+
+
 def normalize_feature_matrix(arr: np.ndarray, col_names: list[str] | None = None) -> np.ndarray:
     """
     Scale-balance all 48 features into ~[-3, +3] BEFORE [-10, 10] clipping so raw 0..100
@@ -577,11 +606,6 @@ def normalize_feature_matrix(arr: np.ndarray, col_names: list[str] | None = None
     """
     out = np.asarray(arr, dtype=np.float32).copy()
     names = col_names or FEATURE_NAMES
-    ratio_mult_20 = {
-        "atr_pct", "ema9_ratio", "ema21_ratio", "ema_cross", "golden_death_cont",
-        "price_return_5d", "price_return_20d", "price_acceleration", "rs_momentum_20d",
-        "garman_klass_vol_14", "idiosyncratic_alpha_20d", "nifty_trend_regime", "downside_dev_20d",
-    }
     for j, name in enumerate(names):
         if j >= out.shape[1]:
             break
@@ -593,7 +617,7 @@ def normalize_feature_matrix(arr: np.ndarray, col_names: list[str] | None = None
             out[:, j] = out[:, j] / 100.0
         elif name == "adx_14":
             out[:, j] = (out[:, j] - 25.0) / 15.0
-        elif name in ratio_mult_20:
+        elif name in _RATIO_MULT_20:
             out[:, j] = out[:, j] * 20.0
     out = np.clip(out, -10.0, 10.0)
     return np.nan_to_num(out, nan=0.0, posinf=10.0, neginf=-10.0)

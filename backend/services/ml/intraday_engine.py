@@ -93,13 +93,19 @@ def extract_intraday_feature_frame(df15: pd.DataFrame) -> pd.DataFrame:
     cum_v = d.groupby("date_ist")["_v"].cumsum().replace(0, np.nan)
     vwap = (cum_pv / cum_v).fillna(c_ser).to_numpy(dtype=np.float64)
 
-    # First-2-bar (30m) causal Opening Range High/Low per day
+    # Strictly causal cumulative 2-bar (30m) Opening Range:
+    # Bar 0 sees only Bar 0 High/Low; Bar >= 1 locks the cumulative 2-bar opening range cleanly.
     d["_bar_rank"] = d.groupby("date_ist").cumcount()
-    orb_bars = d[d["_bar_rank"] < 2]
-    orb_hi_map = orb_bars.groupby("date_ist")[cols["high"]].max().to_dict()
-    orb_lo_map = orb_bars.groupby("date_ist")[cols["low"]].min().to_dict()
-    orb_hi = d["date_ist"].map(orb_hi_map).fillna(c_ser).to_numpy(dtype=np.float64)
-    orb_lo = d["date_ist"].map(orb_lo_map).fillna(c_ser).to_numpy(dtype=np.float64)
+    d["_cum_hi"] = d.groupby("date_ist")[cols["high"]].cummax()
+    d["_cum_lo"] = d.groupby("date_ist")[cols["low"]].cummin()
+    orb_hi = (
+        d["_cum_hi"].where(d["_bar_rank"] <= 1).groupby(d["date_ist"]).ffill()
+        .fillna(c_ser).to_numpy(dtype=np.float64)
+    )
+    orb_lo = (
+        d["_cum_lo"].where(d["_bar_rank"] <= 1).groupby(d["date_ist"]).ffill()
+        .fillna(c_ser).to_numpy(dtype=np.float64)
+    )
     orb_mid = (orb_hi + orb_lo) * 0.5
     orb_span = np.maximum(c * 0.002, orb_hi - orb_lo)
 
@@ -200,7 +206,7 @@ class IntradayEngineService:
         model_key = "trend" if regime == "TREND_BURST" else "reversion"
         model = self.models.get(model_key) or self.models.get("trend") or self.models.get("reversion")
 
-        X = pd.DataFrame([latest[INTRADAY_FEATURES].to_dict()], columns=INTRADAY_FEATURES)
+        X = np.asarray([latest[INTRADAY_FEATURES].to_numpy(dtype=np.float32)], dtype=np.float32)
         if model is not None:
             raw_prob = float(np.clip(model.predict(X)[0], 0.02, 0.98))
             model_used = os.path.basename(INTRADAY_TREND_PATH if model_key == "trend" else INTRADAY_REVERSION_PATH)

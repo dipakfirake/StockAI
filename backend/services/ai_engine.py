@@ -14,7 +14,10 @@ Supports:
 """
 
 from __future__ import annotations
+import math
 import os
+import threading
+from datetime import datetime, timezone, timedelta
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
@@ -26,10 +29,51 @@ from backend.services.ml.lstm_model import lstm_predictor
 from backend.services.ml.transformer_model import transformer_predictor
 from backend.services.ml.feature_engineering import (
     FEATURE_NAMES, N_FEATURES, SEQUENCE_LENGTH,
-    engineer_features, compute_target_3class, build_sequences, build_latest_sequence
+    engineer_features, compute_target_3class, build_sequences, build_latest_sequence,
+    normalize_feature_dict,
 )
 
 logger = get_logger(__name__)
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+_BENCHMARK_LOCK = threading.Lock()
+_BENCHMARK_CANDLES: dict[str, list[dict]] = {"nifty": [], "vix": []}
+
+
+def set_benchmark_candles(
+    nifty_candles: list[dict] | None = None,
+    vix_candles: list[dict] | None = None,
+) -> None:
+    """Thread-safely cache latest ^NSEI and ^INDIAVIX candles so live ML inference preserves macro regime features."""
+    with _BENCHMARK_LOCK:
+        if isinstance(nifty_candles, list) and len(nifty_candles) >= 20:
+            _BENCHMARK_CANDLES["nifty"] = list(nifty_candles[-300:])
+        if isinstance(vix_candles, list) and len(vix_candles) >= 10:
+            _BENCHMARK_CANDLES["vix"] = list(vix_candles[-300:])
+
+
+def _get_benchmark_candles() -> tuple[list[dict], list[dict]]:
+    with _BENCHMARK_LOCK:
+        return list(_BENCHMARK_CANDLES["nifty"]), list(_BENCHMARK_CANDLES["vix"])
+
+
+def _candles_to_benchmark_df(candles: list[dict] | None) -> pd.DataFrame | None:
+    if not candles:
+        return None
+    try:
+        df = pd.DataFrame(candles).rename(
+            columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+        )
+        if "Close" not in df.columns:
+            return None
+        if "timestamp" in df.columns:
+            df["Date"] = pd.to_datetime(df["timestamp"], format="mixed", errors="coerce")
+            df = df.dropna(subset=["Date"]).set_index("Date")
+        df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+        df = df.dropna(subset=["Close"])
+        return df if not df.empty else None
+    except Exception:
+        return None
 
 MODEL_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
 MODEL_LARGE_PATH = os.path.join(MODEL_DIR, "lgb_model_largecap.txt")
@@ -146,8 +190,6 @@ class AIEngineService:
             transformer_predictor.reload()
         except Exception as exc:
             logger.debug("Transformer reload note: %s", exc)
-        lstm_predictor.reload()
-        transformer_predictor.reload()
 
     # ──────────────────────────────────────────────────────────────────────────
     def score(
@@ -160,6 +202,8 @@ class AIEngineService:
         trading_mode: str = "SWING",      # SWING, INTRADAY, FNO
         segment: str = "AUTO",            # AUTO, LARGE_CAP, MID_CAP, SMALL_CAP, FAST_GROWTH
         fundamentals: dict | None = None,
+        nifty_candles: list[dict] | None = None,
+        vix_candles: list[dict] | None = None,
     ) -> dict:
         """
         Compute AI ensemble score with multi-mode and market-cap specialization.
@@ -220,6 +264,8 @@ class AIEngineService:
                 lstm_probs, transformer_probs, latest_feat_vec = self._dl_predict_with_features(
                     eval_candles,
                     delivery_pct=float(funds["delivery_pct"]) if funds.get("delivery_pct") is not None else None,
+                    nifty_candles=nifty_candles,
+                    vix_candles=vix_candles,
                 )
                 if latest_feat_vec is not None and len(latest_feat_vec) >= 48:
                     vix_norm_val = float(latest_feat_vec[43])  # vix_norm index in FEATURE_NAMES
@@ -290,6 +336,10 @@ class AIEngineService:
                 }
             elif mode_upper == "FNO":
                 direction = res.get("score", "HOLD")
+                est_vix = 15.0 + (vix_norm_val * 10.0)
+                if est_vix <= 0:
+                    est_vix = 15.0
+                dyn_ivr = round(float(np.clip(((est_vix - 10.5) / 18.5) * 100.0, 5.0, 99.0)), 1)
                 res["fno_strategy"] = {
                     "instrument": "F&O Stock Options / Futures",
                     "recommended_structure": (
@@ -297,7 +347,7 @@ class AIEngineService:
                         else "Bear Put Spread (Buy ATM Put, Sell OTM Put)" if direction == "SELL"
                         else "Iron Condor / Long Strangle (Rangebound / Volatility)"
                     ),
-                    "iv_percentile": 42.5
+                    "iv_percentile": dyn_ivr,
                 }
 
             if resolved_segment == "FAST_GROWTH":
@@ -360,9 +410,9 @@ class AIEngineService:
                 fv = [float(x) for x in feature_vec_override]
             else:
                 fv = self._build_feature_vector(indicators, feat_list)
-            X = pd.DataFrame([fv], columns=feat_list)
+            X_arr = np.asarray([fv], dtype=np.float32)
 
-            raw = model.predict(X)
+            raw = model.predict(X_arr)
             # Handle both 1D (binary/regression) and 2D (multiclass) output
             if isinstance(raw, np.ndarray) and raw.ndim == 2 and raw.shape[1] == 3:
                 # 3-class multiclass output [sell_prob, hold_prob, buy_prob]
@@ -387,7 +437,7 @@ class AIEngineService:
             if compute_shap and model_key in self.explainers:
                 try:
                     explainer = self.explainers[model_key]
-                    shap_vals = explainer.shap_values(X)
+                    shap_vals = explainer.shap_values(X_arr)
                     if isinstance(shap_vals, list):
                         sv = shap_vals[-1][0]  # last class (buy) in multiclass
                     else:
@@ -397,7 +447,7 @@ class AIEngineService:
                         if abs(contrib) > 0.01:
                             explanations.append({
                                 "feature": fname.upper(),
-                                "value": round(float(X.iloc[0, i]), 4),
+                                "value": round(float(X_arr[0, i]), 4),
                                 "contribution": round(abs(contrib), 4),
                                 "direction": "bullish" if contrib > 0 else "bearish",
                                 "reason": f"{model_key.capitalize()}Cap: {fname} is {'bullish' if contrib > 0 else 'bearish'}",
@@ -437,11 +487,53 @@ class AIEngineService:
 
         atr = _f(indicators.get("atr_14", price * 0.02), price * 0.02)
 
+        # Live macro & benchmark regime fallback from cached benchmark frames when omitted in indicators
+        cached_nifty, cached_vix = _get_benchmark_candles()
+        inferred_nifty_regime = _f(indicators.get("nifty_trend_regime", 0.0))
+        if inferred_nifty_regime == 0.0 and len(cached_nifty) >= 50:
+            try:
+                nc = pd.Series([float(c.get("close", 0.0)) for c in cached_nifty if c.get("close")], dtype=np.float64)
+                if len(nc) >= 50:
+                    ne20 = float(nc.ewm(span=20, adjust=False).mean().iloc[-1])
+                    ne50 = float(nc.ewm(span=50, adjust=False).mean().iloc[-1])
+                    inferred_nifty_regime = float(np.clip((ne20 - ne50) / max(ne50, 1e-8), -0.3, 0.3))
+            except Exception:
+                pass
+        inferred_vix_norm = _f(indicators.get("vix_norm", 0.0))
+        inferred_vix_chg5 = _f(indicators.get("vix_change_5d", 0.0))
+        if inferred_vix_norm == 0.0 and len(cached_vix) >= 6:
+            try:
+                vc = [float(c.get("close", 0.0)) for c in cached_vix if c.get("close")]
+                if len(vc) >= 6 and vc[-6] > 0:
+                    inferred_vix_norm = float(np.clip((vc[-1] - 15.0) / 10.0, -1.5, 4.0))
+                    inferred_vix_chg5 = float(np.clip((vc[-1] / vc[-6]) - 1.0, -1.0, 2.0))
+            except Exception:
+                pass
+
+        # Real cyclical calendar encoding from bar timestamp or current IST session
+        ts_raw = indicators.get("timestamp")
+        dt_ref = None
+        if ts_raw:
+            try:
+                dt_ref = pd.to_datetime(ts_raw, errors="coerce")
+                if pd.isna(dt_ref):
+                    dt_ref = None
+            except Exception:
+                dt_ref = None
+        if dt_ref is None:
+            dt_ref = datetime.now(_IST)
+        dow = float(dt_ref.weekday())
+        mon = float(dt_ref.month)
+        wd_sin = math.sin(2.0 * math.pi * dow / 5.0)
+        wd_cos = math.cos(2.0 * math.pi * dow / 5.0)
+        mo_sin = math.sin(2.0 * math.pi * (mon - 1.0) / 12.0)
+        mo_cos = math.cos(2.0 * math.pi * (mon - 1.0) / 12.0)
+
         # Build lookup for all possible features
         feat_map = {
             "rsi_14": rsi_14,
             "rsi_z": (rsi_14 - 50.0) / 15.0,
-            "macd_hist": _f(macd_dict.get("histogram", 0.0)),
+            "macd_hist": float(np.clip(_f(macd_dict.get("histogram", 0.0)) / max(atr, 1e-6), -5.0, 5.0)) if macd_dict.get("histogram") is not None else 0.0,
             "stoch_k": _f(indicators.get("stoch_k", 50.0), 50.0),
             "cci_20": _f(indicators.get("cci_20", 0.0)),
             "atr_pct": atr / price,
@@ -460,19 +552,19 @@ class AIEngineService:
             "price_return_5d": _f(indicators.get("price_return_5d", 0.0)),
             "price_return_20d": _f(indicators.get("price_return_20d", 0.0)),
             "price_acceleration": _f(indicators.get("price_return_5d", 0.0)) - _f(indicators.get("price_return_20d", 0.0)) / 4.0,
-            "vol_ratio": vol / vol_sma20,
-            "rs_momentum_20d": _f(indicators.get("rs_momentum_20d", 0.0)),
+            "vol_ratio": float(np.clip(vol / vol_sma20, 0.0, 10.0)),
+            "rs_momentum_20d": _f(indicators.get("rs_momentum_20d", _f(indicators.get("price_return_5d", 0.0)) - _f(indicators.get("price_return_20d", 0.0)) / 4.0)),
             "dist_52w_high": _f(indicators.get("dist_52w_high", 0.0)),
             "dist_52w_low": _f(indicators.get("dist_52w_low", 0.0)),
             "gap_flag": _f(indicators.get("gap_flag", 0.0)),
             "vol_spike": 1.0 if vol > vol_sma20 * 2.5 else 0.0,
             "doji_flag": _f(indicators.get("doji_flag", 0.0)),
-            "week_day_sin": 0.0,  # not available in live indicators dict
-            "week_day_cos": 1.0,
-            "month_sin": 0.0,
-            "month_cos": 1.0,
-            "atr_norm_return_5d": _f(indicators.get("price_return_5d", 0.0)) / max(atr / price, 0.005),
-            "atr_norm_return_20d": _f(indicators.get("price_return_20d", 0.0)) / max(atr / price, 0.005),
+            "week_day_sin": wd_sin,
+            "week_day_cos": wd_cos,
+            "month_sin": mo_sin,
+            "month_cos": mo_cos,
+            "atr_norm_return_5d": float(np.clip(_f(indicators.get("price_return_5d", 0.0)) / max(atr / price, 0.005), -8.0, 8.0)),
+            "atr_norm_return_20d": float(np.clip(_f(indicators.get("price_return_20d", 0.0)) / max(atr / price, 0.005), -8.0, 8.0)),
             "log_turnover": float(np.log10(max(price * vol, 1.0)) / 10.0),
             "candle_range_atr": 1.0,
             "macro_shock_proxy": _f(indicators.get("macro_shock_proxy", 0.0)),
@@ -482,20 +574,24 @@ class AIEngineService:
             "choppiness_14": _f(indicators.get("choppiness_14", 0.0)),
             "mad_vol_ratio": _f(indicators.get("mad_vol_ratio", 0.0)),
             "beta_60d": _f(indicators.get("beta_60d", 1.0), 1.0),
-            "idiosyncratic_alpha_20d": _f(indicators.get("rs_momentum_20d", 0.0)),
-            "nifty_trend_regime": _f(indicators.get("nifty_trend_regime", 0.0)),
-            "vix_norm": _f(indicators.get("vix_norm", 0.0)),
-            "vix_change_5d": _f(indicators.get("vix_change_5d", 0.0)),
+            "idiosyncratic_alpha_20d": _f(indicators.get("idiosyncratic_alpha_20d", _f(indicators.get("price_return_20d", 0.0)))),
+            "nifty_trend_regime": inferred_nifty_regime,
+            "vix_norm": inferred_vix_norm,
+            "vix_change_5d": inferred_vix_chg5,
             "downside_dev_20d": float(np.clip((atr / price) * 0.7, 0.005, 0.20)),
             "obv_price_divergence": _f(indicators.get("obv_price_divergence", 0.0)),
             "delivery_conviction_z": _f(indicators.get("delivery_conviction_z", 0.0)),
         }
+        if len(feat_list) == N_FEATURES:
+            return normalize_feature_dict(feat_map, feat_list)
         return [feat_map.get(f, 0.0) for f in feat_list]
 
     def _dl_predict_with_features(
         self,
         candles: list[dict],
         delivery_pct: float | None = None,
+        nifty_candles: list[dict] | None = None,
+        vix_candles: list[dict] | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Build 48-feature sequence from candles and run LSTM + Transformer + latest tabular vector."""
         lstm_probs = None
@@ -513,7 +609,11 @@ class AIEngineService:
                 df = df.dropna(subset=["Date"])
                 df = df.set_index("Date")
 
-            df_feat = engineer_features(df, delivery_pct=delivery_pct)
+            cached_nifty, cached_vix = _get_benchmark_candles()
+            nifty_df = _candles_to_benchmark_df(nifty_candles or cached_nifty)
+            vix_df = _candles_to_benchmark_df(vix_candles or cached_vix)
+
+            df_feat = engineer_features(df, nifty_df=nifty_df, vix_df=vix_df, delivery_pct=delivery_pct)
             last_seq = build_latest_sequence(df_feat)
             if last_seq is None:
                 return None, None, None

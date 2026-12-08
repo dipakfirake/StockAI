@@ -278,7 +278,7 @@ async def download_latest_file_direct(
     Direct browser link endpoint for downloading the active 11-day audit spreadsheet.
     Allows native <a href="..." download> interaction bypassing client-side JavaScript Blobs.
     """
-    return await download_latest_audit_excel(request=request, db=db)
+    return await download_latest_audit_excel(request=request, db=db, current_user=current_user)
 
 
 @router.get("/files")

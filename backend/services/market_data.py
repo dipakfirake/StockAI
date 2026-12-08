@@ -317,6 +317,9 @@ class MarketDataService:
     _last_fyers_tick_time: float = 0.0
     _last_yahoo_tick_time: float = 0.0
     _fyers_request_timestamps: list = []
+    _fyers_daily_counts: dict = {}
+    FYERS_DAILY_HARD_CAP: int = 3500
+    FYERS_DAILY_BG_CAP: int = 2800
     _last_loaded_token: str = ""
     _last_loaded_client_id: str = ""
     _last_token_check_time: float = 0.0
@@ -456,24 +459,42 @@ class MarketDataService:
         return True
 
     @classmethod
-    async def check_and_record_fyers_rate_budget(cls) -> bool:
+    async def check_and_record_fyers_rate_budget(cls, priority: int = 1) -> bool:
         """
-        Distributed rate limiter evaluating sliding window (max 40 req/60s, max 4 req/1s)
-        using Redis sorted set with in-memory fallback.
-        Records all outbound Fyers REST requests, including individual historical candle pagination chunks.
+        Distributed rate limiter evaluating:
+        - Hard daily ceiling <= 3,500 req/day (2,800 soft cap for priority >= 2 background scans)
+        - Sliding 60s window (<= 40 req/min, <= 4 req/sec, >= 250ms spacing)
+        using Redis with in-memory fallback.
         """
         async with cls._get_rate_budget_lock():
             import time
             now = time.time()
 
+            # 0. Daily ceiling guard (IST date bucket)
+            ist_day = get_current_ist_time().strftime("%Y-%m-%d")
+            mem_daily = int(cls._fyers_daily_counts.get(ist_day, 0) or 0)
+            cap_for_prio = cls.FYERS_DAILY_BG_CAP if int(priority) >= 2 else cls.FYERS_DAILY_HARD_CAP
+            if mem_daily >= cap_for_prio:
+                logger.warning(f"Fyers daily quota guard reached ({mem_daily}/{cap_for_prio}, priority={priority}); diverting to backup.")
+                return False
+
             # 1. Fast in-memory evaluation
             if not cls._check_in_memory_rate_budget(now):
                 return False
 
-            # 2. Redis distributed sliding window evaluation
+            # 2. Redis distributed daily & sliding window evaluation
             try:
                 from backend.core.cache import get_redis
                 r = await get_redis()
+                d_key = f"fyers:daily_count:{ist_day}"
+                raw_daily = await r.get(d_key)
+                redis_daily = int(raw_daily or 0)
+                eff_daily = max(mem_daily, redis_daily)
+                if eff_daily >= cap_for_prio:
+                    cls._fyers_daily_counts[ist_day] = eff_daily
+                    logger.warning(f"Fyers Redis daily quota guard reached ({eff_daily}/{cap_for_prio}, priority={priority}).")
+                    return False
+
                 r_key = "fyers:rate_limit:sliding_window"
                 pipe = r.pipeline()
                 pipe.zremrangebyscore(r_key, 0, now - 60.0)
@@ -490,17 +511,39 @@ class MarketDataService:
                 pipe = r.pipeline()
                 pipe.zadd(r_key, {f"{now}:{time.perf_counter()}": now})
                 pipe.expire(r_key, 120)
+                pipe.incr(d_key)
+                pipe.expire(d_key, 90000)
                 await pipe.execute()
+                cls._fyers_daily_counts[ist_day] = eff_daily + 1
             except Exception as e:
                 logger.debug(f"Redis rate limit check skipped (fallback to memory): {e}")
+                cls._fyers_daily_counts[ist_day] = mem_daily + 1
 
             # Record in memory
+            if len(cls._fyers_daily_counts) > 3:
+                for old_day in list(cls._fyers_daily_counts.keys()):
+                    if old_day != ist_day:
+                        cls._fyers_daily_counts.pop(old_day, None)
             cls._fyers_request_timestamps.append(now)
             cls._last_fyers_request_time = now
             return True
 
     @classmethod
-    async def acquire_fyers_rate_budget_slot(cls, max_wait_seconds: float = 3.5) -> bool:
+    def get_fyers_daily_quota_status(cls) -> dict:
+        """Return today's IST Fyers REST quota counters."""
+        ist_day = get_current_ist_time().strftime("%Y-%m-%d")
+        used = int(cls._fyers_daily_counts.get(ist_day, 0) or 0)
+        return {
+            "date_ist": ist_day,
+            "used": used,
+            "hard_cap": cls.FYERS_DAILY_HARD_CAP,
+            "background_cap": cls.FYERS_DAILY_BG_CAP,
+            "remaining": max(0, cls.FYERS_DAILY_HARD_CAP - used),
+            "background_remaining": max(0, cls.FYERS_DAILY_BG_CAP - used),
+        }
+
+    @classmethod
+    async def acquire_fyers_rate_budget_slot(cls, max_wait_seconds: float = 3.5, priority: int = 1) -> bool:
         """
         Smoothly waits OUTSIDE locks for a spacing slot when Fyers is throttled by
         inter-request spacing (<250ms), instead of dropping concurrent candle pulls onto
@@ -510,10 +553,20 @@ class MarketDataService:
 
         deadline = time.monotonic() + max(0.0, max_wait_seconds)
         for _ in range(10):
-            if await cls.check_and_record_fyers_rate_budget():
+            try:
+                allowed = await cls.check_and_record_fyers_rate_budget(priority=priority)
+            except TypeError:
+                allowed = await cls.check_and_record_fyers_rate_budget()
+            if allowed:
                 return True
 
             now = time.time()
+            # Do not retry if daily budget for this priority is exhausted
+            ist_day = get_current_ist_time().strftime("%Y-%m-%d")
+            cap_for_prio = cls.FYERS_DAILY_BG_CAP if int(priority) >= 2 else cls.FYERS_DAILY_HARD_CAP
+            if int(cls._fyers_daily_counts.get(ist_day, 0) or 0) >= cap_for_prio:
+                return False
+
             # Only retry if rejection was caused by short spacing/burst (not mocked denial or 1m quota full)
             last_req = cls._last_fyers_request_time
             recent_1m = [t for t in cls._fyers_request_timestamps if now - t < 60.0]
@@ -576,6 +629,7 @@ class MarketDataService:
             "warmup_active": cls.is_in_warmup(now),
             "warmup_remaining": max(0, int(cls._warmup_until - now)),
             "rate_budget_available": max(0, 4 - len([ts for ts in cls._fyers_request_timestamps if now - ts < 1.0])),
+            "daily_quota": cls.get_fyers_daily_quota_status(),
         }
 
     @classmethod
@@ -1598,6 +1652,15 @@ class MarketDataService:
                     await cache_set(base_key, candles_out, ttl=21600)  # 6h intra-day base history
                 except Exception:
                     pass
+            if timeframe == "1d" and original_symbol in ("^NSEI", "^INDIAVIX") and len(candles_out) >= 10:
+                try:
+                    from backend.services.ai_engine import set_benchmark_candles
+                    if original_symbol == "^NSEI":
+                        set_benchmark_candles(nifty_candles=candles_out)
+                    else:
+                        set_benchmark_candles(vix_candles=candles_out)
+                except Exception:
+                    pass
 
         async def _fetch_upstream() -> list[dict]:
             inner_cached = await cache_get(cache_key)
@@ -1624,7 +1687,7 @@ class MarketDataService:
                     fyers_symbol not in MarketDataService._invalid_fyers_symbols
                     and MarketDataService._fyers_token_valid
                     and now >= MarketDataService._fyers_cooldown_until
-                    and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=slot_wait)
+                    and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=slot_wait, priority=2)
                 ):
                     fyers = await MarketDataService._get_fyers_client()
                     all_candles = []
@@ -1649,7 +1712,9 @@ class MarketDataService:
                                 dt_start = dt_end - timedelta(days=min(limit, 10))
                         else:
                             if timeframe in ["1d", "1w", "1mo"]:
-                                dt_start = datetime(2015, 1, 1, tzinfo=timezone.utc)
+                                mult = 7.0 if timeframe == "1w" else (30.0 if timeframe == "1mo" else 1.65)
+                                lookback_days = min(3650, max(365, int((limit or 500) * mult) + 30))
+                                dt_start = dt_end - timedelta(days=lookback_days)
                             elif timeframe in ["1h", "30m", "15m", "5m"]:
                                 dt_start = dt_end - timedelta(days=100)
                             elif timeframe == "1m":
@@ -1665,7 +1730,7 @@ class MarketDataService:
                             break
                         if chunk_idx > 0:
                             await asyncio.sleep(0.26)
-                            if not await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=1.0):
+                            if not await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=1.0, priority=2):
                                 logger.warning(
                                     f"Fyers rate budget exhausted during candle pagination for {fyers_symbol} "
                                     f"(chunk {chunk_idx + 1}). Halting further pagination to preserve broker quota."
