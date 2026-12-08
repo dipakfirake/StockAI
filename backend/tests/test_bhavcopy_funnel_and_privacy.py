@@ -372,9 +372,10 @@ async def test_all_liquid_india_screener_uses_single_bulk_quote_and_zero_candle_
         )
 
     assert bulk_mock.await_count == 1
-    assert len(bulk_mock.await_args.args[0]) == 12
-    # Only the optional benchmark index `^NSEI` may call fetch_candles; 0 per-stock candle calls!
-    assert all(s == "^NSEI" for s in fetch_candles_calls)
+    equity_bulk_syms = [s for s in bulk_mock.await_args.args[0] if s != "^INDIAVIX"]
+    assert len(equity_bulk_syms) == 12
+    # Only benchmark indices (`^NSEI`, `^INDIAVIX`) may call fetch_candles; 0 per-stock candle calls!
+    assert all(s in ("^NSEI", "^INDIAVIX") for s in fetch_candles_calls)
     assert groq_mock.await_count == 0
     assert res["total_scanned"] == 12
     assert len(res["buy_stocks"]) == 12

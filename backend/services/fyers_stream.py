@@ -567,10 +567,21 @@ class FyersStreamService:
 
         try:
             _clear_fyers_socket_topic_state(self._socket)
+            # Include near-month & next-month NIFTY/BANKNIFTY futures (<=8 reserved slots inside 80-symbol cap)
+            try:
+                for fut_sym in self.build_near_next_futures_symbols():
+                    if (
+                        fut_sym not in self._invalid_symbols
+                        and fut_sym not in MarketDataService._invalid_fyers_symbols
+                        and len(self._subscribed_symbols) < MAX_WS_SUBSCRIPTIONS
+                    ):
+                        self._subscribed_symbols.add(fut_sym)
+            except Exception as fut_err:
+                logger.debug(f"Could not build near/next index futures WS list: {fut_err}")
+
             # Prepare symbol mappings
-            from backend.services.market_data import MarketDataService
             for f_sym in list(self._subscribed_symbols):
-                self._symbol_map[f_sym] = MarketDataService._normalise_yf_symbol(f_sym)
+                self._symbol_map[f_sym] = self._to_cache_symbol(f_sym)
 
             # Schedule chunked non-blocking subscription onto the running event loop
             symbols_list = list(self._subscribed_symbols)
@@ -734,10 +745,14 @@ class FyersStreamService:
             elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
                 calc_change_pct = round((calc_change / prev_close) * 100.0, 2)
 
-            # Resolve mapped symbol (e.g., NSE:NIFTY50-INDEX -> ^NSEI, NSE:PCJEWELLER-EQ -> PCJEWELLER.NS)
-            target_symbol = self._symbol_map.get(fyers_sym) or MarketDataService._normalise_yf_symbol(fyers_sym)
-            clean_symbol = target_symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
+            # Resolve mapped symbol cleanly (preserving F&O contract suffixes instead of mangling to .NS)
             fyers_upper = str(fyers_sym).strip().upper()
+            is_fo_contract = fyers_upper.endswith(("FUT", "CE", "PE"))
+            target_symbol = (
+                self._symbol_map.get(fyers_sym)
+                or (fyers_upper if is_fo_contract else MarketDataService._normalise_yf_symbol(fyers_sym))
+            )
+            clean_symbol = target_symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
             msg_type = str(message.get("type") or "").strip().lower()
 
             # Packet contract-type guard: reject index-packet <-> scrip-symbol cross-contamination
@@ -795,6 +810,9 @@ class FyersStreamService:
                 )
 
                 # 2. Update cache key under both target_symbol and original format so REST requests get instant cache hit
+                oi_val = int(message.get("oi", message.get("open_interest", 0)) or 0)
+                bid_val = float(message.get("bid_price", 0.0) or 0.0) or None
+                ask_val = float(message.get("ask_price", 0.0) or 0.0) or None
                 cached_quote = {
                     "symbol": target_symbol,
                     "price": price,
@@ -802,6 +820,9 @@ class FyersStreamService:
                     "change": round(calc_change, 2),
                     "change_pct": round(calc_change_pct, 2),
                     "volume": volume,
+                    "oi": oi_val if oi_val > 0 else None,
+                    "bid_price": bid_val,
+                    "ask_price": ask_val,
                     "open": open_price,
                     "high": high_price,
                     "low": low_price,
@@ -940,6 +961,36 @@ class FyersStreamService:
 
         logger.info(f"Fyers WebSocket subscribed to {len(symbols)} symbols in {total_chunks} chunk(s).")
 
+    @staticmethod
+    def _to_cache_symbol(f_sym: str) -> str:
+        """Preserve F&O contract cache keys while mapping equities/indices to Yahoo keys."""
+        upper = str(f_sym or "").upper()
+        if upper.endswith(("FUT", "CE", "PE")):
+            return upper
+        from backend.services.market_data import MarketDataService
+        return MarketDataService._normalise_yf_symbol(f_sym)
+
+    @staticmethod
+    def build_near_next_futures_symbols(ref_date=None) -> List[str]:
+        """Build near-month and next-month NIFTY/BANKNIFTY Fyers futures tickers (<= 4 symbols, max 8)."""
+        from datetime import date
+        from backend.services.expiry_calendar import compute_expiry_schedule
+
+        contracts: List[str] = []
+        seen = set()
+        for underlying in ("NIFTY", "BANKNIFTY"):
+            sched = compute_expiry_schedule(underlying, ref_date=ref_date)
+            for key in ("next_monthly_expiry", "following_monthly_expiry"):
+                raw_dt = sched.get(key)
+                if not raw_dt:
+                    continue
+                dt = date.fromisoformat(str(raw_dt)[:10]) if isinstance(raw_dt, str) else raw_dt
+                ticker = f"NSE:{underlying}{dt.strftime('%y%b').upper()}FUT"
+                if ticker not in seen:
+                    seen.add(ticker)
+                    contracts.append(ticker)
+        return contracts[:8]
+
     async def subscribe_symbols(self, symbols: List[str]) -> None:
         """
         Dynamically subscribe to a list of symbols (e.g. when a user navigates to a chart or watchlist).
@@ -958,7 +1009,7 @@ class FyersStreamService:
                 f_sym = MarketDataService._normalise_symbol(s)
                 if f_sym in self._invalid_symbols or f_sym in MarketDataService._invalid_fyers_symbols:
                     continue
-                yf_sym = MarketDataService._normalise_yf_symbol(f_sym)
+                yf_sym = self._to_cache_symbol(f_sym)
                 self._symbol_map[f_sym] = yf_sym
 
                 if f_sym not in self._subscribed_symbols:

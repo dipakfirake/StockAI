@@ -37,6 +37,12 @@ from backend.core.executors import run_in_ml_executor
 from backend.core.logging_config import get_logger
 from backend.data.ingestion.nse_scraper import nse_scraper
 from backend.models.candle import Candle
+from backend.models.market_foundations import (
+    FnoLotMaster,
+    FuturesDailyBar,
+    OptionIvHistory,
+    StockDeliveryDaily,
+)
 from backend.models.stock import Stock
 
 logger = get_logger(__name__)
@@ -94,11 +100,15 @@ class BhavcopyEquityRecord:
     volume: int
     turnover_rs: float
     delivery_pct: Optional[float]
+    delivery_qty: Optional[int] = None
 
 
-def parse_nse_delivery_csv(csv_text: str) -> Dict[str, float]:
-    """Parse NSE `sec_bhavdata_full_*.csv` returning symbol -> DELIV_PER percentage."""
-    deliv_map: Dict[str, float] = {}
+def parse_nse_delivery_metrics_csv(csv_text: str) -> Dict[str, Dict[str, Any]]:
+    """
+    Parse NSE `sec_bhavdata_full_*.csv` returning symbol ->
+    `{"delivery_pct": float, "delivery_qty": int, "traded_qty": int}` (`U-054`).
+    """
+    deliv_map: Dict[str, Dict[str, Any]] = {}
     if not csv_text:
         return deliv_map
     reader = csv.DictReader(io.StringIO(csv_text))
@@ -111,17 +121,274 @@ def parse_nse_delivery_csv(csv_text: str) -> Dict[str, float]:
         if not sym:
             continue
         deliv_pct = _safe_float(row.get("DELIV_PER"), -1.0)
-        if deliv_pct >= 0.0:
-            # Prefer EQ series over secondary series if both exist
+        deliv_qty = _safe_int(row.get("DELIV_QTY"), 0)
+        traded_qty = _safe_int(row.get("TTL_TRD_QNTY"), 0)
+        if deliv_pct >= 0.0 or deliv_qty > 0:
             if series == "EQ" or sym not in deliv_map:
-                deliv_map[sym] = round(deliv_pct, 2)
+                deliv_map[sym] = {
+                    "delivery_pct": round(deliv_pct, 2) if deliv_pct >= 0.0 else None,
+                    "delivery_qty": deliv_qty if deliv_qty > 0 else None,
+                    "traded_qty": traded_qty,
+                }
     return deliv_map
+
+
+def parse_nse_delivery_csv(csv_text: str) -> Dict[str, float]:
+    """Parse NSE `sec_bhavdata_full_*.csv` returning symbol -> DELIV_PER percentage."""
+    metrics = parse_nse_delivery_metrics_csv(csv_text)
+    return {
+        sym: float(m["delivery_pct"])
+        for sym, m in metrics.items()
+        if m.get("delivery_pct") is not None
+    }
+
+
+def _parse_fo_date(val: Any) -> Optional[date]:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(s[:11].rstrip(", "), fmt).date()
+        except ValueError:
+            continue
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def _canonical_fo_underlying(tckr: str, inst: str) -> str:
+    t = (tckr or "").strip().upper()
+    alias = {
+        "NIFTY": "^NSEI",
+        "NIFTY50": "^NSEI",
+        "BANKNIFTY": "^NSEBANK",
+        "FINNIFTY": "^CNXFIN",
+        "MIDCPNIFTY": "^NSEMDCP50",
+        "NIFTYIT": "^CNXIT",
+        "SENSEX": "^BSESN",
+    }
+    if t in alias:
+        return alias[t]
+    if inst in ("FUTIDX", "IDF", "OPTIDX", "IDO"):
+        return f"^{t}" if not t.startswith("^") else t
+    return f"{t}.NS" if not (t.endswith(".NS") or t.endswith(".BO")) else t
+
+
+def parse_nse_fo_bhavcopy_full_csv(
+    csv_text: str,
+    trade_date: date,
+) -> Dict[str, Any]:
+    """
+    Parse NSE UDiFF (`FinInstrmTp`, `TckrSymb`, `XpryDt`, `ClsPric`, `SttlmPric`,
+    `OpnIntrst`, `ChngInOpnIntrst`, `TtlTradgVol`, `TtlTrfVal`, `NewBrdLotQty`) OR
+    legacy NSE FO Bhavcopy CSV (`U-173`, `U-143`, `U-044`).
+
+    Returns:
+      - `futures_bars`: List[dict] for `futures_daily_bars` (sorted Near=1, Next=2, Far=3 per underlying)
+      - `options_summary`: List[dict] for `option_iv_history` (daily PCR, Call Wall, Put Wall, Max Pain)
+      - `lot_sizes`: Dict[str, int] extracted directly from exchange `NewBrdLotQty`/`MKT_LOT`
+    """
+    if not csv_text:
+        return {"futures_bars": [], "options_summary": [], "lot_sizes": {}}
+
+    reader = csv.DictReader(io.StringIO(csv_text))
+    fut_grouped: Dict[str, List[dict]] = {}
+    opt_agg: Dict[str, Dict[str, Any]] = {}
+    lot_sizes: Dict[str, int] = {}
+
+    for raw_row in reader:
+        row = {str(k).strip(): str(v).strip() for k, v in raw_row.items() if k is not None}
+        inst = str(row.get("FinInstrmTp") or row.get("INSTRUMENT") or "").strip().upper()
+        tckr = str(row.get("TckrSymb") or row.get("SYMBOL") or "").strip().upper()
+        if not inst or not tckr:
+            continue
+
+        underlying = _canonical_fo_underlying(tckr, inst)
+        exp_dt = _parse_fo_date(row.get("XpryDt") or row.get("EXPIRY_DT"))
+        if exp_dt is None:
+            continue
+
+        lot = _safe_int(row.get("NewBrdLotQty") or row.get("MKT_LOT") or row.get("LOT_SIZE"), 0)
+        if lot > 0:
+            lot_sizes[underlying] = lot
+            lot_sizes[tckr] = lot
+
+        is_future = inst in ("FUTIDX", "FUTSTK", "IDF", "STF")
+        is_option = inst in ("OPTIDX", "OPTSTK", "IDO", "STO")
+
+        oi = _safe_int(row.get("OpnIntrst") or row.get("OPEN_INT"), 0)
+        chg_oi = int(round(_safe_float(row.get("ChngInOpnIntrst") or row.get("CHG_IN_OI"), 0.0)))
+        contracts = _safe_int(row.get("TtlTradgVol") or row.get("CONTRACTS"), 0)
+        close_p = _safe_float(row.get("ClsPric") or row.get("CLOSE"), 0.0)
+        settle_p = _safe_float(row.get("SttlmPric") or row.get("SETTLE_PR"), close_p) or close_p
+
+        if "TtlTrfVal" in row:
+            turnover_rs = _safe_float(row.get("TtlTrfVal"), 0.0)
+        else:
+            turnover_rs = _safe_float(row.get("VAL_INLAKH"), 0.0) * 100_000.0
+
+        if is_future:
+            px = close_p if close_p > 0 else settle_p
+            if px <= 0:
+                continue
+            fut_grouped.setdefault(underlying, []).append({
+                "underlying": underlying,
+                "expiry_date": exp_dt,
+                "trade_date": trade_date,
+                "instrument": "FUTIDX" if inst in ("FUTIDX", "IDF") else "FUTSTK",
+                "close": round(px, 4),
+                "settle_price": round(settle_p, 4),
+                "oi": oi,
+                "chg_oi": chg_oi,
+                "contracts": contracts,
+                "turnover_rs": round(turnover_rs, 2),
+                "lot_size": lot if lot > 0 else None,
+            })
+        elif is_option:
+            opt_typ = str(row.get("OptnTp") or row.get("OPTION_TYP") or "").strip().upper()
+            strike = _safe_float(row.get("StrkPric") or row.get("STRIKE_PR"), 0.0)
+            if opt_typ not in ("CE", "PE") or strike <= 0:
+                continue
+            bucket = opt_agg.setdefault(underlying, {
+                "ce_oi": 0, "pe_oi": 0, "ce_vol": 0, "pe_vol": 0,
+                "strikes": {},
+            })
+            if opt_typ == "CE":
+                bucket["ce_oi"] += oi
+                bucket["ce_vol"] += contracts
+            else:
+                bucket["pe_oi"] += oi
+                bucket["pe_vol"] += contracts
+            st_row = bucket["strikes"].setdefault(strike, {"ce_oi": 0, "pe_oi": 0})
+            if opt_typ == "CE":
+                st_row["ce_oi"] += oi
+            else:
+                st_row["pe_oi"] += oi
+
+    futures_bars: List[dict] = []
+    for underlying, rows in fut_grouped.items():
+        # Deduplicate same expiry_date if repeated, keep ascending expiry -> Near=1, Next=2, Far=3
+        by_exp: Dict[date, dict] = {}
+        for r in sorted(rows, key=lambda x: x["expiry_date"]):
+            by_exp[r["expiry_date"]] = r
+        for rank_idx, exp_dt in enumerate(sorted(by_exp.keys())[:3], start=1):
+            item = dict(by_exp[exp_dt])
+            item["expiry_rank"] = rank_idx
+            futures_bars.append(item)
+
+    options_summary: List[dict] = []
+    for underlying, agg in opt_agg.items():
+        ce_oi = int(agg["ce_oi"])
+        pe_oi = int(agg["pe_oi"])
+        ce_vol = int(agg["ce_vol"])
+        pe_vol = int(agg["pe_vol"])
+        if ce_oi <= 0 and pe_oi <= 0:
+            continue
+        pcr_oi = round(pe_oi / max(1, ce_oi), 3)
+        pcr_vol = round(pe_vol / max(1, ce_vol), 3) if (ce_vol > 0 or pe_vol > 0) else pcr_oi
+        strikes_map = agg["strikes"]
+        call_wall = max(strikes_map.keys(), key=lambda s: strikes_map[s]["ce_oi"]) if strikes_map else None
+        put_wall = max(strikes_map.keys(), key=lambda s: strikes_map[s]["pe_oi"]) if strikes_map else None
+        # Exact option-buyer loss / seller max pain strike across active strikes
+        max_pain = None
+        if strikes_map:
+            sorted_st = sorted(strikes_map.keys())[:120]
+            best_pain = None
+            for test_k in sorted_st:
+                pain = 0.0
+                for k, v in strikes_map.items():
+                    if test_k > k:
+                        pain += (test_k - k) * v["ce_oi"]
+                    elif test_k < k:
+                        pain += (k - test_k) * v["pe_oi"]
+                if best_pain is None or pain < best_pain:
+                    best_pain = pain
+                    max_pain = float(test_k)
+        options_summary.append({
+            "symbol": underlying,
+            "trade_date": trade_date,
+            "pcr_oi": pcr_oi,
+            "pcr_vol": pcr_vol,
+            "call_wall": float(call_wall) if call_wall is not None else None,
+            "put_wall": float(put_wall) if put_wall is not None else None,
+            "max_pain": float(max_pain) if max_pain is not None else None,
+        })
+
+    if lot_sizes:
+        try:
+            from backend.services.expiry_calendar import update_dynamic_lot_sizes
+            update_dynamic_lot_sizes(lot_sizes)
+        except Exception:
+            pass
+
+    return {
+        "futures_bars": futures_bars,
+        "options_summary": options_summary,
+        "lot_sizes": lot_sizes,
+    }
+
+
+def parse_nse_bulk_deals_csv(csv_text: str) -> Dict[str, Dict[str, float]]:
+    """Parse NSE daily Bulk/Block Deal CSV returning `{SYM.NS: {"bulk_net_qty", "bulk_net_rs"}}` (`U-069`)."""
+    out: Dict[str, Dict[str, float]] = {}
+    if not csv_text:
+        return out
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for raw_row in reader:
+        row = {str(k).strip().lower(): str(v).strip() for k, v in raw_row.items() if k is not None}
+        sym = str(row.get("symbol") or row.get("tckrsymb") or "").strip().upper()
+        if not sym or not sym.isalnum():
+            continue
+        side_raw = str(row.get("buy / sell") or row.get("buy/sell") or row.get("trade type") or "").strip().upper()
+        qty = _safe_int(row.get("quantity traded") or row.get("quantity") or row.get("qty"), 0)
+        px = _safe_float(row.get("trade price / wght. avg. price") or row.get("price") or row.get("trade price"), 0.0)
+        if qty <= 0:
+            continue
+        sign = 1 if side_raw.startswith("B") else (-1 if side_raw.startswith("S") else 0)
+        if sign == 0:
+            continue
+        key = f"{sym}.NS" if not (sym.endswith(".NS") or sym.endswith(".BO")) else sym
+        bucket = out.setdefault(key, {"bulk_net_qty": 0, "bulk_net_rs": 0.0})
+        bucket["bulk_net_qty"] += sign * qty
+        bucket["bulk_net_rs"] = round(bucket["bulk_net_rs"] + (sign * qty * max(0.0, px)), 2)
+    return out
+
+
+def parse_nse_asm_gsm_csv(csv_text: str) -> Dict[str, str]:
+    """Parse NSE ASM/GSM surveillance CSV returning `{SYM.NS: stage_label}` (`U-046`)."""
+    out: Dict[str, str] = {}
+    if not csv_text:
+        return out
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for raw_row in reader:
+        row = {str(k).strip().lower(): str(v).strip() for k, v in raw_row.items() if k is not None}
+        sym = str(row.get("symbol") or row.get("security") or row.get("tckrsymb") or "").strip().upper()
+        if not sym:
+            continue
+        stage_raw = str(row.get("stage") or row.get("remarks") or row.get("asm stage") or row.get("gsm stage") or "").strip().upper()
+        norm_stage = "STAGE_I"
+        if "GSM" in stage_raw:
+            if "IV" in stage_raw or "4" in stage_raw:
+                norm_stage = "GSM_STAGE_IV"
+            elif "III" in stage_raw or "3" in stage_raw:
+                norm_stage = "GSM_STAGE_III"
+            elif "II" in stage_raw or "2" in stage_raw:
+                norm_stage = "GSM_STAGE_II"
+            else:
+                norm_stage = "GSM_STAGE_I"
+        elif "II" in stage_raw or "STAGE 2" in stage_raw or stage_raw == "2":
+            norm_stage = "STAGE_II"
+        key = f"{sym}.NS" if not (sym.endswith(".NS") or sym.endswith(".BO")) else sym
+        out[key] = norm_stage
+    return out
 
 
 def parse_nse_udiff_csv(
     csv_text: str,
     trade_date: date,
-    deliv_map: Optional[Dict[str, float]] = None,
+    deliv_map: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, BhavcopyEquityRecord]:
     """
     Parse NSE UDiFF CM Bhavcopy CSV into canonical ISIN-keyed equity records.
@@ -163,6 +430,14 @@ def parse_nse_udiff_csv(
         if existing is not None and existing.series == "EQ" and series != "EQ":
             continue
 
+        deliv_entry = deliv_map.get(tckr)
+        if isinstance(deliv_entry, dict):
+            deliv_pct_val = deliv_entry.get("delivery_pct")
+            deliv_qty_val = deliv_entry.get("delivery_qty")
+        else:
+            deliv_pct_val = deliv_entry
+            deliv_qty_val = None
+
         out[key] = BhavcopyEquityRecord(
             symbol=symbol,
             name=name,
@@ -178,7 +453,8 @@ def parse_nse_udiff_csv(
             prev_close=round(prev_c, 4),
             volume=vol,
             turnover_rs=val,
-            delivery_pct=deliv_map.get(tckr),
+            delivery_pct=deliv_pct_val,
+            delivery_qty=deliv_qty_val,
         )
     return out
 
@@ -314,10 +590,10 @@ class BhavcopyService:
                 _safe_get(client, bse_udiff_url),
             )
 
-        deliv_map: Dict[str, float] = {}
+        deliv_map: Dict[str, Any] = {}
         if r_sec is not None:
             try:
-                deliv_map = parse_nse_delivery_csv(r_sec.text)
+                deliv_map = parse_nse_delivery_metrics_csv(r_sec.text)
             except Exception as exc:
                 logger.debug(f"[Bhavcopy] Delivery parse skipped for {trade_date}: {exc}")
 
@@ -344,7 +620,81 @@ class BhavcopyService:
         return list(nse_by_key.values()) + bse_only_records
 
     @staticmethod
-    async def ingest_day(db: AsyncSession, trade_date: date, records: Optional[List[BhavcopyEquityRecord]] = None) -> dict:
+    async def fetch_nse_bulk_block_deals(trade_date: Optional[date] = None) -> Dict[str, Dict[str, float]]:
+        """Download and merge NSE daily Bulk & Block Deals CSV archives (12h cached, 0 per-symbol hits, `U-069`)."""
+        from backend.core.cache import cache_get, cache_set
+        dt = trade_date or date.today()
+        ck = f"nse_bulk_block:{dt.isoformat()}"
+        cached = await cache_get(ck)
+        if isinstance(cached, dict):
+            return cached
+        merged: Dict[str, Dict[str, float]] = {}
+        urls = (
+            "https://nsearchives.nseindia.com/content/equities/bulk.csv",
+            "https://nsearchives.nseindia.com/content/equities/block.csv",
+        )
+        try:
+            async with httpx.AsyncClient(headers=_ARCHIVE_HEADERS, timeout=6.0, follow_redirects=True) as client:
+                resps = await asyncio.gather(*(client.get(u) for u in urls), return_exceptions=True)
+            for resp in resps:
+                if hasattr(resp, "status_code") and resp.status_code == 200 and resp.text:
+                    parsed = parse_nse_bulk_deals_csv(resp.text)
+                    for sym, stats in parsed.items():
+                        b = merged.setdefault(sym, {"bulk_net_qty": 0, "bulk_net_rs": 0.0})
+                        b["bulk_net_qty"] += int(stats.get("bulk_net_qty") or 0)
+                        b["bulk_net_rs"] = round(b["bulk_net_rs"] + float(stats.get("bulk_net_rs") or 0.0), 2)
+        except Exception as exc:
+            logger.debug(f"[Bhavcopy] Bulk/Block deals fetch skipped cleanly: {exc}")
+        await cache_set(ck, merged, ttl=43200 if merged else 3600)
+        return merged
+
+    @staticmethod
+    async def fetch_nse_surveillance_list() -> Dict[str, str]:
+        """Download cached NSE ASM/GSM surveillance security list once per 12h (`U-046`)."""
+        from backend.core.cache import cache_get, cache_set
+        ck = "nse_surveillance_asm_gsm:v1"
+        cached = await cache_get(ck)
+        if isinstance(cached, dict):
+            return cached
+        out: Dict[str, str] = {}
+        try:
+            session = await nse_scraper.get_session()
+            for ep in (
+                "https://www.nseindia.com/api/report-asm",
+                "https://www.nseindia.com/api/report-gsm",
+            ):
+                try:
+                    async with session.get(ep, timeout=5) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            rows = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                            for r in rows:
+                                if not isinstance(r, dict):
+                                    continue
+                                sym = str(r.get("symbol") or "").strip().upper()
+                                if not sym:
+                                    continue
+                                stg = str(r.get("stage") or r.get("remarks") or ("GSM_STAGE_I" if "gsm" in ep else "STAGE_I")).strip().upper()
+                                if "II" in stg or "2" in stg:
+                                    norm_s = "GSM_STAGE_II" if "gsm" in ep else "STAGE_II"
+                                else:
+                                    norm_s = "GSM_STAGE_I" if "gsm" in ep else "STAGE_I"
+                                out[f"{sym}.NS"] = norm_s
+                except Exception:
+                    continue
+        except Exception as exc:
+            logger.debug(f"[Bhavcopy] Surveillance fetch skipped cleanly: {exc}")
+        await cache_set(ck, out, ttl=43200 if out else 3600)
+        return out
+
+    @staticmethod
+    async def ingest_day(
+        db: AsyncSession,
+        trade_date: date,
+        records: Optional[List[BhavcopyEquityRecord]] = None,
+        bulk_map: Optional[Dict[str, Dict[str, float]]] = None,
+        surveillance_map: Optional[Dict[str, str]] = None,
+    ) -> dict:
         """
         Persist one trading day's NSE + BSE Bhavcopy records into `stocks` and `candles`
         with automatic split/bonus price adjustment and bulk SQL efficiency.
@@ -399,6 +749,9 @@ class BhavcopyService:
         now_utc = datetime.now(timezone.utc)
         stock_payloads: List[dict] = []
         candle_payloads: List[dict] = []
+        delivery_payloads: List[dict] = []
+        bulk_lookup = bulk_map or {}
+        surv_lookup = surveillance_map or {}
 
         for rec in records:
             turnover_cr = round(rec.turnover_rs / 10_000_000.0, 4) if rec.turnover_rs > 0 else 0.0
@@ -411,6 +764,11 @@ class BhavcopyService:
             is_newer_or_equal = not prev_date_str or date_str >= prev_date_str
             # Exponential smoothing of 20D turnover in Crores without expensive historical scans
             smoothed_turnover = round((prev_avg * 0.90) + (turnover_cr * 0.10), 4) if prev_avg is not None else turnover_cr
+            is_t2t_flag = rec.series in {"BE", "BZ", "T", "XT"}
+            surv_stage = surv_lookup.get(rec.symbol)
+            deliv_qty_val = rec.delivery_qty
+            deliv_val_rs = round(float(deliv_qty_val) * float(rec.close), 2) if (deliv_qty_val and deliv_qty_val > 0) else None
+            b_stats = bulk_lookup.get(rec.symbol) or {}
 
             stock_payloads.append({
                 "symbol": rec.symbol,
@@ -421,6 +779,10 @@ class BhavcopyService:
                 "series": rec.series,
                 "last_close": rec.close if is_newer_or_equal else (float(prev_close_db) if prev_close_db is not None else rec.close),
                 "delivery_pct": rec.delivery_pct if is_newer_or_equal else prev_deliv,
+                "delivery_qty": deliv_qty_val if is_newer_or_equal else None,
+                "delivery_value_rs": deliv_val_rs if is_newer_or_equal else None,
+                "surveillance_stage": surv_stage,
+                "is_t2t": is_t2t_flag,
                 "avg_turnover_cr": smoothed_turnover if is_newer_or_equal else (prev_avg if prev_avg is not None else turnover_cr),
                 "last_bhavcopy_date": date_str if is_newer_or_equal else prev_date_str,
                 "is_active": True,
@@ -436,6 +798,37 @@ class BhavcopyService:
                 "close": Decimal(str(round(rec.close, 4))),
                 "volume": int(rec.volume),
             })
+            delivery_payloads.append({
+                "symbol": rec.symbol,
+                "trade_date": trade_date,
+                "close": round(rec.close, 4),
+                "volume": int(rec.volume),
+                "delivery_qty": deliv_qty_val,
+                "delivery_pct": rec.delivery_pct,
+                "delivery_value_rs": deliv_val_rs,
+                "turnover_rs": round(rec.turnover_rs, 2) if rec.turnover_rs else None,
+                "series": rec.series,
+                "is_t2t": is_t2t_flag,
+                "asm_gsm_stage": surv_stage,
+                "bulk_net_qty": int(b_stats["bulk_net_qty"]) if "bulk_net_qty" in b_stats else None,
+                "bulk_net_rs": float(b_stats["bulk_net_rs"]) if "bulk_net_rs" in b_stats else None,
+                "created_at": now_utc,
+            })
+
+        has_delivery_table = False
+        try:
+            if dialect != "postgresql":
+                chk = (
+                    await db.execute(
+                        text("SELECT name FROM sqlite_master WHERE type='table' AND name='stock_delivery_daily'")
+                    )
+                ).scalar_one_or_none()
+                has_delivery_table = chk is not None
+            else:
+                chk = (await db.execute(text("SELECT to_regclass('public.stock_delivery_daily')"))).scalar_one_or_none()
+                has_delivery_table = chk is not None
+        except Exception:
+            has_delivery_table = False
 
         if dialect == "postgresql":
             for chunk in _chunked(stock_payloads, 500):
@@ -450,6 +843,10 @@ class BhavcopyService:
                         "series": stmt.excluded.series,
                         "last_close": stmt.excluded.last_close,
                         "delivery_pct": stmt.excluded.delivery_pct,
+                        "delivery_qty": stmt.excluded.delivery_qty,
+                        "delivery_value_rs": stmt.excluded.delivery_value_rs,
+                        "surveillance_stage": stmt.excluded.surveillance_stage,
+                        "is_t2t": stmt.excluded.is_t2t,
                         "avg_turnover_cr": stmt.excluded.avg_turnover_cr,
                         "last_bhavcopy_date": stmt.excluded.last_bhavcopy_date,
                         "is_active": True,
@@ -471,6 +868,27 @@ class BhavcopyService:
                     },
                 )
                 await db.execute(c_stmt)
+
+            if has_delivery_table:
+                for chunk in _chunked(delivery_payloads, 500):
+                    d_stmt = pg_insert(StockDeliveryDaily).values(chunk)
+                    d_stmt = d_stmt.on_conflict_do_update(
+                        index_elements=["symbol", "trade_date"],
+                        set_={
+                            "close": d_stmt.excluded.close,
+                            "volume": d_stmt.excluded.volume,
+                            "delivery_qty": d_stmt.excluded.delivery_qty,
+                            "delivery_pct": d_stmt.excluded.delivery_pct,
+                            "delivery_value_rs": d_stmt.excluded.delivery_value_rs,
+                            "turnover_rs": d_stmt.excluded.turnover_rs,
+                            "series": d_stmt.excluded.series,
+                            "is_t2t": d_stmt.excluded.is_t2t,
+                            "asm_gsm_stage": d_stmt.excluded.asm_gsm_stage,
+                            "bulk_net_qty": d_stmt.excluded.bulk_net_qty,
+                            "bulk_net_rs": d_stmt.excluded.bulk_net_rs,
+                        },
+                    )
+                    await db.execute(d_stmt)
         else:
             # SQLite-safe upsert path for automated unit & DR tests
             from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -487,6 +905,10 @@ class BhavcopyService:
                         "series": stmt.excluded.series,
                         "last_close": stmt.excluded.last_close,
                         "delivery_pct": stmt.excluded.delivery_pct,
+                        "delivery_qty": stmt.excluded.delivery_qty,
+                        "delivery_value_rs": stmt.excluded.delivery_value_rs,
+                        "surveillance_stage": stmt.excluded.surveillance_stage,
+                        "is_t2t": stmt.excluded.is_t2t,
                         "avg_turnover_cr": stmt.excluded.avg_turnover_cr,
                         "last_bhavcopy_date": stmt.excluded.last_bhavcopy_date,
                         "is_active": True,
@@ -509,13 +931,300 @@ class BhavcopyService:
                 )
                 await db.execute(c_stmt)
 
+            if has_delivery_table:
+                for chunk in _chunked(delivery_payloads, 200):
+                    d_stmt = sqlite_insert(StockDeliveryDaily).values(chunk)
+                    d_stmt = d_stmt.on_conflict_do_update(
+                        index_elements=["symbol", "trade_date"],
+                        set_={
+                            "close": d_stmt.excluded.close,
+                            "volume": d_stmt.excluded.volume,
+                            "delivery_qty": d_stmt.excluded.delivery_qty,
+                            "delivery_pct": d_stmt.excluded.delivery_pct,
+                            "delivery_value_rs": d_stmt.excluded.delivery_value_rs,
+                            "turnover_rs": d_stmt.excluded.turnover_rs,
+                            "series": d_stmt.excluded.series,
+                            "is_t2t": d_stmt.excluded.is_t2t,
+                            "asm_gsm_stage": d_stmt.excluded.asm_gsm_stage,
+                            "bulk_net_qty": d_stmt.excluded.bulk_net_qty,
+                            "bulk_net_rs": d_stmt.excluded.bulk_net_rs,
+                        },
+                    )
+                    await db.execute(d_stmt)
+
         await db.commit()
         return {
             "trade_date": date_str,
             "stocks_upserted": len(stock_payloads),
             "candles_upserted": len(candle_payloads),
+            "delivery_rows_upserted": len(delivery_payloads) if has_delivery_table else 0,
             "splits_adjusted": splits_adjusted,
         }
+
+    @staticmethod
+    async def fetch_fo_bhavcopy_csv(trade_date: date) -> Optional[str]:
+        """Download NSE F&O UDiFF Bhavcopy ZIP (1 HTTP request/day) cleanly using Chrome UA (`U-173`)."""
+        ymd = trade_date.strftime("%Y%m%d")
+        mon_up = trade_date.strftime("%b").upper()
+        yy = trade_date.strftime("%Y")
+        dmy_mon = trade_date.strftime("%d%b%Y").upper()
+        urls = (
+            f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip",
+            f"https://nsearchives.nseindia.com/content/historical/DERIVATIVES/{yy}/{mon_up}/fo{dmy_mon}bhav.csv.zip",
+        )
+        try:
+            async with httpx.AsyncClient(headers=_ARCHIVE_HEADERS, timeout=18.0, follow_redirects=True) as client:
+                for u in urls:
+                    try:
+                        resp = await client.get(u)
+                        if resp.status_code == 200 and resp.content:
+                            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                                csv_name = zf.namelist()[0]
+                                return zf.read(csv_name).decode("utf-8-sig", errors="replace")
+                    except Exception:
+                        continue
+        except Exception as exc:
+            logger.debug(f"[FO Bhavcopy] Download skipped for {trade_date}: {exc}")
+        return None
+
+    @staticmethod
+    async def ingest_fo_day(
+        db: AsyncSession,
+        trade_date: date,
+        csv_text: Optional[str] = None,
+    ) -> dict:
+        """Parse and persist daily NSE FO Bhavcopy Futures, Options Summary, and Lot Sizes (`U-173`, `U-143`)."""
+        if csv_text is None:
+            csv_text = await BhavcopyService.fetch_fo_bhavcopy_csv(trade_date)
+        if not csv_text:
+            return {"trade_date": trade_date.isoformat(), "futures_upserted": 0, "options_upserted": 0, "lots_synced": 0}
+
+        parsed = parse_nse_fo_bhavcopy_full_csv(csv_text, trade_date)
+        fut_bars = parsed.get("futures_bars") or []
+        opt_rows = parsed.get("options_summary") or []
+        lot_sizes = parsed.get("lot_sizes") or {}
+
+        bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
+        dialect = bind.dialect.name if bind is not None else "postgresql"
+        ins = pg_insert if dialect == "postgresql" else None
+        if ins is None:
+            from sqlalchemy.dialects.sqlite import insert as ins
+
+        now_utc = datetime.now(timezone.utc)
+        for chunk in _chunked([{**r, "created_at": now_utc} for r in fut_bars], 300):
+            stmt = ins(FuturesDailyBar).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["underlying", "expiry_date", "trade_date"],
+                set_={
+                    "instrument": stmt.excluded.instrument,
+                    "expiry_rank": stmt.excluded.expiry_rank,
+                    "close": stmt.excluded.close,
+                    "settle_price": stmt.excluded.settle_price,
+                    "oi": stmt.excluded.oi,
+                    "chg_oi": stmt.excluded.chg_oi,
+                    "contracts": stmt.excluded.contracts,
+                    "turnover_rs": stmt.excluded.turnover_rs,
+                    "lot_size": stmt.excluded.lot_size,
+                },
+            )
+            await db.execute(stmt)
+
+        for chunk in _chunked([{**r, "created_at": now_utc} for r in opt_rows], 300):
+            o_stmt = ins(OptionIvHistory).values(chunk)
+            o_stmt = o_stmt.on_conflict_do_update(
+                index_elements=["symbol", "trade_date"],
+                set_={
+                    "pcr_oi": o_stmt.excluded.pcr_oi,
+                    "pcr_vol": o_stmt.excluded.pcr_vol,
+                    "call_wall": o_stmt.excluded.call_wall,
+                    "put_wall": o_stmt.excluded.put_wall,
+                    "max_pain": o_stmt.excluded.max_pain,
+                },
+            )
+            await db.execute(o_stmt)
+
+        lot_payloads: List[dict] = []
+        seen_sym: set[str] = set()
+        for sym_k, lot_val in lot_sizes.items():
+            if not (sym_k.endswith(".NS") or sym_k.startswith("^")):
+                continue
+            if sym_k in seen_sym:
+                continue
+            seen_sym.add(sym_k)
+            lot_payloads.append({
+                "symbol": sym_k,
+                "underlying": sym_k.replace(".NS", "").replace("^", ""),
+                "instrument_type": "FUTIDX" if sym_k.startswith("^") else "FUTSTK",
+                "lot_size": int(lot_val),
+                "exchange": "NSE",
+                "effective_month": trade_date.strftime("%Y-%m"),
+                "updated_at": now_utc,
+            })
+
+        for chunk in _chunked(lot_payloads, 200):
+            l_stmt = ins(FnoLotMaster).values(chunk)
+            l_stmt = l_stmt.on_conflict_do_update(
+                index_elements=["symbol"],
+                set_={
+                    "lot_size": l_stmt.excluded.lot_size,
+                    "effective_month": l_stmt.excluded.effective_month,
+                    "updated_at": l_stmt.excluded.updated_at,
+                },
+            )
+            await db.execute(l_stmt)
+
+        await db.commit()
+        return {
+            "trade_date": trade_date.isoformat(),
+            "futures_upserted": len(fut_bars),
+            "options_upserted": len(opt_rows),
+            "lots_synced": len(lot_payloads),
+        }
+
+    @staticmethod
+    async def get_delivery_zscore_map(
+        db: Optional[AsyncSession],
+        symbols: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Compute 20D Z-score of delivery rupee value + 5D net institutional bulk deal flow (`U-054`, `U-069`)
+        from `stock_delivery_daily` in a single batch query.
+        """
+        out: Dict[str, Dict[str, Any]] = {}
+        if not symbols or db is None:
+            return out
+        try:
+            since_d = date.today() - timedelta(days=45)
+            rows = (
+                await db.execute(
+                    select(
+                        StockDeliveryDaily.symbol,
+                        StockDeliveryDaily.trade_date,
+                        StockDeliveryDaily.delivery_pct,
+                        StockDeliveryDaily.delivery_value_rs,
+                        StockDeliveryDaily.is_t2t,
+                        StockDeliveryDaily.asm_gsm_stage,
+                        StockDeliveryDaily.bulk_net_qty,
+                        StockDeliveryDaily.bulk_net_rs,
+                    )
+                    .where(StockDeliveryDaily.symbol.in_(symbols), StockDeliveryDaily.trade_date >= since_d)
+                    .order_by(StockDeliveryDaily.symbol, StockDeliveryDaily.trade_date)
+                )
+            ).all()
+            grouped: Dict[str, list] = {}
+            for r in rows:
+                grouped.setdefault(r[0], []).append(r)
+
+            for sym, srows in grouped.items():
+                latest = srows[-1]
+                dvals = [float(x[3]) for x in srows if x[3] is not None and x[3] > 0]
+                deliv_z = 0.0
+                if len(dvals) >= 6:
+                    hist = np.array(dvals[:-1], dtype=np.float64)
+                    sd = float(np.std(hist))
+                    if sd > 1.0:
+                        deliv_z = round((float(dvals[-1]) - float(np.mean(hist))) / sd, 3)
+                bulk_5d_rs = sum(float(x[7] or 0.0) for x in srows[-5:])
+                out[sym] = {
+                    "delivery_pct": float(latest[2]) if latest[2] is not None else None,
+                    "delivery_value_z": deliv_z,
+                    "is_t2t": bool(latest[4]),
+                    "surveillance_stage": latest[5],
+                    "bulk_net_5d_rs": round(bulk_5d_rs, 2),
+                }
+        except Exception as exc:
+            logger.debug(f"[Bhavcopy] get_delivery_zscore_map skipped cleanly: {exc}")
+        return out
+
+    @staticmethod
+    async def get_futures_db_context(
+        db: Optional[AsyncSession],
+        symbols: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Build live-calibrated Futures contract context (`futures_price`, `near_oi`, `next_oi`,
+        `oi_change_pct`, `oi_3d_pct`, `oi_5d_pct`, `oi_intensity_ratio`, `rollover_pct`,
+        `rollover_spread`, `lot_size`) from `futures_daily_bars` (`U-173`..`U-177`).
+        """
+        out: Dict[str, Dict[str, Any]] = {}
+        if not symbols or db is None:
+            return out
+        try:
+            since_d = date.today() - timedelta(days=40)
+            rows = (
+                await db.execute(
+                    select(
+                        FuturesDailyBar.underlying,
+                        FuturesDailyBar.trade_date,
+                        FuturesDailyBar.expiry_rank,
+                        FuturesDailyBar.close,
+                        FuturesDailyBar.oi,
+                        FuturesDailyBar.chg_oi,
+                        FuturesDailyBar.lot_size,
+                        FuturesDailyBar.mwpl_used_pct,
+                    )
+                    .where(FuturesDailyBar.underlying.in_(symbols), FuturesDailyBar.trade_date >= since_d)
+                    .order_by(FuturesDailyBar.underlying, FuturesDailyBar.trade_date, FuturesDailyBar.expiry_rank)
+                )
+            ).all()
+
+            by_sym_date: Dict[str, Dict[date, Dict[int, dict]]] = {}
+            for u, td, rank, cls, oi, chg_oi, lot, mwpl in rows:
+                by_sym_date.setdefault(u, {}).setdefault(td, {})[int(rank)] = {
+                    "close": float(cls),
+                    "oi": int(oi or 0),
+                    "chg_oi": int(chg_oi or 0),
+                    "lot_size": lot,
+                    "mwpl_used_pct": float(mwpl or 0.0),
+                }
+
+            for sym, dmap in by_sym_date.items():
+                dates_sorted = sorted(dmap.keys())
+                if not dates_sorted:
+                    continue
+                latest_d = dates_sorted[-1]
+                ranks_latest = dmap[latest_d]
+                near_now = ranks_latest.get(1)
+                if not near_now:
+                    continue
+                next_now = ranks_latest.get(2)
+                near_oi = near_now["oi"]
+                next_oi = next_now["oi"] if next_now else 0
+                prev_oi = max(1, near_oi - near_now["chg_oi"])
+                oi_1d_pct = round((near_now["chg_oi"] / prev_oi) * 100.0, 2) if near_oi > 0 else 0.0
+
+                near_hist = [dmap[d][1] for d in dates_sorted if 1 in dmap[d]]
+                oi_3d_pct = oi_1d_pct
+                if len(near_hist) >= 4 and near_hist[-4]["oi"] > 0:
+                    oi_3d_pct = round(((near_oi - near_hist[-4]["oi"]) / near_hist[-4]["oi"]) * 100.0, 2)
+                oi_5d_pct = oi_3d_pct
+                if len(near_hist) >= 6 and near_hist[-6]["oi"] > 0:
+                    oi_5d_pct = round(((near_oi - near_hist[-6]["oi"]) / near_hist[-6]["oi"]) * 100.0, 2)
+
+                abs_deltas = [abs(h["chg_oi"]) for h in near_hist[:-1]]
+                avg_abs_delta = float(np.mean(abs_deltas[-20:])) if abs_deltas else 0.0
+                oi_intensity = round(abs(near_now["chg_oi"]) / avg_abs_delta, 2) if avg_abs_delta > 0 else 1.0
+
+                tot_oi = near_oi + next_oi
+                rollover_pct = round((next_oi / tot_oi) * 100.0, 2) if tot_oi > 0 and next_now else 0.0
+                rollover_spread = round(next_now["close"] - near_now["close"], 2) if next_now else 0.0
+
+                out[sym] = {
+                    "futures_price": near_now["close"],
+                    "near_oi": near_oi,
+                    "next_oi": next_oi if next_now else None,
+                    "oi_change_pct": oi_1d_pct,
+                    "oi_3d_pct": oi_3d_pct,
+                    "oi_5d_pct": oi_5d_pct,
+                    "oi_intensity_ratio": oi_intensity,
+                    "rollover_pct": rollover_pct,
+                    "rollover_spread": rollover_spread,
+                    "lot_size": near_now["lot_size"],
+                    "mwpl_used_pct": near_now["mwpl_used_pct"],
+                }
+        except Exception as exc:
+            logger.debug(f"[Bhavcopy] get_futures_db_context skipped cleanly: {exc}")
+        return out
 
     @staticmethod
     async def sync_recent_bhavcopy(
@@ -558,20 +1267,43 @@ class BhavcopyService:
                 cursor -= timedelta(days=1)
 
             candidates.reverse()
+            # Fetch cached market-wide bulk/block deals & surveillance list (<= 3 requests total, 12h cached)
+            bulk_map, surv_map = await asyncio.gather(
+                BhavcopyService.fetch_nse_bulk_block_deals(candidates[-1] if candidates else date.today()),
+                BhavcopyService.fetch_nse_surveillance_list(),
+            )
             synced = []
+            fo_synced = []
             for d in candidates:
-                if not force_reingest and d in existing_dates:
-                    continue
-                res = await BhavcopyService.ingest_day(db, d)
-                if res["candles_upserted"] > 0:
-                    synced.append(res)
+                if force_reingest or d not in existing_dates:
+                    is_latest = bool(candidates and d == candidates[-1])
+                    res = await BhavcopyService.ingest_day(
+                        db,
+                        d,
+                        bulk_map=bulk_map if is_latest else None,
+                        surveillance_map=surv_map if is_latest else None,
+                    )
+                    if res["candles_upserted"] > 0:
+                        synced.append(res)
+                # Ensure FO Bhavcopy & Lot sizes are also synced for recent days if missing
+                fo_exists = (
+                    await db.execute(
+                        select(FuturesDailyBar.underlying).where(FuturesDailyBar.trade_date == d).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if force_reingest or fo_exists is None:
+                    fo_res = await BhavcopyService.ingest_fo_day(db, d)
+                    if fo_res["futures_upserted"] > 0:
+                        fo_synced.append(fo_res)
                 if pace_seconds > 0:
                     await asyncio.sleep(pace_seconds)
 
             return {
                 "checked_days": len(candidates),
                 "days_ingested": len(synced),
+                "fo_days_ingested": len(fo_synced),
                 "details": synced,
+                "fo_details": fo_synced,
             }
 
     @staticmethod

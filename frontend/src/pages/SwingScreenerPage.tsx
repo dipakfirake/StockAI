@@ -67,6 +67,8 @@ interface SwingStock {
   best_buy_reach_prob?: number
   t2_hit_prob_at_best_buy?: number
   position_size_pct?: number
+  risk_normalized_capital_inr?: number
+  macro_regime?: string
   high_profit_rank_score?: number
   qualitative_summary?: string[]
   professional_advisory?: {
@@ -91,6 +93,7 @@ interface SwingStock {
 interface ScreenerResponse {
   timestamp: string
   sector: string
+  macro_regime?: string
   stocks_scanned: number
   setups_found: number
   summary: {
@@ -525,6 +528,7 @@ export default function SwingScreenerPage() {
         </div>
 
         <div className="mobile-w-100" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {activeCategory === 'EQUITY' && (
           <select
             className="input"
             value={sector}
@@ -544,6 +548,7 @@ export default function SwingScreenerPage() {
               <option key={opt.id} value={opt.id}>{opt.label}</option>
             ))}
           </select>
+          )}
 
           <button
             onClick={() => activeCategory === 'EQUITY' ? fetchScreener(true) : loadCategoryScanner(activeCategory)}
@@ -676,7 +681,15 @@ export default function SwingScreenerPage() {
                       {activeCategory === 'FUTURES' && item.contract_metrics && item.risk_advisor && (
                         <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: 12, background: 'var(--color-bg-secondary)', padding: 10, borderRadius: 8 }}>
                           <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>{item.contract_metrics.oi_change_pct ? 'OI Quadrant' : 'Inst. Flow'}</div><div>{item.contract_metrics.oi_change_pct ? item.contract_metrics.oi_quadrant : (item.contract_metrics.flow_label || item.contract_metrics.oi_quadrant)}</div></div>
-                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>CoC / Basis</div><div>{item.contract_metrics.cost_of_carry_annual_pct}%</div></div>
+                          <div>
+                            <div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>CoC / vs T-Bill</div>
+                            <div>
+                              {item.contract_metrics.cost_of_carry_annual_pct}%
+                              {item.contract_metrics.cost_of_carry_vs_tbill_pct !== undefined ? ` (${item.contract_metrics.cost_of_carry_vs_tbill_pct >= 0 ? '+' : ''}${item.contract_metrics.cost_of_carry_vs_tbill_pct}%)` : ''}
+                            </div>
+                          </div>
+                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Basis / Rollover</div><div style={{ fontSize: 11 }}>{item.contract_metrics.basis_regime || 'FAIR'} · {item.contract_metrics.rollover_signal || 'NORMAL'}</div></div>
+                          <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>3D OI / Intensity</div><div>{item.contract_metrics.oi_3d_pct ?? 0}% · {item.contract_metrics.oi_intensity_ratio ?? 1}x</div></div>
                           <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Est. Margin</div><div>₹{Number(item.risk_advisor.estimated_margin_inr || 0).toLocaleString('en-IN')}</div></div>
                           <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>MTM Reserve</div><div>₹{Number(item.risk_advisor.recommended_mtm_buffer_inr || 0).toLocaleString('en-IN')}</div></div>
                         </div>
@@ -712,6 +725,33 @@ export default function SwingScreenerPage() {
 
       {activeCategory === 'EQUITY' && (
       <>
+
+      {data?.macro_regime && (
+        <div
+          className="card"
+          style={{
+            marginBottom: 12,
+            padding: '9px 14px',
+            borderLeft: `3px solid ${String(data.macro_regime).includes('BEAR') ? 'var(--color-bearish)' : String(data.macro_regime).includes('BULL') ? 'var(--color-bullish)' : 'var(--color-neutral)'}`,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
+            fontSize: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontWeight: 700, color: 'var(--color-text-primary)' }}>Macro Gate:</span>
+            <span className="mono" style={{ fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+              {data.macro_regime}
+            </span>
+          </div>
+          <span style={{ color: 'var(--color-text-muted)' }}>
+            Volatility-normalized 1% portfolio risk sizing enabled alongside ₹1L model
+          </span>
+        </div>
+      )}
 
       {/* Live Scan Progress Strip (shows real-time worker stage, stock counter & elapsed timer) */}
       {scanProgress !== null && (
@@ -1089,8 +1129,13 @@ export default function SwingScreenerPage() {
                         onClick={() => navigate('/chart', { state: { symbol: stock.symbol } })}
                         style={{ fontSize: 16, fontWeight: 700, color: 'var(--color-text-primary)', cursor: 'pointer' }}
                       >
-                        {stock.symbol.replace('.NS', '')}
+                        {stock.symbol.replace(/\.(NS|BO)$/i, '')}
                       </span>
+                      {stock.symbol.toUpperCase().endsWith('.BO') && (
+                        <span style={{ fontSize: 9.5, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)', color: 'var(--color-text-muted)', padding: '1px 5px', borderRadius: 4, fontWeight: 700 }}>
+                          BSE
+                        </span>
+                      )}
                       <span className={`badge ${isBuy ? 'badge-buy' : isSell ? 'badge-sell' : 'badge-hold'}`} style={{ fontSize: 11, padding: '2px 8px' }}>
                         {stock.action}
                       </span>
@@ -1236,6 +1281,9 @@ export default function SwingScreenerPage() {
                         {stock.expected_value_pct !== undefined && (
                           <div className="mono" style={{ color: 'var(--color-text-secondary)', marginBottom: 4 }}>
                             Win Prob: {((stock.calibrated_win_prob ?? 0) * 100).toFixed(0)}% | Direct T2 Hit: {((stock.t2_hit_prob_at_best_buy ?? stock.calibrated_win_prob ?? 0) * 100).toFixed(0)}% | Pre-Buy Fill: {((stock.best_buy_reach_prob ?? 0) * 100).toFixed(0)}% | Net EV: {stock.expected_value_pct >= 0 ? '+' : ''}{stock.expected_value_pct.toFixed(2)}% | Size: {(stock.position_size_pct ?? 5).toFixed(1)}%
+                            {typeof stock.risk_normalized_capital_inr === 'number' && stock.risk_normalized_capital_inr > 0
+                              ? ` | 1% Risk Cap: ₹${Math.round(stock.risk_normalized_capital_inr).toLocaleString('en-IN')}`
+                              : ''}
                           </div>
                         )}
                         {plan.entry_zone && <div><strong style={{ color: 'var(--color-text-secondary)' }}>Zone:</strong> {plan.entry_zone}</div>}

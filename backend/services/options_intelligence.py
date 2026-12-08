@@ -208,7 +208,10 @@ class OptionsIntelligenceService:
     @staticmethod
     def compute_effective_iv(symbol: str, candles: List[dict], vix_level: float = 15.0) -> float:
         """Compute underlying-specific annualized implied vol baseline from HV20 and India VIX."""
-        is_index = symbol.upper() in ("^NSEI", "^NSEBANK", "^CNXIT", "^FINNIFTY", "^BSESN", "NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX")
+        is_index = symbol.upper() in (
+            "^NSEI", "^NSEBANK", "^CNXIT", "^FINNIFTY", "^CNXFIN", "^NSEMDCP50",
+            "^CNXAUTO", "^BSESN", "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX",
+        )
         if is_index or not candles or len(candles) < 20:
             return float(vix_level)
         fdf = extract_options_features(candles, vix_level=vix_level)
@@ -237,7 +240,10 @@ class OptionsIntelligenceService:
         latest = fdf.iloc[-1]
         X = np.asarray([latest[OPTIONS_FEATURES].to_numpy(dtype=np.float32)], dtype=np.float32)
         hv20 = float(latest["hv_20"])
-        is_index = symbol.upper() in ("^NSEI", "^NSEBANK", "^CNXIT", "^FINNIFTY", "^BSESN", "NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX")
+        is_index = symbol.upper() in (
+            "^NSEI", "^NSEBANK", "^CNXIT", "^FINNIFTY", "^CNXFIN", "^NSEMDCP50",
+            "^CNXAUTO", "^BSESN", "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX",
+        )
         effective_iv = float(vix_level) if is_index else max(float(vix_level), min(65.0, hv20 * 1.08))
 
         if chain_data is None:

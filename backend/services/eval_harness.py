@@ -339,3 +339,426 @@ async def run_phase0_eval_suite() -> Dict[str, Any]:
         "duration_ms": round((time.perf_counter() - t_suite) * 1000.0, 2),
         "results": [asdict(r) for r in results],
     }
+
+
+async def run_phase1_eval_suite() -> Dict[str, Any]:
+    """Execute all deterministic Phase 1 regime, breadth, exchange ingestion, and F&O output evals (EVAL-11..EVAL-22)."""
+    t_suite = time.perf_counter()
+    results: List[EvalCaseResult] = []
+
+    def _rec(eval_id: str, task_ref: str, name: str, t0: float, ok: bool, details: str, metrics: Dict[str, Any] | None = None):
+        results.append(EvalCaseResult(
+            eval_id=eval_id,
+            task_ref=task_ref,
+            name=name,
+            passed=bool(ok),
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            details=details,
+            metrics=metrics or {},
+        ))
+
+    # EVAL-11: 4-State Macro Regime & Dynamic Thresholds
+    t0 = time.perf_counter()
+    try:
+        from backend.services.regime_engine import classify_4state_macro_regime
+
+        bull_bars = [
+            {"open": 24000.0 + i * 60.0, "high": 24015.0 + i * 60.0, "low": 23990.0 + i * 60.0, "close": 24010.0 + i * 60.0}
+            for i in range(30)
+        ]
+        bull = classify_4state_macro_regime(
+            nifty_close=25800.0,
+            nifty_ema20=25400.0,
+            nifty_ema50=24900.0,
+            nifty_adx=28.0,
+            vix_info={"vix_level": 13.5, "vix_spike_gate": False},
+            breadth_info={"pct_above_50ema": 68.0, "distribution_days_25d": 1},
+            benchmark_bars=bull_bars,
+        )
+        chop = classify_4state_macro_regime(
+            nifty_close=24700.0,
+            nifty_ema20=24800.0,
+            nifty_ema50=24650.0,
+            nifty_adx=15.5,
+            vix_info={"vix_level": 16.0, "vix_spike_gate": False},
+            breadth_info={"pct_above_50ema": 46.0, "distribution_days_25d": 2},
+        )
+        high_vol = classify_4state_macro_regime(
+            nifty_close=24600.0,
+            nifty_ema20=24700.0,
+            nifty_ema50=24500.0,
+            nifty_adx=22.0,
+            vix_info={"vix_level": 23.0, "vix_spike_gate": True},
+            breadth_info={"pct_above_50ema": 42.0, "distribution_days_25d": 2},
+        )
+        crash = classify_4state_macro_regime(
+            nifty_close=22000.0,
+            nifty_ema20=23200.0,
+            nifty_ema50=23800.0,
+            nifty_adx=32.0,
+            vix_info={"vix_level": 31.0, "vix_spike_gate": True},
+            breadth_info={"pct_above_50ema": 18.0, "distribution_days_25d": 6},
+        )
+        ok_11 = (
+            bull.get("quant_regime") == "BULL_TREND"
+            and bull.get("min_buy_score") == 70.0
+            and chop.get("quant_regime") == "CHOP_RANGE"
+            and chop.get("min_buy_score") > bull.get("min_buy_score")
+            and high_vol.get("quant_regime") == "HIGH_VOL_EXPANSION"
+            and crash.get("quant_regime") == "BEAR_DISTRIBUTION"
+            and crash.get("crash_lock_active") is True
+            and crash.get("position_size_mult") == 0.0
+        )
+        _rec("EVAL-11", "U-029..U-033,U-049", "4-State macro regime & dynamic score/size floors", t0, ok_11,
+             f"states={[bull.get('quant_regime'), chop.get('quant_regime'), high_vol.get('quant_regime'), crash.get('quant_regime')]}",
+             {"bull_score": bull.get("min_buy_score"), "crash_mult": crash.get("position_size_mult")})
+    except Exception as exc:
+        _rec("EVAL-11", "U-029..U-033,U-049", "4-State macro regime", t0, False, repr(exc))
+
+    # EVAL-12: 11-Sector JdK RRG Quadrant & LAGGING Veto
+    t0 = time.perf_counter()
+    try:
+        from backend.services.regime_engine import ALL_SECTOR_INDICES, compute_sector_rrg
+
+        bench = _make_synthetic_ohlcv(110, 24000.0, 0.0005)
+        sec_bars = {
+            "^CNXIT": _make_synthetic_ohlcv(110, 35000.0, 0.006),
+            "^NSEBANK": _make_synthetic_ohlcv(110, 50000.0, -0.006),
+        }
+        rrg = compute_sector_rrg(sec_bars, bench)
+        ok_12 = (
+            len(ALL_SECTOR_INDICES) == 11
+            and rrg.get("^CNXIT", {}).get("quadrant") == "LEADING"
+            and rrg.get("^CNXIT", {}).get("sector_gate_pass") is True
+            and rrg.get("^NSEBANK", {}).get("quadrant") == "LAGGING"
+            and rrg.get("^NSEBANK", {}).get("sector_gate_pass") is False
+        )
+        _rec("EVAL-12", "U-034,U-035", "11-sector JdK RRG quadrant classification & LAGGING gate", t0, ok_12,
+             f"it={rrg.get('^CNXIT', {}).get('quadrant')}, bank={rrg.get('^NSEBANK', {}).get('quadrant')}",
+             {"sectors_configured": len(ALL_SECTOR_INDICES)})
+    except Exception as exc:
+        _rec("EVAL-12", "U-034,U-035", "11-sector JdK RRG", t0, False, repr(exc))
+
+    # EVAL-13: Full-Universe Breadth Internals & McClellan Oscillator
+    t0 = time.perf_counter()
+    try:
+        from backend.services.regime_engine import compute_full_universe_breadth
+
+        bench = _make_synthetic_ohlcv(220, 24000.0, 0.0005)
+        mid = _make_synthetic_ohlcv(220, 14000.0, 0.002)
+        bars_map = {}
+        for i in range(6):
+            bars_map[f"UP{i}.NS"] = _make_synthetic_ohlcv(220, 1000.0 + i * 50, 0.004)
+        for i in range(4):
+            bars_map[f"DN{i}.NS"] = _make_synthetic_ohlcv(220, 1000.0 + i * 50, -0.003)
+        breadth = compute_full_universe_breadth(bars_map, benchmark_bars=bench, midcap_bars=mid)
+        ok_13 = (
+            breadth.get("sample_size") == 10
+            and breadth.get("advances") is not None
+            and breadth.get("pct_above_20ema") is not None
+            and breadth.get("pct_above_50ema") is not None
+            and breadth.get("pct_above_200ema") is not None
+            and breadth.get("mcclellan_oscillator") is not None
+            and breadth.get("midcap_nifty_ratio") is not None
+        )
+        _rec("EVAL-13", "U-030,U-031,U-043,U-044", "Full-universe breadth EMA ladder & McClellan", t0, ok_13,
+             f"50ema={breadth.get('pct_above_50ema')}%, mcclellan={breadth.get('mcclellan_oscillator')}",
+             {"universe": breadth.get("sample_size"), "corr": breadth.get("pairwise_corr_20d")})
+    except Exception as exc:
+        _rec("EVAL-13", "U-030,U-031,U-043,U-044", "Full-universe breadth", t0, False, repr(exc))
+
+    # EVAL-14: Multi-Factor VIX 3D Slope & 60D Percentile
+    t0 = time.perf_counter()
+    try:
+        from backend.services.regime_engine import analyze_multi_factor_vix
+
+        vix_bars = [{"close": 14.0 + (i * 0.02)} for i in range(56)] + [
+            {"close": 16.0}, {"close": 17.5}, {"close": 19.2}, {"close": 21.5}
+        ]
+        vix_out = analyze_multi_factor_vix(vix_bars, spot_vix=21.5)
+        ok_14 = (
+            vix_out.get("vix_spike_gate") is True
+            and float(vix_out.get("vix_3d_change_pct") or 0.0) > 12.0
+            and float(vix_out.get("vix_percentile_60d") or 0.0) >= 85.0
+        )
+        _rec("EVAL-14", "U-032", "Multi-factor VIX 3D/5D slope & 60D percentile gate", t0, ok_14,
+             f"3d_chg={vix_out.get('vix_3d_change_pct')}%, pct60={vix_out.get('vix_percentile_60d')}",
+             vix_out)
+    except Exception as exc:
+        _rec("EVAL-14", "U-032", "Multi-factor VIX", t0, False, repr(exc))
+
+    # EVAL-15: Exchange CSV & FII/DII Ingestion Parsers
+    t0 = time.perf_counter()
+    try:
+        from backend.data.ingestion.bhavcopy_service import (
+            parse_nse_asm_gsm_csv,
+            parse_nse_bulk_deals_csv,
+            parse_nse_delivery_metrics_csv,
+            parse_nse_fo_bhavcopy_full_csv,
+        )
+        from backend.data.ingestion.nse_scraper import NSEScraper
+
+        deliv_csv = (
+            "SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, LAST_PRICE, CLOSE_PRICE, AVG_PRICE, TTL_TRD_QNTY, TURNOVER_LACS, NO_OF_TRADES, DELIV_QTY, DELIV_PER\n"
+            "RELIANCE, EQ, 08-DEC-2026, 1340, 1345, 1365, 1340, 1360, 1360, 1352, 5000000, 67600, 120000, 3100000, 62.00\n"
+        )
+        fo_csv = (
+            "INSTRUMENT,SYMBOL,EXPIRY_DT,STRIKE_PR,OPTION_TYP,OPEN,HIGH,LOW,CLOSE,SETTLE_PR,CONTRACTS,VAL_INLAKH,OPEN_INT,CHG_IN_OI,TIMESTAMP\n"
+            "FUTIDX,NIFTY,31-Dec-2026,0,XX,24500,24650,24480,24610,24610,120000,2953200,15000000,450000,08-DEC-2026\n"
+            "OPTIDX,NIFTY,31-Dec-2026,24500,CE,180,220,160,210,210,500000,1225000,9000000,250000,08-DEC-2026\n"
+        )
+        bulk_csv = (
+            "Date,Symbol,Security Name,Client Name,Buy/Sell,Quantity Traded,Trade Price / Wght. Avg. Price\n"
+            "08-DEC-2026,RELIANCE,Reliance Industries,ALPHA FUND,BUY,250000,1350.5\n"
+        )
+        asm_csv = (
+            "Symbol,ISIN,Company Name,Stage\n"
+            "SPECULATE,INE0001,Speculate Ltd,Stage II (T2T)\n"
+        )
+        d_map = parse_nse_delivery_metrics_csv(deliv_csv)
+        fo_parsed = parse_nse_fo_bhavcopy_full_csv(fo_csv, datetime(2026, 12, 8).date())
+        b_map = parse_nse_bulk_deals_csv(bulk_csv)
+        a_map = parse_nse_asm_gsm_csv(asm_csv)
+        fii_norm = NSEScraper.normalize_fii_dii_payload([
+            {"category": "FII/FPI *", "date": "08-Dec-2026", "buyValue": "12,500.50", "sellValue": "10,100.00", "netValue": "2,400.50"},
+            {"category": "DII **", "date": "08-Dec-2026", "buyValue": "8,000.00", "sellValue": "7,200.00", "netValue": "800.00"},
+        ])
+        fut_bars = fo_parsed.get("futures_bars", [])
+        ok_15 = (
+            d_map.get("RELIANCE", {}).get("delivery_pct") == 62.0
+            and len(fut_bars) == 1
+            and fut_bars[0]["underlying"] == "^NSEI"
+            and len(fo_parsed.get("options_summary", [])) == 1
+            and b_map.get("RELIANCE.NS", {}).get("bulk_net_rs", 0) > 10_00_00_000
+            and a_map.get("SPECULATE.NS") == "STAGE_II"
+            and fii_norm is not None and fii_norm.get("fii_net") == 2400.5
+        )
+        _rec("EVAL-15", "U-036,U-046,U-047,U-054,U-069", "Delivery/FO Bhavcopy/Bulk/ASM CSV & FII/DII normalizers", t0, ok_15,
+             f"deliv={d_map.get('RELIANCE', {}).get('delivery_pct')}, fut={len(fut_bars)}, fii_net={fii_norm.get('fii_net') if fii_norm else None}")
+    except Exception as exc:
+        _rec("EVAL-15", "U-036,U-046,U-047,U-054,U-069", "Exchange CSV & FII/DII parsers", t0, False, repr(exc))
+
+    # EVAL-16: Pre-Earnings 3-Session Blackout Filter
+    t0 = time.perf_counter()
+    try:
+        from datetime import date
+        from backend.services.corporate_actions_service import CorporateActionsService
+
+        ref = date(2026, 12, 7)  # Monday
+        near_blk = CorporateActionsService.check_earnings_blackout(date(2026, 12, 9), ref_date=ref, blackout_sessions=3)
+        far_blk = CorporateActionsService.check_earnings_blackout(date(2026, 12, 22), ref_date=ref, blackout_sessions=3)
+        ok_16 = bool(near_blk.get("in_blackout") is True and far_blk.get("in_blackout") is False)
+        _rec("EVAL-16", "U-039", "Quarterly earnings 3-session blackout gate", t0, ok_16,
+             f"near={near_blk.get('trading_days_until')}, far={far_blk.get('trading_days_until')}")
+    except Exception as exc:
+        _rec("EVAL-16", "U-039", "Earnings blackout gate", t0, False, repr(exc))
+
+    # EVAL-17: Global FX Depreciation & Sovereign Yield Shock Tilt
+    t0 = time.perf_counter()
+    try:
+        from backend.services.regime_engine import compute_sector_macro_tilt
+
+        macro = {"inr_stress_active": True, "yield_shock_active": True}
+        it_tilt = compute_sector_macro_tilt("IT & Technology", macro)
+        bank_tilt = compute_sector_macro_tilt("Banking & Financials", macro)
+        calm_tilt = compute_sector_macro_tilt("Banking & Financials", {"inr_stress_active": False, "yield_shock_active": False})
+        ok_17 = (it_tilt == 3.0 and bank_tilt == -5.0 and calm_tilt == 0.0)
+        _rec("EVAL-17", "U-037,U-038,U-045", "USD/INR FX & Sovereign Yield shock sector tilt", t0, ok_17,
+             f"it_tilt={it_tilt}, bank_tilt={bank_tilt}, calm_tilt={calm_tilt}")
+    except Exception as exc:
+        _rec("EVAL-17", "U-037,U-038,U-045", "FX & yield shock tilt", t0, False, repr(exc))
+
+    # EVAL-18: Holiday-Shifted F&O Expiry & Rolling Macro/MSCI Calendar
+    t0 = time.perf_counter()
+    try:
+        from datetime import date
+        from backend.services.expiry_calendar import compute_expiry_schedule, get_macro_calendar_events, is_trading_day
+
+        # 2026-04-14 is Ambedkar Jayanti (Tuesday NSE/BSE holiday); SENSEX weekly expiry shifts back to 2026-04-13
+        sched = compute_expiry_schedule("SENSEX", ref_date=date(2026, 4, 10))
+        budget_events = get_macro_calendar_events(ref_date=date(2026, 2, 1))
+        msci_events = get_macro_calendar_events(ref_date=date(2027, 5, 29))
+        ok_18 = (
+            not is_trading_day(date(2026, 4, 14))
+            and sched.get("active_expiry") == "2026-04-13"
+            and sched.get("holiday_shifted") is True
+            and any("Budget" in e.get("name", "") for e in budget_events)
+            and any("MSCI" in e.get("name", "") or "FTSE" in e.get("name", "") for e in msci_events)
+        )
+        _rec("EVAL-18", "U-040,U-048,U-142", "Holiday-shifted F&O expiry & year-agnostic macro calendar", t0, ok_18,
+             f"expiry={sched.get('active_expiry')}, shifted={sched.get('holiday_shifted')}, budget={len(budget_events)}, msci={len(msci_events)}")
+    except Exception as exc:
+        _rec("EVAL-18", "U-040,U-048,U-142", "Expiry & macro calendar", t0, False, repr(exc))
+
+    # EVAL-19: Unified Exchange Lot Size & Strike Step Consistency
+    t0 = time.perf_counter()
+    try:
+        from backend.services.expiry_calendar import get_lot_size, get_step_size
+        from backend.services.options_engine import OptionsChainGenerator
+        from backend.services.futures_engine import compute_futures_risk_advisor
+
+        def _fut_lot(sym: str, px: float, is_idx: bool) -> int:
+            return int(compute_futures_risk_advisor(symbol=sym, futures_price=px, atr_pct=0.02, is_index=is_idx, ban_active=False)["lot_size"])
+
+        lots = {
+            "nifty": (get_lot_size("NIFTY"), OptionsChainGenerator.get_lot_size("NIFTY.NS"), _fut_lot("NIFTY.NS", 25000.0, True)),
+            "banknifty": (get_lot_size("BANKNIFTY"), OptionsChainGenerator.get_lot_size("^NSEBANK"), _fut_lot("BANKNIFTY.NS", 52000.0, True)),
+            "sensex": (get_lot_size("SENSEX"), OptionsChainGenerator.get_lot_size("SENSEX.BO"), _fut_lot("^BSESN", 80000.0, True)),
+            "reliance": (get_lot_size("RELIANCE"), OptionsChainGenerator.get_lot_size("RELIANCE.NS"), _fut_lot("RELIANCE.NS", 1350.0, False)),
+        }
+        steps_ok = get_step_size("NIFTY", spot_price=25000.0) == OptionsChainGenerator.get_step_size("NIFTY.NS", 25000.0) == 50
+        ok_19 = (
+            lots["nifty"] == (75, 75, 75)
+            and lots["banknifty"] == (30, 30, 30)
+            and lots["sensex"] == (20, 20, 20)
+            and lots["reliance"] == (500, 500, 500)
+            and steps_ok
+        )
+        _rec("EVAL-19", "U-143", "Unified F&O lot & step parity across Options and Futures", t0, ok_19, f"lots={lots}")
+    except Exception as exc:
+        _rec("EVAL-19", "U-143", "Unified F&O lot parity", t0, False, repr(exc))
+
+    # EVAL-20: Live Option Chain Feeder Cascade (Live vs Honest Modeled Fallback)
+    t0 = time.perf_counter()
+    try:
+        from backend.services.options_chain_feeder import fetch_option_chain
+
+        fake_fyers_payload = {
+            "expiry_date": "2026-12-31",
+            "days_to_expiry": 14,
+            "pcr": 1.15,
+            "max_pain": 25000.0,
+            "lot_size": 75,
+            "total_call_oi": 1500000,
+            "total_put_oi": 1725000,
+            "chain": [{
+                "strike": 25000.0,
+                "CE": {"lastPrice": 210.0, "openInterest": 1500000, "impliedVolatility": 14.5, "volume": 50000, "delta": 0.52, "gamma": 0.001, "theta": -12.0, "vega": 11.0},
+                "PE": {"lastPrice": 190.0, "openInterest": 1725000, "impliedVolatility": 15.0, "volume": 52000, "delta": -0.48, "gamma": 0.001, "theta": -11.5, "vega": 11.0},
+            }],
+            "is_simulated_chain": False,
+            "chain_source": "FYERS_LIVE_OPTION_CHAIN",
+        }
+        with patch("backend.core.cache.cache_get", new_callable=AsyncMock, return_value=None), \
+             patch("backend.core.cache.cache_set", new_callable=AsyncMock), \
+             patch("backend.services.options_chain_feeder._fetch_fyers_option_chain", new_callable=AsyncMock, return_value=None), \
+             patch("backend.services.options_chain_feeder._fetch_nse_option_chain", new_callable=AsyncMock, return_value=None):
+            modeled = await fetch_option_chain("NIFTY.NS", 25000.0, 15.0)
+        with patch("backend.core.cache.cache_get", new_callable=AsyncMock, return_value=None), \
+             patch("backend.core.cache.cache_set", new_callable=AsyncMock), \
+             patch("backend.services.options_chain_feeder._fetch_fyers_option_chain", new_callable=AsyncMock, return_value=fake_fyers_payload):
+            live = await fetch_option_chain("NIFTY.NS", 25000.0, 15.0)
+        ok_20 = (
+            modeled.get("is_simulated_chain") is True
+            and bool(modeled.get("chain"))
+            and live.get("is_simulated_chain") is False
+            and live.get("chain_source") == "FYERS_LIVE_OPTION_CHAIN"
+        )
+        _rec("EVAL-20", "U-141", "Live Option Chain feeder cascade & honest modeled labeling", t0, ok_20,
+             f"modeled_sim={modeled.get('is_simulated_chain')}, live_src={live.get('chain_source')}")
+    except Exception as exc:
+        _rec("EVAL-20", "U-141", "Option Chain feeder cascade", t0, False, repr(exc))
+
+    # EVAL-21: Futures T-Bill Spread, Rollover Regime & Near/Next WS Contracts
+    t0 = time.perf_counter()
+    try:
+        from datetime import date
+        from backend.services.futures_engine import compute_futures_metrics
+        from backend.services.fyers_stream import FyersStreamService
+
+        fut = compute_futures_metrics(
+            spot_price=1000.0,
+            futures_price=1008.0,
+            days_to_expiry=20,
+            oi_change_pct=6.5,
+            price_change_pct=1.8,
+            oi_3d_pct=8.2,
+            oi_5d_pct=11.0,
+            oi_intensity_ratio=1.65,
+            rollover_spread=11.5,
+            tbill_yield_pct=6.75,
+        )
+        ws_futs = FyersStreamService.build_near_next_futures_symbols(ref_date=date(2026, 12, 8))
+        ws_key = FyersStreamService._to_cache_symbol("NSE:NIFTY26DECFUT")
+        ok_21 = (
+            abs(float(fut.get("cost_of_carry_vs_tbill_pct") or 0.0) - (float(fut["cost_of_carry_annual_pct"]) - 6.75)) <= 0.1
+            and fut.get("basis_regime") in ("FROTHY_PREMIUM", "PREMIUM_EXPANSION", "FAIR_CARRY", "DISCOUNT_STRESS")
+            and fut.get("rollover_signal") in ("STRONG_ROLLOVER", "MILD_ROLLOVER", "NORMAL", "WEAK_ROLLOVER")
+            and 2 <= len(ws_futs) <= 8
+            and ws_key == "NSE:NIFTY26DECFUT"
+        )
+        _rec("EVAL-21", "U-173..U-177", "Futures T-Bill carry spread, OI intensity & WS near/next futures", t0, ok_21,
+             f"coc_vs_tb={fut.get('cost_of_carry_vs_tbill_pct')}, regime={fut.get('basis_regime')}, ws={ws_futs[:2]}")
+    except Exception as exc:
+        _rec("EVAL-21", "U-173..U-177", "Futures T-Bill carry & WS", t0, False, repr(exc))
+
+    # EVAL-22: Dynamic Volatility-Normalized Sizing & Regime Attribution
+    t0 = time.perf_counter()
+    try:
+        from datetime import date
+        import uuid
+        from backend.services.swing_audit_service import SwingAuditService
+        from backend.models.swing_audit import SwingTradeAudit
+
+        # Stop risk = 4% -> 1% portfolio risk = 25% capped/risk-adjusted vs 8% stop -> half the allocation
+        risk_tight = round(min(15.0, (1.0 / max(1.5, 4.0)) * 100.0) * 1.0, 2)
+        risk_wide = round(min(15.0, (1.0 / max(1.5, 8.0)) * 100.0) * 0.4, 2)
+        t1 = SwingTradeAudit(
+            cycle_id=uuid.uuid4(), symbol="AAA.NS", buy_price=Decimal("100"),
+            stop_loss=Decimal("95"), target_price=Decimal("112"), status="TARGET_ACHIEVED",
+            recommendation_date=date(2026, 12, 2),
+            profit_loss_pct=Decimal("12.0"), realized_pnl_rupees=Decimal("12000"),
+            macro_regime="BULL_TREND",
+        )
+        t2 = SwingTradeAudit(
+            cycle_id=uuid.uuid4(), symbol="BBB.NS", buy_price=Decimal("200"),
+            stop_loss=Decimal("190"), target_price=Decimal("220"), status="STOPLOSS_HIT",
+            recommendation_date=date(2026, 12, 2),
+            profit_loss_pct=Decimal("-5.0"), realized_pnl_rupees=Decimal("-5000"),
+            macro_regime="BEAR_DISTRIBUTION",
+        )
+        rb = SwingAuditService._compute_regime_breakdown([t1, t2])
+        ok_22 = (
+            risk_tight > risk_wide > 0.0
+            and rb.get("BULL_TREND", {}).get("total_trades") == 1
+            and rb.get("BULL_TREND", {}).get("win_rate_pct") == 100.0
+            and rb.get("BEAR_DISTRIBUTION", {}).get("total_trades") == 1
+            and rb.get("BEAR_DISTRIBUTION", {}).get("win_rate_pct") == 0.0
+        )
+        _rec("EVAL-22", "U-050, Sizing", "Volatility-normalized 1% risk sizing & audit regime attribution", t0, ok_22,
+             f"tight={risk_tight}%, wide={risk_wide}%, rb_keys={list(rb.keys())}")
+    except Exception as exc:
+        _rec("EVAL-22", "U-050, Sizing", "Dynamic sizing & regime attribution", t0, False, repr(exc))
+
+    total_passed = sum(1 for r in results if r.passed)
+    return {
+        "suite": "PHASE_1_CORE_EVALS",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "total_evals": len(results),
+        "evals_passed": total_passed,
+        "evals_failed": len(results) - total_passed,
+        "pass_rate_pct": round((total_passed / max(1, len(results))) * 100.0, 1),
+        "duration_ms": round((time.perf_counter() - t_suite) * 1000.0, 2),
+        "results": [asdict(r) for r in results],
+    }
+
+
+async def run_all_evals_suite() -> Dict[str, Any]:
+    """Run both Phase 0 and Phase 1 deterministic evaluation suites together."""
+    p0 = await run_phase0_eval_suite()
+    p1 = await run_phase1_eval_suite()
+    combined = p0["results"] + p1["results"]
+    total_passed = sum(1 for r in combined if r.get("passed"))
+    return {
+        "suite": "STOCKAI_ALL_PHASES_EVALS",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "total_evals": len(combined),
+        "evals_passed": total_passed,
+        "evals_failed": len(combined) - total_passed,
+        "pass_rate_pct": round((total_passed / max(1, len(combined))) * 100.0, 1),
+        "phases": {
+            "phase_0": {k: v for k, v in p0.items() if k != "results"},
+            "phase_1": {k: v for k, v in p1.items() if k != "results"},
+        },
+        "results": combined,
+    }

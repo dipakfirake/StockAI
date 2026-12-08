@@ -341,6 +341,9 @@ export const marketApi = {
   getVix: () => swrFetch('market:vix', () => api.get('/market/vix'), { ttlMs: 8000 }),
   getEvents: () => swrFetch('market:events', () => api.get('/market/events'), { ttlMs: 30000 }),
   getSectors: () => swrFetch('market:sectors', () => api.get('/market/sectors'), { ttlMs: 15000 }),
+  getSectorRRG: () => swrFetch('market:sectors:rrg', () => api.get('/market/sectors/rrg'), { ttlMs: 30000 }),
+  getBreadth: () => swrFetch('market:breadth', () => api.get('/market/breadth'), { ttlMs: 30000 }),
+  getFiiDii: () => swrFetch('market:fii-dii', () => api.get('/market/fii-dii'), { ttlMs: 30000 }),
   getHeatmap: () => swrFetch('market:heatmap', () => api.get('/market/heatmap'), { ttlMs: 20000 }),
   getOptions: (symbol: string) =>
     swrFetch(

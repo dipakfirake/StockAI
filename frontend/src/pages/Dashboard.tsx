@@ -21,11 +21,24 @@ interface Index {
 
 interface RegimeData {
   regime: string
+  quant_regime?: string
+  crash_lock_active?: boolean
+  distribution_days_25d?: number
   confidence: number
   bullish_signals?: number
   bearish_signals?: number
   signals?: { source: string; direction: string; detail: string }[]
   is_market_open?: boolean
+}
+
+interface BreadthData {
+  advances?: number
+  declines?: number
+  ad_ratio?: number
+  pct_above_200ema?: number
+  pct_above_50ema?: number | null
+  mcclellan_oscillator?: number | null
+  distribution_days_25d?: number | null
 }
 
 interface VIXData {
@@ -53,7 +66,17 @@ function SkeletonIndexCard() {
 }
 
 // Sector heat tile with dynamic color intensity
-function SectorHeatTile({ name, change_pct, index }: { name: string; change_pct: number; index: number }) {
+function SectorHeatTile({
+  name,
+  change_pct,
+  rrg_quadrant,
+  index,
+}: {
+  name: string
+  change_pct: number
+  rrg_quadrant?: string | null
+  index: number
+}) {
   const intensity = Math.min(Math.abs(change_pct) / 5, 1) // 0→1 scale (5% = max)
   const isBull = change_pct >= 0
   const bg = isBull
@@ -63,16 +86,42 @@ function SectorHeatTile({ name, change_pct, index }: { name: string; change_pct:
     ? `rgba(16,185,129,${0.2 + intensity * 0.4})`
     : `rgba(239,68,68,${0.2 + intensity * 0.4})`
   const color = isBull ? 'var(--color-bullish)' : 'var(--color-bearish)'
+  const quadColor =
+    rrg_quadrant === 'LEADING'
+      ? 'var(--color-bullish)'
+      : rrg_quadrant === 'IMPROVING'
+        ? 'var(--color-accent-blue)'
+        : rrg_quadrant === 'LAGGING'
+          ? 'var(--color-bearish)'
+          : 'var(--color-neutral)'
 
   return (
     <div
       className={`heat-tile animate-fade-in-up stagger-${Math.min(index + 1, 6)}`}
-      style={{ background: bg, border: `1px solid ${border}`, opacity: 0 }}
+      style={{ background: bg, border: `1px solid ${border}`, opacity: 0, gap: 8 }}
     >
-      <span style={{ fontSize: 13, color: 'var(--color-text-primary)', fontWeight: 500 }}>{name}</span>
-      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13, fontWeight: 700, color }}>
-        {change_pct >= 0 ? '+' : ''}{change_pct?.toFixed(2)}%
-      </span>
+      <span style={{ fontSize: 13, color: 'var(--color-text-primary)', fontWeight: 500, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{name}</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+        {rrg_quadrant && (
+          <span
+            style={{
+              fontSize: 9.5,
+              fontWeight: 700,
+              letterSpacing: '0.3px',
+              padding: '2px 6px',
+              borderRadius: 6,
+              background: 'rgba(15, 23, 42, 0.45)',
+              color: quadColor,
+              border: `1px solid ${quadColor}`,
+            }}
+          >
+            {rrg_quadrant}
+          </span>
+        )}
+        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13, fontWeight: 700, color }}>
+          {change_pct >= 0 ? '+' : ''}{change_pct?.toFixed(2)}%
+        </span>
+      </div>
     </div>
   )
 }
@@ -111,6 +160,7 @@ export default function Dashboard() {
   const [vix, setVix] = useState<VIXData | null>(null)
   const [events, setEvents] = useState<Event[]>([])
   const [sectors, setSectors] = useState<any[]>([])
+  const [breadth, setBreadth] = useState<BreadthData | null>(null)
   const [morningBrief, setMorningBrief] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -163,6 +213,9 @@ export default function Dashboard() {
     if (!user) return
     if (manual) setRefreshing(true)
     try {
+      marketApi.getBreadth().then((bRes) => {
+        if (bRes?.data) setBreadth(bRes.data)
+      }).catch(() => {})
       try {
         const bundleRes = await marketApi.getDashboardBundle(manual)
         const payload = bundleRes?.data
@@ -450,19 +503,86 @@ export default function Dashboard() {
         <div className="card animate-fade-in-up" style={{ marginBottom: 18, borderLeft: `3px solid ${regimeColor}`, padding: '14px 18px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
             {regime && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                 <RegimeIcon size={22} color={regimeColor} />
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 15, color: regimeColor }}>
-                    Market Regime: {regime.regime}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 700, fontSize: 15, color: regimeColor }}>
+                      Market Regime: {regime.regime}
+                    </span>
+                    {regime.quant_regime && (
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: 'var(--color-bg-secondary)',
+                          border: '1px solid var(--color-border)',
+                          color: 'var(--color-text-primary)',
+                        }}
+                      >
+                        {regime.quant_regime}
+                      </span>
+                    )}
+                    {regime.crash_lock_active && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: 'var(--color-bearish-dim)',
+                          color: 'var(--color-bearish)',
+                          border: '1px solid var(--color-bearish)',
+                        }}
+                      >
+                        CRASH LOCK
+                      </span>
+                    )}
                   </div>
-                  <div style={{ color: 'var(--color-text-muted)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8, marginTop: 2 }}>
+                  <div style={{ color: 'var(--color-text-muted)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8, marginTop: 2, flexWrap: 'wrap' }}>
                     Confidence {Math.round((regime.confidence || 0) * 100)}%
                     <span>·</span>
                     <span className={`live-dot ${regime.is_market_open ? '' : 'closed'}`} />
                     <span>{regime.is_market_open ? 'NSE Open' : 'Market Closed'}</span>
+                    {typeof regime.distribution_days_25d === 'number' && (
+                      <>
+                        <span>·</span>
+                        <span className="mono">Dist Days: {regime.distribution_days_25d}</span>
+                      </>
+                    )}
                   </div>
                 </div>
+              </div>
+            )}
+            {breadth && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                {breadth.ad_ratio !== undefined && (
+                  <span className="mono" style={{ padding: '4px 8px', borderRadius: 6, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                    A/D {breadth.advances ?? 0}:{breadth.declines ?? 0} ({breadth.ad_ratio})
+                  </span>
+                )}
+                {typeof breadth.pct_above_50ema === 'number' && (
+                  <span className="mono" style={{ padding: '4px 8px', borderRadius: 6, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                    &gt;50 EMA: {breadth.pct_above_50ema}%
+                  </span>
+                )}
+                {typeof breadth.mcclellan_oscillator === 'number' && (
+                  <span
+                    className="mono"
+                    style={{
+                      padding: '4px 8px',
+                      borderRadius: 6,
+                      background: 'var(--color-bg-secondary)',
+                      border: '1px solid var(--color-border)',
+                      color: breadth.mcclellan_oscillator >= 0 ? 'var(--color-bullish)' : 'var(--color-bearish)',
+                    }}
+                  >
+                    McClellan: {breadth.mcclellan_oscillator >= 0 ? '+' : ''}{breadth.mcclellan_oscillator}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -501,7 +621,13 @@ export default function Dashboard() {
           {sectors.length === 0 && <div className="empty-state">Loading sector data…</div>}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {sectors.map((s, i) => (
-              <SectorHeatTile key={i} name={s.name} change_pct={s.change_pct} index={i} />
+              <SectorHeatTile
+                key={i}
+                name={s.name}
+                change_pct={s.change_pct}
+                rrg_quadrant={s.rrg_quadrant}
+                index={i}
+              />
             ))}
           </div>
         </div>

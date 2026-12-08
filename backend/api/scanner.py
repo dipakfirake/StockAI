@@ -299,23 +299,9 @@ async def scan_intraday_category(
 
 
 def _days_to_monthly_expiry() -> int:
-    """Compute realistic remaining calendar days (1..30) to last Thursday NSE monthly expiry."""
-    import calendar
-    from datetime import datetime, timedelta, timezone
-
-    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
-    y, m = now_ist.year, now_ist.month
-    last_day = calendar.monthrange(y, m)[1]
-    dt_end = datetime(y, m, last_day).date()
-    while dt_end.weekday() != 3:  # Thursday
-        dt_end -= timedelta(days=1)
-    if dt_end <= now_ist:
-        nm = m + 1 if m < 12 else 1
-        ny = y if m < 12 else y + 1
-        dt_end = datetime(ny, nm, calendar.monthrange(ny, nm)[1]).date()
-        while dt_end.weekday() != 3:
-            dt_end -= timedelta(days=1)
-    return max(1, min(30, (dt_end - now_ist).days))
+    """Compute holiday-shifted remaining calendar days (1..30) to NSE monthly expiry (`U-142`)."""
+    from backend.services.expiry_calendar import compute_expiry_schedule
+    return max(1, min(30, int(compute_expiry_schedule("NIFTY")["dte_monthly"])))
 
 
 @router.get("/futures")
@@ -348,14 +334,24 @@ async def scan_futures_category(
     )[:capped]
 
     local_daily: dict[str, list[dict]] = {}
+    fut_db_ctx: dict[str, dict] = {}
     try:
         from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        from backend.core.database import AsyncSessionLocal
         local_daily = await asyncio.wait_for(
             bhavcopy_service.prefetch_local_daily_candles(picked, min_bars=60, max_stale_days=5),
             timeout=2.5,
         )
+        import os as _os
+        if not _os.getenv("PYTEST_CURRENT_TEST"):
+            async with AsyncSessionLocal() as _fdb:
+                fut_db_ctx = await asyncio.wait_for(
+                    bhavcopy_service.get_futures_db_context(_fdb, picked),
+                    timeout=2.0,
+                )
     except Exception:
         local_daily = {}
+        fut_db_ctx = {}
 
     sem = asyncio.Semaphore(4)
 
@@ -366,12 +362,22 @@ async def scan_futures_category(
                 if not bars:
                     bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "1d", limit=90), timeout=12.0)
                 q = quotes.get(sym) or {}
+                fctx = fut_db_ctx.get(sym) or {}
                 return await run_in_ml_executor(
                     lambda: futures_engine.analyze_futures_contract(
                         symbol=sym,
                         candles=bars or [],
                         spot_price=float(q.get("price") or 0.0) or None,
+                        futures_price=fctx.get("futures_price"),
                         days_to_expiry=dte,
+                        near_oi=fctx.get("near_oi"),
+                        next_oi=fctx.get("next_oi"),
+                        oi_change_pct=float(fctx.get("oi_change_pct") or 0.0),
+                        oi_3d_pct=fctx.get("oi_3d_pct"),
+                        oi_5d_pct=fctx.get("oi_5d_pct"),
+                        oi_intensity_ratio=fctx.get("oi_intensity_ratio"),
+                        rollover_spread=fctx.get("rollover_spread"),
+                        mwpl_used_pct=float(fctx.get("mwpl_used_pct") or 0.0),
                         vix_level=vix_val,
                     )
                 )

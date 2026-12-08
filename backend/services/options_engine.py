@@ -125,24 +125,13 @@ class OptionsChainGenerator:
     
     @staticmethod
     def get_step_size(symbol: str, spot: float) -> int:
-        sym = symbol.upper()
-        if "NIFTY" in sym and "BANK" not in sym:
-            return 50
-        elif "BANKNIFTY" in sym or "NSEBANK" in sym:
-            return 100
-        elif "FINNIFTY" in sym:
-            return 50
-        
-        # General equity rule (rough approximation for NSE stocks)
-        if spot < 500: return 5
-        elif spot < 2000: return 10
-        elif spot < 5000: return 20
-        else: return 50
+        from backend.services.expiry_calendar import get_step_size as _cal_step
+        return _cal_step(symbol, spot)
 
     LOT_SIZES = {
         "^NSEI": 75, "NIFTY": 75, "NIFTY50": 75, "NIFTY.NS": 75,
         "^NSEBANK": 30, "BANKNIFTY": 30, "NIFTYBANK": 30, "BANKNIFTY.NS": 30,
-        "^FINNIFTY": 65, "FINNIFTY": 65, "FINNIFTY.NS": 65,
+        "^FINNIFTY": 65, "^CNXFIN": 65, "FINNIFTY": 65, "FINNIFTY.NS": 65,
         "^CNXMIDCAP": 120, "MIDCPNIFTY": 120, "^NSEMDCP50": 120,
         "^BSESN": 20, "SENSEX": 20,
         "^CNXIT": 25, "NIFTYIT": 25, "NIFTYIT.NS": 25,
@@ -161,14 +150,8 @@ class OptionsChainGenerator:
 
     @staticmethod
     def get_lot_size(symbol: str) -> int:
-        sym = symbol.upper().strip()
-        clean = sym.replace(".NS", "").replace(".BO", "")
-        return (
-            OptionsChainGenerator.LOT_SIZES.get(sym)
-            or OptionsChainGenerator.LOT_SIZES.get(clean)
-            or OptionsChainGenerator.LOT_SIZES.get(f"^{clean}")
-            or 100
-        )
+        from backend.services.expiry_calendar import get_lot_size as _cal_lot
+        return _cal_lot(symbol)
 
     @staticmethod
     def generate_chain(symbol: str, spot_price: float, current_vix: float = 15.0):
@@ -193,13 +176,11 @@ class OptionsChainGenerator:
         # Indian risk-free rate approx 7%
         r = 0.07 
         
-        # Calculate time to expiry (Simulating next Thursday for weekly)
-        now = datetime.now()
-        days_ahead = 3 - now.weekday()
-        if days_ahead <= 0: # Today is Thu/Fri/Sat/Sun
-            days_ahead += 7
-        
-        expiry_date = now + timedelta(days=days_ahead)
+        # Holiday-aware exchange expiry schedule (U-142)
+        from backend.services.expiry_calendar import compute_expiry_schedule
+        sched = compute_expiry_schedule(symbol)
+        days_ahead = int(sched["dte_active"])
+        expiry_iso = str(sched["active_expiry"])
         T = max(1.0 / 365.0, days_ahead / 365.0)  # Realistic DTE down to 1 day without artificial 3.65d clamp
         
         chain = []
@@ -275,8 +256,9 @@ class OptionsChainGenerator:
         return {
             "symbol": symbol,
             "spot_price": round(spot_price, 2),
-            "expiry_date": expiry_date.strftime("%Y-%m-%d"),
+            "expiry_date": expiry_iso,
             "days_to_expiry": days_ahead,
+            "holiday_shifted": bool(sched.get("holiday_shifted")),
             "pcr": pcr,
             "max_pain": max_pain_strike,
             "lot_size": lot_size,

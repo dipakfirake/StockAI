@@ -14,6 +14,15 @@ from backend.models.subscription import SubscriptionOrder
 from backend.models.sentinel_incident import SentinelIncident
 from backend.models.swing_audit import SwingTradeAuditCycle, SwingTradeAudit, SwingTradeAuditPrice
 from backend.models.admin_alert_event import AdminAlertEvent
+from backend.models.market_foundations import (
+    CorporateEventRecord,
+    FiiDiiDaily,
+    FnoLotMaster,
+    FuturesDailyBar,
+    MarketBreadthDaily,
+    OptionIvHistory,
+    StockDeliveryDaily,
+)
 
 __all__ = [
     "User",
@@ -34,5 +43,12 @@ __all__ = [
     "SwingTradeAudit",
     "SwingTradeAuditPrice",
     "AdminAlertEvent",
+    "StockDeliveryDaily",
+    "FuturesDailyBar",
+    "MarketBreadthDaily",
+    "FiiDiiDaily",
+    "CorporateEventRecord",
+    "OptionIvHistory",
+    "FnoLotMaster",
 ]
 

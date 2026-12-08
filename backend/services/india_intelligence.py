@@ -176,14 +176,17 @@ class IndiaIntelligenceService:
         except Exception as e:
             logger.error(f"Breadth fetch failed: {e}")
 
-        # 4. Sector rotation (via Fyers Sector Indices)
+        # 4. Sector rotation (all 11 sectoral indices via bulk quote + optional RRG context)
         try:
-            sector_symbols = ["^NSEBANK", "^CNXIT", "^CNXAUTO", "^CNXFMCG", "^CNXMETAL", "^CNXPHARMA", "^CNXREALTY", "^CNXENERGY"]
+            from backend.services.regime_engine import ALL_SECTOR_INDICES
+            sector_symbols = [s["symbol"] for s in ALL_SECTOR_INDICES]
+            sec_name_map = {s["symbol"]: s["name"] for s in ALL_SECTOR_INDICES}
             sector_quotes = await market_data_service.fetch_quotes_bulk(sector_symbols)
             sectors = [
-                {"name": s.replace("^CNX", "").replace("^NSE", "NIFTY "), "change_pct": q.get("change_pct", 0.0)}
+                {"name": sec_name_map.get(s, s), "symbol": s, "change_pct": q.get("change_pct", 0.0)}
                 for s, q in sector_quotes.items()
             ]
+            sectors.sort(key=lambda x: x.get("change_pct", 0.0), reverse=True)
             if sectors:
                 regime_data["sector_rotation"] = sectors
                 avg_change = sum(s.get("change_pct", 0) for s in sectors) / len(sectors)
@@ -200,7 +203,32 @@ class IndiaIntelligenceService:
         except Exception as e:
             logger.error(f"Sector fetch failed: {e}")
 
-        # 5. Calendar events
+        # 5. Global overnight macro & rolling dynamic calendar events (`U-037`, `U-038`, `U-040`, `U-045`)
+        try:
+            from backend.services.regime_engine import assess_global_macro_overlay, analyze_multi_factor_vix, classify_4state_macro_regime
+            global_macro = await assess_global_macro_overlay()
+            regime_data["global_macro"] = global_macro
+            v_block = regime_data.get("india_vix") or {}
+            nt_block = regime_data.get("nifty_trend") or {}
+            mb_block = regime_data.get("market_breadth") or {}
+            v_multi = analyze_multi_factor_vix([], spot_vix=v_block.get("vix"))
+            last_n_close = float(nifty_candles[-1].get("close") or 0.0) if "nifty_candles" in locals() and nifty_candles else 0.0
+            n_ema21 = float(indicators.get("ema_21") or 0.0) if "indicators" in locals() and isinstance(indicators, dict) else 0.0
+            n_ema50 = float(nt_block.get("ema_50") or 0.0)
+            n_adx = float(indicators.get("adx_14") or 22.0) if "indicators" in locals() and isinstance(indicators, dict) else 22.0
+            q_cls = classify_4state_macro_regime(
+                nifty_close=last_n_close,
+                nifty_ema20=n_ema21,
+                nifty_ema50=n_ema50,
+                nifty_adx=n_adx,
+                vix_info=v_multi,
+                breadth_info={"pct_above_50ema": mb_block.get("pct_above_200ema")},
+                benchmark_bars=nifty_candles if "nifty_candles" in locals() else None,
+            )
+            regime_data["quant_regime_details"] = q_cls
+        except Exception:
+            q_cls = {"quant_regime": "BULL_TREND", "crash_lock_active": False}
+
         events = IndiaIntelligenceService.get_today_events()
         regime_data["calendar_events"] = events
         if events:
@@ -227,6 +255,8 @@ class IndiaIntelligenceService:
 
         payload = {
             "regime": regime,
+            "quant_regime": q_cls.get("quant_regime", "BULL_TREND") if isinstance(q_cls, dict) else "BULL_TREND",
+            "crash_lock_active": bool(q_cls.get("crash_lock_active", False)) if isinstance(q_cls, dict) else False,
             "confidence": round(confidence, 2),
             "bullish_signals": bullish_count,
             "bearish_signals": bearish_count,
@@ -245,43 +275,9 @@ class IndiaIntelligenceService:
 
     @staticmethod
     def get_today_events() -> list[dict]:
-        """Check if today has any significant Indian market events."""
-        today = date.today().strftime("%Y-%m-%d")
-        events = []
-
-        if today in RBI_MPC_DATES_2026:
-            events.append({
-                "name": "RBI MPC Meeting",
-                "type": "MACRO",
-                "impact": "HIGH",
-                "description": "RBI Monetary Policy Committee meeting — expect interest rate announcement and significant volatility",
-            })
-
-        if today in NSE_EXPIRY_DATES_2026:
-            events.append({
-                "name": "F&O Expiry",
-                "type": "EXPIRY",
-                "impact": "MEDIUM",
-                "description": "Monthly F&O expiry — expect elevated volumes, rollovers, and intraday volatility especially in Bank Nifty",
-            })
-
-        if today in BUDGET_DATES_2026:
-            events.append({
-                "name": "Union Budget",
-                "type": "MACRO",
-                "impact": "VERY_HIGH",
-                "description": "Union Budget presentation — highest impact event of the year. Circuit breakers possible. Expect extreme volatility.",
-            })
-
-        if today in nse_scraper.get_nse_holidays():
-            events.append({
-                "name": "NSE Holiday",
-                "type": "HOLIDAY",
-                "impact": "INFO",
-                "description": "NSE market is closed today",
-            })
-
-        return events
+        """Generate dynamic Indian macro, expiry, RBI MPC, CPI, rebalance & holiday events (`U-040`, `U-048`)."""
+        from backend.services.expiry_calendar import get_macro_calendar_events
+        return get_macro_calendar_events()
 
     @staticmethod
     async def get_sector_heatmap() -> list[dict]:

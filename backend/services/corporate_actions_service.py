@@ -132,31 +132,55 @@ def _parse_date_prefix(val: Any) -> Optional[date]:
     return None
 
 
-def _fetch_nse_corp_actions_sync(clean_sym: str) -> List[Dict[str, Any]]:
-    """Query official NSE corporate-actions JSON cleanly using generic browser headers."""
+def _fetch_nse_corp_actions_sync(clean_sym: str) -> Dict[str, Any]:
+    """
+    Query official NSE corporate-actions & board-meeting JSON cleanly using warmed cookies
+    and generic Chrome headers (`U-039` earnings calendar + corporate actions).
+    """
+    out: Dict[str, Any] = {"events": [], "earnings_date": None}
     if not clean_sym or clean_sym.startswith("^"):
-        return []
-    url = f"https://www.nseindia.com/api/corporates-corporateActions?index=equities&symbol={clean_sym}"
+        return out
+    ca_url = f"https://www.nseindia.com/api/corporates-corporateActions?index=equities&symbol={clean_sym}"
+    bm_url = f"https://www.nseindia.com/api/corporates-boardMeetings?index=equities&symbol={clean_sym}"
     try:
-        with httpx.Client(headers=_BROWSER_HEADERS, timeout=1.8, follow_redirects=True) as client:
-            resp = client.get(url)
-            if resp.status_code != 200:
-                return []
-            payload = resp.json()
-            rows = payload if isinstance(payload, list) else payload.get("data", []) if isinstance(payload, dict) else []
-            out: List[Dict[str, Any]] = []
-            for r in rows[:15]:
-                if not isinstance(r, dict):
-                    continue
-                subj = str(r.get("subject") or r.get("purpose") or "").strip()
-                ex_dt = _parse_date_prefix(r.get("exDate") or r.get("ex_date"))
-                ex_str = ex_dt.isoformat() if ex_dt else None
-                parsed = classify_corporate_event_text(subj, ex_date=ex_str, source="NSE")
-                if parsed:
-                    out.append(parsed)
-            return out
+        with httpx.Client(headers=_BROWSER_HEADERS, timeout=2.2, follow_redirects=True) as client:
+            try:
+                client.get("https://www.nseindia.com/")
+            except Exception:
+                pass
+            resp = client.get(ca_url)
+            if resp.status_code == 200:
+                payload = resp.json()
+                rows = payload if isinstance(payload, list) else payload.get("data", []) if isinstance(payload, dict) else []
+                for r in rows[:15]:
+                    if not isinstance(r, dict):
+                        continue
+                    subj = str(r.get("subject") or r.get("purpose") or "").strip()
+                    ex_dt = _parse_date_prefix(r.get("exDate") or r.get("ex_date"))
+                    ex_str = ex_dt.isoformat() if ex_dt else None
+                    parsed = classify_corporate_event_text(subj, ex_date=ex_str, source="NSE")
+                    if parsed:
+                        out["events"].append(parsed)
+
+            bm_resp = client.get(bm_url)
+            if bm_resp.status_code == 200:
+                bm_payload = bm_resp.json()
+                bm_rows = bm_payload if isinstance(bm_payload, list) else bm_payload.get("data", []) if isinstance(bm_payload, dict) else []
+                today_d = date.today()
+                upcoming_earnings: List[date] = []
+                for row in bm_rows[:12]:
+                    if not isinstance(row, dict):
+                        continue
+                    purpose = str(row.get("bm_purpose") or row.get("purpose") or row.get("subject") or "").lower()
+                    if any(k in purpose for k in ("financial result", "unaudited", "audited", "quarterly result", "earnings")):
+                        bm_dt = _parse_date_prefix(row.get("bm_date") or row.get("meetingDate") or row.get("date"))
+                        if bm_dt and bm_dt >= today_d:
+                            upcoming_earnings.append(bm_dt)
+                if upcoming_earnings:
+                    out["earnings_date"] = min(upcoming_earnings).isoformat()
     except Exception:
-        return []
+        pass
+    return out
 
 
 def _extract_yf_splits_and_events_sync(symbol: str) -> Dict[str, Any]:
@@ -247,7 +271,22 @@ class CorporateActionsService:
                 yf_res, nse_res = await asyncio.gather(yf_task, nse_task, return_exceptions=True)
 
                 yf_data = yf_res if isinstance(yf_res, dict) else {"splits": [], "dividends": [], "earnings_date": None}
-                nse_list = nse_res if isinstance(nse_res, list) else []
+                if isinstance(nse_res, dict):
+                    nse_list = nse_res.get("events") or []
+                    nse_earnings = nse_res.get("earnings_date")
+                elif isinstance(nse_res, list):
+                    nse_list = nse_res
+                    nse_earnings = None
+                else:
+                    nse_list = []
+                    nse_earnings = None
+
+                # Prefer nearest valid upcoming earnings date between NSE board meeting calendar & Yahoo
+                yf_ed_dt = _parse_date_prefix(yf_data.get("earnings_date"))
+                nse_ed_dt = _parse_date_prefix(nse_earnings)
+                today_d = date.today()
+                candidates = [d for d in (nse_ed_dt, yf_ed_dt) if d is not None and d >= today_d]
+                final_earnings = min(candidates).isoformat() if candidates else (yf_data.get("earnings_date") or nse_earnings)
 
                 splits = list(yf_data.get("splits") or [])
                 restructuring = []
@@ -260,7 +299,7 @@ class CorporateActionsService:
 
                 out = {
                     "symbol": symbol,
-                    "earnings_date": yf_data.get("earnings_date"),
+                    "earnings_date": final_earnings,
                     "dividends": yf_data.get("dividends") or [],
                     "splits": splits,
                     "restructuring_events": restructuring,
@@ -298,6 +337,46 @@ class CorporateActionsService:
                     merged["news_events"].append(ev)
 
         return merged
+
+    @staticmethod
+    def check_earnings_blackout(
+        corp_actions_or_date: Any,
+        ref_date: Optional[date] = None,
+        blackout_sessions: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate whether an upcoming quarterly earnings date falls inside the
+        pre-result blackout window (`<= blackout_sessions` trading sessions, `U-039`).
+        """
+        raw_ed = (
+            corp_actions_or_date.get("earnings_date")
+            if isinstance(corp_actions_or_date, dict)
+            else corp_actions_or_date
+        )
+        ed_dt = _parse_date_prefix(raw_ed)
+        today = ref_date or date.today()
+        if ed_dt is None or ed_dt < today:
+            return {
+                "in_blackout": False,
+                "earnings_date": ed_dt.isoformat() if ed_dt else None,
+                "trading_days_until": None,
+                "reason": None,
+            }
+        from backend.services.expiry_calendar import count_trading_days_between
+
+        td_diff = count_trading_days_between(today, ed_dt)
+        in_window = 0 <= td_diff <= max(1, int(blackout_sessions))
+        reason = (
+            f"Earnings blackout guard ({ed_dt.isoformat()} in {td_diff} trading session(s))"
+            if in_window
+            else None
+        )
+        return {
+            "in_blackout": in_window,
+            "earnings_date": ed_dt.isoformat(),
+            "trading_days_until": td_diff,
+            "reason": reason,
+        }
 
     @staticmethod
     def adjust_candles_for_corporate_actions(

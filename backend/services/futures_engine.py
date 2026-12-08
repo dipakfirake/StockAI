@@ -95,10 +95,19 @@ def compute_futures_metrics(
     near_oi: Optional[float] = None,
     next_oi: Optional[float] = None,
     oi_change_pct: float = 0.0,
+    oi_3d_pct: Optional[float] = None,
+    oi_5d_pct: Optional[float] = None,
+    oi_intensity_ratio: Optional[float] = None,
+    rollover_spread: Optional[float] = None,
     price_change_pct: float = 0.0,
     mwpl_used_pct: float = 0.0,
+    tbill_yield_pct: float = 6.75,
 ) -> Dict[str, Any]:
-    """Compute Futures Basis, Annualized Cost-of-Carry, Rollover %, OI Quadrant, and MWPL ban status."""
+    """
+    Compute Futures Basis, Annualized Cost-of-Carry vs RBI T-Bill Spread (`U-175`),
+    Expiry-Week Rollover % & Spread (`U-177`), Multi-Day OI Quadrant & Intensity (`U-176`),
+    and MWPL ban status.
+    """
     s = max(0.01, float(spot_price or 0.0))
     dte = max(1, int(days_to_expiry or 15))
     # Risk-free 7% annual benchmark proxy if explicit futures quote omitted
@@ -107,11 +116,26 @@ def compute_futures_metrics(
     basis = fut - s
     basis_pct = (basis / s) * 100.0
     coc_annual_pct = ((fut - s) / s) * (365.0 / dte) * 100.0
+    spread_vs_tbill = round(coc_annual_pct - float(tbill_yield_pct or 6.75), 2)
+    if spread_vs_tbill >= 4.25:
+        basis_regime = "FROTHY_PREMIUM"
+    elif spread_vs_tbill <= -2.0 or coc_annual_pct < 2.0:
+        basis_regime = "DISCOUNT_HEDGE"
+    else:
+        basis_regime = "CARRY_PARITY"
+
     quadrant = classify_oi_quadrant(price_change_pct, oi_change_pct)
 
     rollover_pct = None
     if near_oi is not None and next_oi is not None and (near_oi + next_oi) > 0:
         rollover_pct = round((float(next_oi) / float(near_oi + next_oi)) * 100.0, 2)
+
+    rollover_signal = "NORMAL"
+    if rollover_pct is not None and dte <= 5:
+        if rollover_pct >= 55.0:
+            rollover_signal = "STRONG_ROLLOVER"
+        elif rollover_pct < 35.0:
+            rollover_signal = "WEAK_ROLLOVER"
 
     ban_active = float(mwpl_used_pct or 0.0) >= 95.0
     near_ban = 80.0 <= float(mwpl_used_pct or 0.0) < 95.0
@@ -123,9 +147,17 @@ def compute_futures_metrics(
         "basis_points": round(basis, 2),
         "basis_pct": round(basis_pct, 3),
         "cost_of_carry_annual_pct": round(coc_annual_pct, 2),
+        "cost_of_carry_vs_tbill_pct": spread_vs_tbill,
+        "basis_regime": basis_regime,
         "oi_quadrant": quadrant,
         "oi_change_pct": round(float(oi_change_pct), 2),
+        "oi_3d_pct": round(float(oi_3d_pct), 2) if oi_3d_pct is not None else round(float(oi_change_pct), 2),
+        "oi_5d_pct": round(float(oi_5d_pct), 2) if oi_5d_pct is not None else round(float(oi_change_pct), 2),
+        "oi_intensity_ratio": round(float(oi_intensity_ratio), 2) if oi_intensity_ratio is not None else 1.0,
         "rollover_pct": rollover_pct,
+        "rollover_spread": round(float(rollover_spread), 2) if rollover_spread is not None else None,
+        "rollover_signal": rollover_signal,
+        "is_expiry_week": dte <= 5,
         "mwpl_used_pct": round(float(mwpl_used_pct or 0.0), 1),
         "fno_ban_active": ban_active,
         "mwpl_warning": near_ban or ban_active,
@@ -141,7 +173,8 @@ def compute_futures_risk_advisor(
     ban_active: bool,
 ) -> Dict[str, Any]:
     """SPAN/Exposure margin estimate + Tail Overnight MTM Crash Reserve Advisory."""
-    lot_size = LOT_SIZE_ESTIMATES.get(symbol, max(100, int(round(500_000.0 / max(futures_price, 50.0)))))
+    from backend.services.expiry_calendar import get_lot_size
+    lot_size = get_lot_size(symbol, spot_price=futures_price)
     contract_notional = futures_price * lot_size
     margin_pct = 16.0 if is_index else (22.0 if atr_pct < 0.025 else 28.0)
     est_margin_inr = round(contract_notional * (margin_pct / 100.0), 0)
@@ -285,6 +318,10 @@ class FuturesEngineService:
         near_oi: Optional[float] = None,
         next_oi: Optional[float] = None,
         oi_change_pct: float = 0.0,
+        oi_3d_pct: Optional[float] = None,
+        oi_5d_pct: Optional[float] = None,
+        oi_intensity_ratio: Optional[float] = None,
+        rollover_spread: Optional[float] = None,
         mwpl_used_pct: float = 0.0,
         vix_level: float = 15.0,
     ) -> Optional[Dict[str, Any]]:
@@ -306,6 +343,10 @@ class FuturesEngineService:
             near_oi=near_oi,
             next_oi=next_oi,
             oi_change_pct=oi_change_pct,
+            oi_3d_pct=oi_3d_pct,
+            oi_5d_pct=oi_5d_pct,
+            oi_intensity_ratio=oi_intensity_ratio,
+            rollover_spread=rollover_spread,
             price_change_pct=price_chg_pct,
             mwpl_used_pct=mwpl_used_pct,
         )
@@ -384,6 +425,7 @@ class FuturesEngineService:
             "model_used": model_used,
             "active_model": model_used,
             "action": action,
+            "lot_size": risk_adv["lot_size"],
             "prob_bullish": round(prob_up, 4),
             "confidence": round(max(prob_up, 1.0 - prob_up) * 100.0, 1),
             "contract_metrics": metrics,

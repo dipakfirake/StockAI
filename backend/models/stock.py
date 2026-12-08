@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, Boolean, BigInteger, DateTime, Float
+from sqlalchemy import String, Boolean, BigInteger, Integer, DateTime, Float
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -26,6 +26,12 @@ class Stock(Base):
     delivery_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     avg_turnover_cr: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_bhavcopy_date: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
+    delivery_qty: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    delivery_value_rs: Mapped[float | None] = mapped_column(Float, nullable=True)
+    surveillance_stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    is_t2t: Mapped[bool] = mapped_column(Boolean, default=False)
+    fno_lot_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    next_earnings_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

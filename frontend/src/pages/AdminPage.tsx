@@ -3407,6 +3407,38 @@ export default function AdminPage() {
                 </div>
               </div>
             )}
+
+            {auditCycle?.regime_breakdown && Object.keys(auditCycle.regime_breakdown).length > 0 && (
+              <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase', fontWeight: 700, marginBottom: 8 }}>
+                  Macro Regime Attribution
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                  {Object.entries(auditCycle.regime_breakdown).map(([regName, stats]: [string, any]) => (
+                    <div
+                      key={regName}
+                      className="mono"
+                      style={{
+                        padding: '8px 12px',
+                        borderRadius: 8,
+                        background: 'rgba(0, 0, 0, 0.25)',
+                        border: '1px solid rgba(255, 255, 255, 0.08)',
+                        fontSize: '0.78rem',
+                      }}
+                    >
+                      <span style={{ fontWeight: 700, color: '#f8fafc' }}>{regName}</span>{' '}
+                      <span style={{ color: 'var(--text-secondary)' }}>
+                        ({stats?.total_trades ?? 0} trades · {stats?.win_rate_pct ?? 0}% WR ·{' '}
+                      </span>
+                      <span style={{ color: (stats?.total_pnl_rupees || 0) >= 0 ? '#34d399' : '#f87171', fontWeight: 700 }}>
+                        ₹{Math.round(stats?.total_pnl_rupees || 0).toLocaleString('en-IN')}
+                      </span>
+                      <span style={{ color: 'var(--text-secondary)' }}>)</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Historical & Available Excel Files Table */}

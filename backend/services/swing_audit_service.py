@@ -338,6 +338,7 @@ async def ensure_swing_audit_schema(db: AsyncSession):
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS user_buy_price NUMERIC(12, 4);
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS user_buy_time TIMESTAMPTZ;
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS sector VARCHAR(60);
+                        ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS macro_regime VARCHAR(32);
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS fill_confirmed BOOLEAN DEFAULT TRUE;
 
                         DELETE FROM swing_trade_audits a
@@ -369,6 +370,7 @@ async def ensure_swing_audit_schema(db: AsyncSession):
         elif "sqlite" in dialect_name.lower():
             for sql_stmt in (
                 "ALTER TABLE swing_trade_audits ADD COLUMN sector VARCHAR(60);",
+                "ALTER TABLE swing_trade_audits ADD COLUMN macro_regime VARCHAR(32);",
                 "ALTER TABLE swing_trade_audits ADD COLUMN fill_confirmed BOOLEAN DEFAULT 1;",
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_swing_audit_cycle_symbol ON swing_trade_audits (cycle_id, symbol) WHERE cycle_id IS NOT NULL;",
             ):
@@ -506,6 +508,7 @@ class SwingAuditService:
         user_buy_price: Optional[float] = None,
         notes: Optional[str] = None,
         sector: Optional[str] = None,
+        macro_regime: Optional[str] = None,
         defer_price_sync: bool = False
     ) -> SwingTradeAudit:
         """
@@ -519,7 +522,7 @@ class SwingAuditService:
         cycle = await SwingAuditService.get_or_create_active_cycle(db, rec_date)
 
         clean_sym = symbol.replace(".NS", "").replace(".BO", "").strip().upper()
-        norm_symbol = f"{clean_sym}.NS"
+        norm_symbol = f"{clean_sym}.BO" if symbol.strip().upper().endswith(".BO") else f"{clean_sym}.NS"
 
         # Check if symbol is already audited in this cycle (active or closed)
         cycle_existing_stmt = select(SwingTradeAudit).where(
@@ -574,8 +577,9 @@ class SwingAuditService:
         audit = SwingTradeAudit(
             cycle_id=cycle.id,
             symbol=norm_symbol,
-            company_name=company_name or norm_symbol.replace(".NS", ""),
+            company_name=company_name or norm_symbol.replace(".NS", "").replace(".BO", ""),
             sector=sector,
+            macro_regime=macro_regime,
             recommendation_date=rec_date,
             buy_price=buy_price,
             target_price=target_price,
@@ -733,13 +737,15 @@ class SwingAuditService:
             total_sc = stock_data.get("total_score")
             score_dec = Decimal(str(round(float(total_sc), 1))) if total_sc is not None else None
             sector_name = stock_data.get("sector")
+            regime_tag = stock_data.get("macro_regime") or stock_data.get("market_regime")
 
             entry_tag = _infer_entry_tag(trade_plan)
             audit = SwingTradeAudit(
                 cycle_id=cycle.id,
                 symbol=norm_symbol,
-                company_name=stock_data.get("name") or norm_symbol.replace(".NS", ""),
+                company_name=stock_data.get("name") or norm_symbol.replace(".NS", "").replace(".BO", ""),
                 sector=sector_name,
+                macro_regime=regime_tag,
                 recommendation_date=rec_date,
                 buy_price=buy_price,
                 target_price=target_price,
@@ -2799,6 +2805,42 @@ class SwingAuditService:
                 elif col_i == 11:
                     cell.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
 
+            # Regime Attribution Summary Table (`U-050`)
+            cat_row += 2
+            ws_cat.row_dimensions[cat_row].height = 22
+            reg_title = ws_cat.cell(row=cat_row, column=1, value="Macro Regime Win Rate Attribution (Phase 1)")
+            reg_title.font = Font(name="Calibri", size=11, bold=True, color="1E293B")
+            cat_row += 1
+            reg_headers = ["Macro Regime", "Total Trades", "Open", "Closed", "Wins", "Win Rate %", "Avg Closed Ret %", "Net P&L (₹)"]
+            for col_i, h_txt in enumerate(reg_headers, 1):
+                c_h = ws_cat.cell(row=cat_row, column=col_i, value=h_txt)
+                c_h.font = th_font
+                c_h.fill = th_fill
+                c_h.alignment = Alignment(horizontal="center", vertical="center")
+                c_h.border = thin_border
+            cat_row += 1
+            audits_by_reg: dict[str, list] = defaultdict(list)
+            for a in audits:
+                reg_lbl = str(getattr(a, "macro_regime", None) or "UNSPECIFIED").strip() or "UNSPECIFIED"
+                audits_by_reg[reg_lbl].append(a)
+            for reg_lbl, r_list in sorted(audits_by_reg.items()):
+                r_closed = [a for a in r_list if str(getattr(a, "status", "IN_PROGRESS")) != "IN_PROGRESS"]
+                r_wins = sum(
+                    1 for a in r_closed
+                    if str(getattr(a, "status", "")) in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT")
+                    or (str(getattr(a, "status", "")) in ("DAY_11_EXIT", "CLOSED", "EXITED", "COMPLETED", "MANUAL_EXIT", "SQUARED_OFF") and float(getattr(a, "profit_loss_pct", 0.0) or 0.0) > 0)
+                )
+                r_wr = round((r_wins / len(r_closed)) * 100.0, 1) if r_closed else 0.0
+                r_avg = round(sum(float(getattr(a, "profit_loss_pct", 0.0) or 0.0) for a in r_closed) / len(r_closed), 2) if r_closed else 0.0
+                r_pnl = round(sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in r_closed), 2)
+                for col_i, r_v in enumerate([reg_lbl, len(r_list), len(r_list) - len(r_closed), len(r_closed), r_wins, f"{r_wr:.1f}%", f"{r_avg:+.2f}%", r_pnl], 1):
+                    rc = ws_cat.cell(row=cat_row, column=col_i, value=r_v)
+                    rc.border = data_border
+                    rc.alignment = Alignment(vertical="center", horizontal="left" if col_i == 1 else ("right" if col_i == 8 else "center"))
+                    if col_i == 8:
+                        rc.number_format = "₹#,##0.00;[Red]-₹#,##0.00"
+                cat_row += 1
+
             # Section 2: Category-Wise Stock Breakdown on same sheet
             cat_row += 2
             stock_list_headers = [
@@ -2963,6 +3005,30 @@ class SwingAuditService:
             return None
 
     @staticmethod
+    def _compute_regime_breakdown(audits: list) -> dict[str, dict]:
+        """Compute per-macro-regime trade count, win rate, and realized P&L attribution (`U-050`)."""
+        regime_breakdown: dict[str, dict] = {}
+        by_reg_agg: dict[str, list] = defaultdict(list)
+        for a in audits:
+            rk = str(getattr(a, "macro_regime", None) or "UNSPECIFIED")
+            by_reg_agg[rk].append(a)
+        for rk, r_auds in by_reg_agg.items():
+            r_cl = [a for a in r_auds if (a.status or "IN_PROGRESS") != "IN_PROGRESS"]
+            r_wn = sum(
+                1 for a in r_cl
+                if (a.status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT"))
+                or (a.status in ("DAY_11_EXIT", "CLOSED", "EXITED", "COMPLETED", "MANUAL_EXIT", "SQUARED_OFF") and float(a.profit_loss_pct or 0.0) > 0)
+            )
+            regime_breakdown[rk] = {
+                "total_trades": len(r_auds),
+                "closed_trades": len(r_cl),
+                "win_trades": r_wn,
+                "win_rate_pct": round((r_wn / len(r_cl)) * 100.0, 1) if r_cl else 0.0,
+                "total_pnl_rupees": round(sum(float(a.realized_pnl_rupees or 0.0) for a in r_cl), 2),
+            }
+        return regime_breakdown
+
+    @staticmethod
     async def get_cycle_summary(db: AsyncSession, cycle_id: Optional[uuid.UUID] = None) -> Dict[str, Any]:
         """Returns JSON representation of active or specified audit cycle for dashboard API."""
         try:
@@ -3091,6 +3157,7 @@ class SwingAuditService:
                     "symbol": a.symbol,
                     "company_name": a.company_name or a.symbol,
                     "sector": getattr(a, "sector", None),
+                    "macro_regime": getattr(a, "macro_regime", None),
                     "recommendation_date": rec_dt_str,
                     "buy_price": float(a.buy_price or 0.0),
                     "user_bought": bool(a.user_bought),
@@ -3127,6 +3194,8 @@ class SwingAuditService:
             user_exec_closed = user_exec_wins + user_exec_losses
             user_exec_wr = round((user_exec_wins / user_exec_closed) * 100, 2) if user_exec_closed > 0 else 0.0
 
+            regime_breakdown = SwingAuditService._compute_regime_breakdown(audits)
+
             return {
                 "cycle": {
                     "id": str(cycle.id),
@@ -3154,7 +3223,8 @@ class SwingAuditService:
                     "user_executed_pnl_rupees": round(user_exec_pnl, 2),
                     "total_gain_loss_pct": float(cycle.total_gain_loss_pct or 0.0),
                     "total_pnl_rupees": c_pnl,
-                    "excel_file_path": cycle.excel_file_path
+                    "excel_file_path": cycle.excel_file_path,
+                    "regime_breakdown": regime_breakdown,
                 },
                 "trades": trades_list
             }

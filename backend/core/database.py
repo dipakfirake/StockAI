@@ -112,6 +112,8 @@ async def create_db_tables():
                     END IF;
 
                     IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'swing_trade_audits') THEN
+                        ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS sector VARCHAR(60);
+                        ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS macro_regime VARCHAR(32);
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS target_1 NUMERIC(12, 4);
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS target_2 NUMERIC(12, 4);
                         ALTER TABLE swing_trade_audits ADD COLUMN IF NOT EXISTS target_3 NUMERIC(12, 4);
@@ -166,6 +168,7 @@ async def create_db_tables():
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS trailing_enabled BOOLEAN DEFAULT TRUE;
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS closed_by VARCHAR(30);
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(60);
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS macro_regime VARCHAR(32);
                     END IF;
 
                     IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'notifications') THEN
@@ -187,6 +190,12 @@ async def create_db_tables():
                         ALTER TABLE stocks ADD COLUMN IF NOT EXISTS delivery_pct DOUBLE PRECISION;
                         ALTER TABLE stocks ADD COLUMN IF NOT EXISTS avg_turnover_cr DOUBLE PRECISION;
                         ALTER TABLE stocks ADD COLUMN IF NOT EXISTS last_bhavcopy_date VARCHAR(10);
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS delivery_qty BIGINT;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS delivery_value_rs DOUBLE PRECISION;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS surveillance_stage VARCHAR(20);
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS is_t2t BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS fno_lot_size INTEGER;
+                        ALTER TABLE stocks ADD COLUMN IF NOT EXISTS next_earnings_date VARCHAR(10);
                         CREATE INDEX IF NOT EXISTS ix_stocks_isin ON stocks (isin);
                         CREATE INDEX IF NOT EXISTS ix_stocks_bse_scrip_code ON stocks (bse_scrip_code);
                         CREATE INDEX IF NOT EXISTS ix_stocks_last_bhavcopy_date ON stocks (last_bhavcopy_date);

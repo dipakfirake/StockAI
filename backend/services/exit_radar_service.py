@@ -12,6 +12,7 @@ using a single batched quote sweep (API rate-limit compliant):
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -195,7 +196,10 @@ async def build_user_exit_radar(db: AsyncSession, user_id) -> Dict[str, Any]:
     try:
         from backend.core.cache import cache_get
         reg = await cache_get("market:regime:v3")
-        if isinstance(reg, dict) and str(reg.get("regime", "")).upper() in ("BEAR_CRASH", "SEVERE_CRASH", "HIGH_VOL_CRASH"):
+        if isinstance(reg, dict) and (
+            bool(reg.get("crash_lock_active"))
+            or str(reg.get("regime", "")).upper() in ("BEAR_CRASH", "SEVERE_CRASH", "HIGH_VOL_CRASH")
+        ):
             macro_crash_lock = True
     except Exception:
         macro_crash_lock = False

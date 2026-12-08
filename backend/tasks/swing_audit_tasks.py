@@ -36,16 +36,20 @@ async def run_eod_screener_and_audit_sync_async():
 
     cataloged_count = 0
     async with AsyncSessionLocal() as db:
-        # Phase 2: Auto-catalog elite high-conviction recommendations across all sectors into active audit cycle
-        logger.info("EOD Pipeline Step 2/3: Cataloging high-conviction trades across all 10 sectors into active audit cycle...")
+        # Phase 2: Auto-catalog high-conviction setups passing Sector RRG Gate & Macro Crash Lock (`U-035`, `U-050`)
+        logger.info("EOD Pipeline Step 2/3: Cataloging qualifying BUY setups into active audit cycle...")
         by_sector = {}
         for item in buy_candidates:
             score_val = float(item.get("total_score", 0.0) or 0.0)
+            rrg_quad = str(item.get("sector_rrg_quadrant") or "").upper()
+            if rrg_quad == "LAGGING":
+                logger.info(f"Sector-Index Gate skipped {item.get('symbol')} in LAGGING sector {item.get('sector')}.")
+                continue
             if score_val >= 70.0 and item.get("trade_plan") and item.get("symbol"):
                 sec = item.get("sector") or "Nifty 50 (Benchmark)"
                 by_sector.setdefault(sec, []).append(item)
 
-        # Select top 2 highest-scoring setups per sector to ensure balanced multi-sector coverage
+        # Select top setups per healthy sector (excluding lagging sectors)
         top_candidates = []
         for sec_name, candidates in by_sector.items():
             candidates.sort(key=lambda x: float(x.get("total_score", 0.0) or 0.0), reverse=True)
@@ -57,8 +61,8 @@ async def run_eod_screener_and_audit_sync_async():
         # Phase 2: Consecutive-SL cooldown check + auto-catalog into active cycle (single EOD price sync in Phase 3)
         from backend.services.swing_audit_service import SwingAuditService
         closing_window = await SwingAuditService.is_closing_window_active(db)
-        if closing_window:
-            logger.info("EOD Pipeline: Active cycle is in Day-11 post-close settlement window (15:30-15:45 IST); deferring new EOD picks so closing cycle archives cleanly.")
+        if closing_window or bool(screener_data.get("crash_lock_active") if isinstance(screener_data, dict) else False):
+            logger.info("EOD Pipeline: Closing window or Macro Crash Lock active; deferring new EOD BUY cataloging cleanly.")
             filtered_candidates = []
         else:
             filtered_candidates = await SwingAuditService.filter_cooldown_symbols(db, top_candidates)
@@ -68,6 +72,7 @@ async def run_eod_screener_and_audit_sync_async():
                 plan = item.get("trade_plan")
                 sym = item.get("symbol")
                 sec = item.get("sector")
+                m_reg = item.get("macro_regime") or (screener_data.get("macro_regime") if isinstance(screener_data, dict) else None)
                 await swing_audit_service.track_swing_trade(
                     db=db,
                     symbol=sym,
@@ -75,6 +80,7 @@ async def run_eod_screener_and_audit_sync_async():
                     company_name=item.get("name") or sym,
                     total_score=score,
                     sector=sec,
+                    macro_regime=m_reg,
                     defer_price_sync=True,
                 )
                 cataloged_count += 1

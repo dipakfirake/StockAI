@@ -133,10 +133,10 @@ class TestMathematicalPrecision:
 
     def test_options_chain_and_dynamic_lot_sizes(self):
         """Test dynamic lot sizes and strategy recommendation."""
-        # Verify lot sizes
-        assert OptionsChainGenerator.get_lot_size("^NSEI") == 50
-        assert OptionsChainGenerator.get_lot_size("^NSEBANK") == 15
-        assert OptionsChainGenerator.get_lot_size("RELIANCE.NS") == 250
+        # Verify lot sizes (synced with NSE 2025/2026 F&O revision U-143)
+        assert OptionsChainGenerator.get_lot_size("^NSEI") == 75
+        assert OptionsChainGenerator.get_lot_size("^NSEBANK") == 30
+        assert OptionsChainGenerator.get_lot_size("RELIANCE.NS") == 500
         assert OptionsChainGenerator.get_lot_size("TCS.NS") == 175
 
         # Test chain generation with zero price (must return clean dict, not [])
@@ -149,12 +149,12 @@ class TestMathematicalPrecision:
         chain_valid = OptionsChainGenerator.generate_chain("^NSEI", 24500.0, 14.5)
         assert isinstance(chain_valid, dict)
         assert len(chain_valid["chain"]) > 0
-        assert chain_valid["lot_size"] == 50
+        assert chain_valid["lot_size"] == 75
 
         # Test strategy recommendation
         strategy_buy = OptionsChainGenerator.recommend_strategy(chain_valid, "BUY", 75.0, 14.5)
         assert strategy_buy is not None
-        assert strategy_buy["lot_size"] == 50
+        assert strategy_buy["lot_size"] == 75
         assert strategy_buy["max_profit_per_lot"] >= 0.0
         assert strategy_buy["max_loss_per_lot"] >= 0.0
         assert len(strategy_buy["legs"]) == 2

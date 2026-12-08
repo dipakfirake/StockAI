@@ -766,6 +766,59 @@ class ScreenerService:
             except Exception as e:
                 logger.debug(f"Failed to prefetch Nifty/VIX regime data: {e}")
 
+            # Phase 1: Compute multi-factor VIX, global macro FX/yield overlay, cached 11-sector RRG & batch DB delivery Z-scores
+            from backend.services.regime_engine import (
+                analyze_multi_factor_vix,
+                assess_global_macro_overlay,
+                compute_distribution_days,
+            )
+            vix_multi = analyze_multi_factor_vix(vix_candles, spot_vix=(vix_quote or {}).get("price"))
+            dist_days_25d = compute_distribution_days(nifty_candles if "nifty_candles" in locals() else None)
+            sector_rrg_map: dict[str, dict] = {}
+            global_macro_map: dict = {}
+            delivery_z_map: dict[str, dict] = {}
+            try:
+                rrg_payload, gm_res = await asyncio.gather(
+                    cache_get("market:sectors:rrg:v1"),
+                    asyncio.wait_for(assess_global_macro_overlay(), timeout=1.5),
+                    return_exceptions=True,
+                )
+                if isinstance(rrg_payload, dict) and rrg_payload.get("sectors"):
+                    sector_rrg_map = {
+                        r["symbol"]: r for r in rrg_payload["sectors"] if isinstance(r, dict) and r.get("symbol")
+                    }
+                if isinstance(gm_res, dict):
+                    global_macro_map = gm_res
+            except Exception:
+                pass
+            if not os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    from backend.core.database import AsyncSessionLocal
+                    from backend.data.ingestion.bhavcopy_service import bhavcopy_service as _bh_svc
+                    async with AsyncSessionLocal() as _deliv_db:
+                        delivery_z_map = await asyncio.wait_for(
+                            _bh_svc.get_delivery_zscore_map(_deliv_db, target_symbols),
+                            timeout=2.0,
+                        )
+                except Exception:
+                    delivery_z_map = {}
+
+            from backend.services.market_funnel import assess_macro_stress_regime as _assess_macro_pre
+            n_pre_close = float(nifty_indicators.get("close") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
+            n_pre_e20 = float(nifty_indicators.get("ema_21") or nifty_indicators.get("ema_20") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
+            n_pre_e50 = float(nifty_indicators.get("ema_50") or 0.0) if isinstance(nifty_indicators, dict) else 0.0
+            n_pre_adx = float(nifty_indicators.get("adx_14") or 22.0) if isinstance(nifty_indicators, dict) else 22.0
+            macro_pre = _assess_macro_pre(
+                nifty_close=n_pre_close,
+                nifty_ema20=n_pre_e20,
+                nifty_ema50=n_pre_e50,
+                vix_level=vix_multi["vix_level"],
+                vix_3d_change_pct=vix_multi["vix_3d_change_pct"],
+                distribution_days_25d=dist_days_25d,
+                nifty_adx=n_pre_adx,
+                benchmark_bars=nifty_candles if "nifty_candles" in locals() else None,
+            )
+
             await _notify_progress(0, len(target_symbols), stage=f"Scanning {len(target_symbols)} symbols", pct=20)
 
             # 3. Paced bounded concurrency (4 workers + higher per-symbol budget for sector scans prevents timeouts)
@@ -781,18 +834,32 @@ class ScreenerService:
                         await asyncio.sleep(min(0.25, pace_seconds))
                     try:
                         q_payload = quotes_map.get(sym)
-                        if sym in delivery_meta_map:
+                        d_row = {**(delivery_meta_map.get(sym) or {}), **(delivery_z_map.get(sym) or {})}
+                        if d_row:
                             q_payload = {
                                 **(q_payload or {}),
-                                "delivery_pct": delivery_meta_map[sym].get("delivery_pct"),
-                                "avg_turnover_cr": delivery_meta_map[sym].get("avg_turnover_cr"),
+                                "delivery_pct": d_row.get("delivery_pct") if d_row.get("delivery_pct") is not None else (q_payload or {}).get("delivery_pct"),
+                                "avg_turnover_cr": d_row.get("avg_turnover_cr") if d_row.get("avg_turnover_cr") is not None else (q_payload or {}).get("avg_turnover_cr"),
                             }
+                        nifty_with_ctx = (
+                            {
+                                **(nifty_indicators or {}),
+                                "_phase1_ctx": {
+                                    "regime_info": macro_pre,
+                                    "sector_rrg": sector_rrg_map,
+                                    "global_macro": global_macro_map,
+                                    "delivery_meta": d_row,
+                                },
+                            }
+                            if (sector_rrg_map or global_macro_map or d_row or macro_pre)
+                            else nifty_indicators
+                        )
                         res = await asyncio.wait_for(
                             ScreenerService._analyze_symbol(
                                 sym,
                                 force_refresh=force_refresh,
                                 prefetched_quote=q_payload,
-                                prefetched_nifty_indicators=nifty_indicators,
+                                prefetched_nifty_indicators=nifty_with_ctx,
                                 prefetched_candles=prefetched_candles_map.get(sym),
                             ),
                             timeout=symbol_timeout,
@@ -859,6 +926,10 @@ class ScreenerService:
                 nifty_ema50=n_ema50,
                 vix_level=n_vix,
                 breadth_above_ema50_pct=breadth_pct,
+                vix_3d_change_pct=vix_multi["vix_3d_change_pct"],
+                distribution_days_25d=dist_days_25d,
+                nifty_adx=n_pre_adx,
+                benchmark_bars=nifty_candles if "nifty_candles" in locals() else None,
             )
             tracker.macro_regime = macro_info
 
@@ -970,7 +1041,11 @@ class ScreenerService:
                 "top_buy_pick": buy_stocks[0]["symbol"] if buy_stocks else None,
                 "top_sell_pick": sell_stocks[0]["symbol"] if sell_stocks else None,
                 "macro_regime": funnel_meta["macro_regime"],
+                "quant_regime": macro_info.get("quant_regime", "BULL_TREND"),
                 "crash_lock_active": funnel_meta["crash_lock_active"],
+                "vix_3d_change_pct": macro_info.get("vix_3d_change_pct", 0.0),
+                "distribution_days_25d": macro_info.get("distribution_days_25d", 0),
+                "position_size_mult": macro_info.get("position_size_mult", 1.0),
                 "zero_stock_reason": funnel_meta["zero_stock_reason"],
                 "funnel_stages": funnel_meta["stages"],
                 "cap_breakdown": funnel_meta["cap_breakdown"],
@@ -1116,10 +1191,27 @@ class ScreenerService:
             buy_stocks = [r for r in all_results if r.get("action") == "BUY" and float(r.get("total_score", 0) or 0) >= min_score]
             buy_stocks.sort(key=lambda x: float(x.get("total_score", 0) or 0), reverse=True)
 
+            # Enforce macro crash lock in aggregated multi-sector sweep as well (`U-033`)
+            from backend.services.market_funnel import assess_macro_stress_regime
+            n_c_all = float((nifty_indicators or {}).get("close") or 0.0)
+            n_e20_all = float((nifty_indicators or {}).get("ema_21") or (nifty_indicators or {}).get("ema_20") or 0.0)
+            n_e50_all = float((nifty_indicators or {}).get("ema_50") or 0.0)
+            vix_all = float(((quotes_map or {}).get("^INDIAVIX") or {}).get("price") or 15.0)
+            macro_all = assess_macro_stress_regime(
+                nifty_close=n_c_all,
+                nifty_ema20=n_e20_all,
+                nifty_ema50=n_e50_all,
+                vix_level=vix_all,
+            )
+            if macro_all.get("crash_lock_active"):
+                buy_stocks = []
+
             out = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "total_scanned": len(all_symbols),
                 "sectors_scanned": list(SECTOR_UNIVERSES.keys()),
+                "macro_regime": macro_all.get("quant_regime", macro_all.get("regime")),
+                "crash_lock_active": bool(macro_all.get("crash_lock_active", False)),
                 "buy_stocks": buy_stocks,
                 "all_results": all_results,
                 "setups_found": len(buy_stocks),
@@ -1211,6 +1303,10 @@ class ScreenerService:
         prefetched_quote: Optional[dict] = None,
         prefetched_nifty_indicators: Optional[dict] = None,
         prefetched_candles: Optional[list[dict]] = None,
+        prefetched_regime_info: Optional[dict] = None,
+        prefetched_sector_rrg: Optional[dict] = None,
+        prefetched_global_macro: Optional[dict] = None,
+        prefetched_delivery_meta: Optional[dict] = None,
     ) -> dict:
         """Analyze a single symbol across all three dimensions."""
         cache_key = f"screener_analysis:{symbol}"
@@ -1438,18 +1534,39 @@ class ScreenerService:
 
             raw_conviction = float(committee["institutional_score"])
 
-            # Macro Market Regime Check (Protects against market crashes and sharp corrections)
+            # Extract Phase 1 context (packed via `_phase1_ctx` inside prefetched_nifty_indicators or direct args)
+            _p1_ctx = (prefetched_nifty_indicators or {}).get("_phase1_ctx") if isinstance(prefetched_nifty_indicators, dict) else {}
+            _p1_ctx = _p1_ctx if isinstance(_p1_ctx, dict) else {}
+            regime_ctx = prefetched_regime_info or _p1_ctx.get("regime_info") or {}
+            sector_rrg_map = prefetched_sector_rrg or _p1_ctx.get("sector_rrg") or {}
+            global_macro_ctx = prefetched_global_macro or _p1_ctx.get("global_macro") or {}
+            deliv_ctx = prefetched_delivery_meta or _p1_ctx.get("delivery_meta") or {}
+
+            # Global macro USD/INR FX & sovereign yield tilt (`U-038`, `U-045`) + Delivery Z-score / Bulk deal boost (`U-054`, `U-069`)
+            from backend.services.regime_engine import SCREENER_TO_SECTOR_INDEX, compute_sector_macro_tilt
+            raw_conviction += compute_sector_macro_tilt(resolved_sec, global_macro_ctx)
+            deliv_val_z = float(deliv_ctx.get("delivery_value_z") or 0.0) if isinstance(deliv_ctx, dict) else 0.0
+            bulk_5d_rs = float(deliv_ctx.get("bulk_net_5d_rs") or 0.0) if isinstance(deliv_ctx, dict) else 0.0
+            if deliv_val_z >= 1.5:
+                raw_conviction += 2.5
+            if bulk_5d_rs > 0:
+                raw_conviction += 1.5
+
+            # Macro Market Regime Check & Dynamic Regime Thresholds (`U-049`)
             market_defense_active = False
-            market_regime = "NORMAL"
+            market_regime = str(regime_ctx.get("quant_regime") or "NORMAL")
             nifty_rs = float(indicators.get("rs_momentum_20d", 0.0)) if indicators else 0.0
             is_nifty_bearish = bool(committee["is_nifty_bearish"])
 
             if is_nifty_bearish:
-                market_regime = "BEARISH_MARKET_REGIME"
+                if market_regime == "NORMAL":
+                    market_regime = "BEARISH_MARKET_REGIME"
                 market_defense_active = True
-                buy_threshold = 78.0  # In market corrections, require elite 78+ conviction for BUY
+                buy_threshold = 78.0
             else:
-                buy_threshold = 70.0  # Elevated precision threshold
+                buy_threshold = 70.0
+            if isinstance(regime_ctx, dict) and regime_ctx.get("min_buy_score"):
+                buy_threshold = max(buy_threshold, float(regime_ctx["min_buy_score"]))
 
             # If stock is genuinely selling off in a weak/lagging regime, enforce defensive filtering;
             # never penalize healthy positive compounders by -10 just because Nifty surged strongly.
@@ -1527,7 +1644,14 @@ class ScreenerService:
                 min_dist = min(max_dist * 0.85, max(entry_px * min_pct, min(sl_atr_mult, 1.45) * atr_safe))
                 return max(min_dist, min(max_dist, raw_dist))
 
-            # High-Precision BUY & Safety Vetoes (Data Hygiene + Advisory Hard-Block + Trend/200-EMA + Overbought)
+            # Phase 1 checks: T2T series, ASM/GSM surveillance, Earnings blackout, and Sector RRG Gate
+            is_t2t_flag = bool((deliv_ctx or {}).get("is_t2t") or (info or {}).get("is_t2t") or str((info or {}).get("series") or "").upper() in ("BE", "BZ", "T", "XT"))
+            surv_stage = (deliv_ctx or {}).get("surveillance_stage") or (info or {}).get("surveillance_stage")
+            earnings_check = corporate_actions_service.check_earnings_blackout(corp_actions or events)
+            sec_idx_sym = SCREENER_TO_SECTOR_INDEX.get(resolved_sec)
+            sec_rrg_item = sector_rrg_map.get(sec_idx_sym) if (sec_idx_sym and isinstance(sector_rrg_map, dict)) else None
+
+            # High-Precision BUY & Safety Vetoes (Data Hygiene + Surveillance/T2T + Earnings Blackout + Sector Gate + Advisory Hard-Block + Trend/200-EMA + Overbought)
             buy_veto_reason: Optional[str] = None
             hygiene_report = committee["hygiene"]
             adv_obj = committee.get("professional_advisory") or {}
@@ -1540,6 +1664,10 @@ class ScreenerService:
                     )
                 elif not hygiene_report.is_tradable:
                     buy_veto_reason = f"Liquidity / Circuit-Lock Firewall Veto ({hygiene_report.veto_reason})."
+                elif is_t2t_flag:
+                    buy_veto_reason = "T2T / Illiquid Settlement Series Exclusion (BE/BZ/T) -> HOLD."
+                elif str(surv_stage or "").upper() in ("STAGE_II", "GSM_STAGE_II", "GSM_STAGE_III", "GSM_STAGE_IV"):
+                    buy_veto_reason = f"Exchange ASM/GSM Surveillance Veto ({surv_stage}) -> HOLD."
                 elif adv_consensus == "DO_NOT_ENTER":
                     ca_flags = ", ".join((adv_obj.get("ca_forensic") or {}).get("red_flags") or [])
                     sec_flags = ", ".join((adv_obj.get("security_analyst") or {}).get("integrity_alerts") or [])
@@ -1547,7 +1675,13 @@ class ScreenerService:
                     buy_veto_reason = f"Advisory Panel Hard-Block Veto -> HOLD ({detail})."
 
             if buy_veto_reason is None and total_score >= buy_threshold:
-                if committee["is_high_uncertainty"]:
+                if earnings_check.get("in_blackout"):
+                    buy_veto_reason = f"{earnings_check['reason']} -> HOLD."
+                elif sec_rrg_item and not sec_rrg_item.get("sector_gate_pass", True):
+                    buy_veto_reason = (
+                        f"Sector Index Gate ({sec_rrg_item.get('name', sec_idx_sym)} below 20-EMA & {sec_rrg_item.get('quadrant', 'LAGGING')}) -> HOLD."
+                    )
+                elif committee["is_high_uncertainty"]:
                     buy_veto_reason = f"High ML Model Disagreement ({committee['model_disagreement']:.2f}); awaiting clearer consensus."
                 elif ml_p_sell >= 0.58 and ml_conf >= 0.55:
                     buy_veto_reason = f"ML Ensemble bearish veto (SELL {ml_p_sell * 100:.0f}% >= 58%)."
@@ -1950,8 +2084,23 @@ class ScreenerService:
                 "calibrated_win_prob": committee["calibrated_win_prob"],
                 "best_buy_reach_prob": committee["best_buy_reach_prob"],
                 "t2_hit_prob_at_best_buy": committee["t2_hit_prob_at_best_buy"],
-                "position_size_pct": risk_final["position_size_pct"],
+                "position_size_pct": round(
+                    float(risk_final["position_size_pct"]) * float((regime_ctx or {}).get("position_size_mult", 1.0) or 1.0),
+                    2,
+                ),
+                "risk_normalized_capital_inr": round(
+                    min(250_000.0, max(15_000.0, (100_000.0 * 0.01) / max(0.015, float(trade_plan_payload.get("risk_pct") or 3.0) / 100.0) * float((regime_ctx or {}).get("position_size_mult", 1.0) or 1.0))),
+                    0,
+                ),
                 "high_profit_rank_score": high_profit_rank_score,
+                "macro_regime": str((regime_ctx or {}).get("quant_regime") or market_regime),
+                "sector_rrg_quadrant": sec_rrg_item.get("quadrant") if isinstance(sec_rrg_item, dict) else None,
+                "delivery_value_z": deliv_val_z,
+                "bulk_net_5d_rs": bulk_5d_rs,
+                "surveillance_stage": surv_stage,
+                "is_t2t": is_t2t_flag,
+                "earnings_blackout": bool(earnings_check.get("in_blackout")),
+                "next_earnings_date": earnings_check.get("earnings_date"),
                 "qualitative_summary": qualitative_summary,
                 "agent_committee": committee["agent_opinions"],
                 "professional_advisory": committee.get("professional_advisory"),

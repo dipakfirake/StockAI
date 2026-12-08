@@ -38,51 +38,46 @@ def assess_macro_stress_regime(
     nifty_ema50: float = 0.0,
     vix_level: float = 15.0,
     breadth_above_ema50_pct: Optional[float] = None,
+    vix_3d_change_pct: float = 0.0,
+    distribution_days_25d: int = 0,
+    pairwise_corr_20d: float = 0.0,
+    pcr_oi: Optional[float] = None,
+    fii_net_3d_z: float = 0.0,
+    nifty_adx: float = 22.0,
+    benchmark_bars: Optional[List[dict]] = None,
 ) -> Dict[str, Any]:
     """
-    Classify macro market environment across NORMAL, STRESSED, and SEVERE_CRASH.
-    When SEVERE_CRASH activates (high VIX + downtrend + washed-out breadth), the
-    10-stage funnel enables crash lock so BUY count drops cleanly to 0 (capital preservation).
+    Classify macro market environment across `SEVERE_CRASH` / `STRESSED` / `NORMAL`
+    and 4-State Quantitative Regime (`BULL_TREND`, `CHOP_RANGE`, `HIGH_VOL_EXPANSION`, `BEAR_DISTRIBUTION`)
+    (`U-032`, `U-033`, `U-049`).
     """
-    nifty_below_20 = nifty_close > 0 and nifty_ema20 > 0 and nifty_close < nifty_ema20
-    nifty_below_50 = nifty_close > 0 and nifty_ema50 > 0 and nifty_close < nifty_ema50
-    breadth = 50.0 if breadth_above_ema50_pct is None else float(breadth_above_ema50_pct)
+    from backend.services.regime_engine import classify_4state_macro_regime
 
-    if (
-        (vix_level >= 28.0 and nifty_below_20 and nifty_below_50)
-        or (vix_level >= 25.0 and nifty_below_50 and breadth < 22.0)
-        or (nifty_below_20 and nifty_below_50 and breadth < 15.0)
-    ):
-        return {
-            "regime": "SEVERE_CRASH",
-            "crash_lock_active": True,
-            "min_ev_floor": 4.5,
-            "min_rr_floor": 3.0,
-            "min_buy_score": 82.0,
-            "zero_stock_reason": (
-                f"Macro Crash Lock active (VIX {vix_level:.1f}, Nifty below 20/50-EMA, breadth {breadth:.0f}%). "
-                "Preserving capital in cash until volatility stabilizes."
-            ),
-        }
-
-    if vix_level >= 21.0 or (nifty_below_20 and nifty_below_50) or breadth < 32.0:
-        return {
-            "regime": "STRESSED",
-            "crash_lock_active": False,
-            "min_ev_floor": 2.2,
-            "min_rr_floor": 2.3,
-            "min_buy_score": 72.0,
-            "zero_stock_reason": None,
-        }
-
-    return {
-        "regime": "NORMAL",
-        "crash_lock_active": False,
-        "min_ev_floor": 1.5,
-        "min_rr_floor": 2.0,
-        "min_buy_score": 68.0,
-        "zero_stock_reason": None,
-    }
+    res = classify_4state_macro_regime(
+        nifty_close=nifty_close,
+        nifty_ema20=nifty_ema20,
+        nifty_ema50=nifty_ema50,
+        nifty_adx=nifty_adx,
+        vix_info={
+            "vix_level": vix_level,
+            "vix_3d_change_pct": vix_3d_change_pct,
+            "vix_spike_gate": vix_3d_change_pct > 12.0,
+        },
+        breadth_info={
+            "pct_above_50ema": breadth_above_ema50_pct,
+            "distribution_days_25d": distribution_days_25d,
+            "pairwise_corr_20d": pairwise_corr_20d,
+        },
+        pcr_oi=pcr_oi,
+        fii_net_3d_z=fii_net_3d_z,
+        benchmark_bars=benchmark_bars,
+    )
+    # Preserve exact backward-compatible min_buy_score defaults expected by Phase 0 & funnel callers
+    if res["regime"] == "NORMAL":
+        res["min_buy_score"] = 68.0
+    elif res["regime"] == "STRESSED":
+        res["min_buy_score"] = max(72.0, float(res.get("min_buy_score") or 72.0))
+    return res
 
 
 def classify_best_buy_eligibility(

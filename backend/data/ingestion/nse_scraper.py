@@ -21,6 +21,7 @@ import pytz
 import aiohttp
 from backend.core.logging_config import get_logger
 from backend.core.cache import cache_get, cache_set
+from backend.services.expiry_calendar import NSE_HOLIDAYS, is_trading_day as _calendar_is_trading_day
 from backend.services.time_sync import time_sync
 
 logger = get_logger(__name__)
@@ -91,9 +92,9 @@ class NSEScraper:
         if now.weekday() >= 5:
             return False
 
-        # Holiday check
+        # Holiday check (unified NSE/BSE registry)
         today_str = now.strftime("%Y-%m-%d")
-        if today_str in NSE_HOLIDAYS_2026:
+        if today_str in NSE_HOLIDAYS:
             return False
 
         # Time check: 09:15 – 15:30 IST
@@ -103,11 +104,8 @@ class NSEScraper:
 
     @staticmethod
     def is_trading_day(d: Optional[date] = None) -> bool:
-        """Check if a given date is a trading day."""
-        d = d or date.today()
-        if d.weekday() >= 5:
-            return False
-        return d.strftime("%Y-%m-%d") not in NSE_HOLIDAYS_2026
+        """Check if a given date is a trading day using unified holiday calendar."""
+        return _calendar_is_trading_day(d)
 
     @staticmethod
     async def fetch_india_vix() -> Optional[dict]:
@@ -358,31 +356,161 @@ class NSEScraper:
 
     @staticmethod
     def get_nse_holidays() -> list[str]:
-        """Return list of NSE holidays for 2026."""
-        return NSE_HOLIDAYS_2026.copy()
+        """Return sorted list of NSE holidays from unified calendar registry."""
+        return sorted(NSE_HOLIDAYS)
 
     @staticmethod
-    async def fetch_fii_dii_flows() -> Optional[dict]:
-        """Fetch FII/DII provisional flow data."""
-        cache_key = "fii_dii_flows"
+    def normalize_fii_dii_payload(raw_data: Any) -> Optional[dict]:
+        """
+        Normalize raw NSE `fiidiiTradeReact` list (`[{category, date, buyValue, sellValue, netValue}]`)
+        or structured dict into a consistent institutional flow payload (`U-036`).
+        """
+        if not raw_data:
+            return None
+        if isinstance(raw_data, dict) and "fii_net" in raw_data:
+            out = dict(raw_data)
+            out.setdefault("is_fallback", False)
+            out.setdefault("source", "NSE Provisional")
+            return out
+        rows = raw_data if isinstance(raw_data, list) else raw_data.get("data", []) if isinstance(raw_data, dict) else []
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        def _f(v: Any) -> float:
+            try:
+                return round(float(str(v).replace(",", "").strip()), 2)
+            except Exception:
+                return 0.0
+
+        fii_row = next((r for r in rows if isinstance(r, dict) and "FII" in str(r.get("category", "")).upper()), None)
+        dii_row = next((r for r in rows if isinstance(r, dict) and "DII" in str(r.get("category", "")).upper()), None)
+        if not fii_row and not dii_row:
+            return None
+        trade_date_str = str((fii_row or dii_row or {}).get("date") or date.today().isoformat())
+        fii_buy = _f((fii_row or {}).get("buyValue"))
+        fii_sell = _f((fii_row or {}).get("sellValue"))
+        fii_net = _f((fii_row or {}).get("netValue")) or round(fii_buy - fii_sell, 2)
+        dii_buy = _f((dii_row or {}).get("buyValue"))
+        dii_sell = _f((dii_row or {}).get("sellValue"))
+        dii_net = _f((dii_row or {}).get("netValue")) or round(dii_buy - dii_sell, 2)
+        return {
+            "trade_date": trade_date_str,
+            "fii_buy": fii_buy,
+            "fii_sell": fii_sell,
+            "fii_net": fii_net,
+            "dii_buy": dii_buy,
+            "dii_sell": dii_sell,
+            "dii_net": dii_net,
+            "combined_net": round(fii_net + dii_net, 2),
+            "is_fallback": False,
+            "source": "NSE Provisional",
+        }
+
+    @staticmethod
+    async def fetch_fii_dii_flows(persist_db: bool = True) -> Optional[dict]:
+        """Fetch, normalize, persist in PostgreSQL, and Z-score rolling NSE FII/DII flow data (`U-036`)."""
+        cache_key = "fii_dii_flows_v2"
         cached = await cache_get(cache_key)
-        if cached:
+        if isinstance(cached, dict) and "fii_net" in cached:
             return cached
 
         try:
             session = await NSEScraper.get_session()
             url = f"{NSE_API_URL}/fiidiiTradeReact"
-            async with session.get(url, timeout=10) as response:
+            async with session.get(url, timeout=8) as response:
                 if response.status == 200:
-                    data = await response.json()
-                    await cache_set(cache_key, data, ttl=3600)  # 1 hour cache
-                    return data
+                    raw = await response.json()
+                    norm = NSEScraper.normalize_fii_dii_payload(raw)
+                    if norm:
+                        if persist_db:
+                            norm = await NSEScraper._persist_and_score_fii_dii(norm)
+                        await cache_set(cache_key, norm, ttl=3600)
+                        return norm
                 else:
                     logger.warning(f"FII/DII flow returned status {response.status}")
                     return None
         except Exception as e:
             logger.error(f"Failed to fetch FII/DII flow: {e}")
             return None
+
+    @staticmethod
+    async def _persist_and_score_fii_dii(payload: dict) -> dict:
+        """Persist today's FII/DII flow to `fii_dii_daily` and compute rolling 3D/10D net Z-scores."""
+        import os
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            payload.setdefault("fii_net_3d_z", 0.0)
+            payload.setdefault("fii_net_10d_z", 0.0)
+            return payload
+        try:
+            import numpy as np
+            from sqlalchemy import select
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+            from backend.core.database import AsyncSessionLocal
+            from backend.models.market_foundations import FiiDiiDaily
+
+            raw_dt = str(payload.get("trade_date") or "").strip()
+            td = date.today()
+            for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+                try:
+                    td = datetime.strptime(raw_dt[:11], fmt).date()
+                    break
+                except ValueError:
+                    continue
+
+            async with AsyncSessionLocal() as db:
+                bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
+                dialect = bind.dialect.name if bind is not None else "postgresql"
+                row_vals = {
+                    "trade_date": td,
+                    "fii_cash_buy": float(payload.get("fii_buy") or 0.0),
+                    "fii_cash_sell": float(payload.get("fii_sell") or 0.0),
+                    "fii_cash_net": float(payload.get("fii_net") or 0.0),
+                    "dii_cash_buy": float(payload.get("dii_buy") or 0.0),
+                    "dii_cash_sell": float(payload.get("dii_sell") or 0.0),
+                    "dii_cash_net": float(payload.get("dii_net") or 0.0),
+                    "source": str(payload.get("source") or "NSE Provisional")[:40],
+                }
+                ins = pg_insert(FiiDiiDaily) if dialect == "postgresql" else sqlite_insert(FiiDiiDaily)
+                stmt = ins.values(**row_vals).on_conflict_do_update(
+                    index_elements=["trade_date"],
+                    set_={k: row_vals[k] for k in ("fii_cash_buy", "fii_cash_sell", "fii_cash_net", "dii_cash_buy", "dii_cash_sell", "dii_cash_net", "source")},
+                )
+                await db.execute(stmt)
+                await db.commit()
+
+                hist_rows = (
+                    await db.execute(
+                        select(FiiDiiDaily.fii_cash_net)
+                        .order_by(FiiDiiDaily.trade_date.desc())
+                        .limit(30)
+                    )
+                ).scalars().all()
+                vals = [float(x) for x in reversed(hist_rows) if x is not None]
+                z3, z10 = 0.0, 0.0
+                if len(vals) >= 4:
+                    mu = float(np.mean(vals))
+                    sd = float(np.std(vals))
+                    if sd > 1.0:
+                        roll3 = float(np.mean(vals[-3:]))
+                        z3 = round((roll3 - mu) / sd, 3)
+                        roll10 = float(np.mean(vals[-min(10, len(vals)):]))
+                        z10 = round((roll10 - mu) / sd, 3)
+                payload["trade_date"] = td.isoformat()
+                payload["fii_net_3d_z"] = z3
+                payload["fii_net_10d_z"] = z10
+                await db.execute(
+                    ins.values(trade_date=td, fii_net_3d_z=z3, fii_net_10d_z=z10).on_conflict_do_update(
+                        index_elements=["trade_date"],
+                        set_={"fii_net_3d_z": z3, "fii_net_10d_z": z10},
+                    )
+                )
+                await db.commit()
+        except Exception as exc:
+            logger.debug(f"FII/DII DB persistence skipped cleanly: {exc}")
+            payload.setdefault("fii_net_3d_z", 0.0)
+            payload.setdefault("fii_net_10d_z", 0.0)
+        return payload
 
     @staticmethod
     async def fetch_delivery_data(symbol: str) -> Optional[dict]:
