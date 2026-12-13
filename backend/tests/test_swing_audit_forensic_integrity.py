@@ -417,3 +417,110 @@ async def test_coupled_ratchet_t2_never_phantom_exits_below_t1_exit(tmp_path, mo
     finally:
         sync_s.close()
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rollover_carries_forward_under_11d_trades_and_splits_matured_kpis(tmp_path, monkeypatch):
+    """
+    Verify Per-Trade 11-Trading-Day Carry-Forward + Matured vs. Unmatured KPI Split:
+    - Trade A (11 days completed) -> finalized as DAY_11_EXIT in Cycle #1 (counts in Matured KPIs).
+    - Trade B (3 days completed, < 11) -> marked CARRIED_FORWARD in Cycle #1 (excluded from Matured WinRate/PnL,
+      reported in carried_forward_trades / carried_forward_mtm_pnl) and cloned into Cycle #2 as IN_PROGRESS
+      with its 3 daily_prices rows intact.
+    """
+    monkeypatch.setenv("AUDIT_DIR", str(tmp_path))
+    engine, sync_s, db = _sqlite_audit_session()
+    try:
+        c1 = SwingTradeAuditCycle(
+            cycle_number=1,
+            from_date=date(2026, 11, 26),
+            to_date=date(2026, 12, 10),
+            status="ACTIVE",
+        )
+        sync_s.add(c1)
+        sync_s.flush()
+
+        # Trade A: 11 days completed -> matures as DAY_11_EXIT (+2.00%)
+        t_matured = SwingTradeAudit(
+            cycle_id=c1.id,
+            symbol="SBIN.NS",
+            company_name="State Bank of India",
+            sector="Banking & Financials",
+            recommendation_date=date(2026, 11, 26),
+            buy_price=Decimal("1000.00"),
+            target_price=Decimal("1100.00"),
+            stop_loss=Decimal("950.00"),
+            allocated_capital=Decimal("100000.00"),
+            status="IN_PROGRESS",
+            fill_confirmed=True,
+        )
+        # Trade B: only 3 days completed -> must CARRY FORWARD into Cycle #2 (+8.89% MTM)
+        t_carry = SwingTradeAudit(
+            cycle_id=c1.id,
+            symbol="GHCL.NS",
+            company_name="GHCL Ltd",
+            sector="Chemicals & Petrochemicals",
+            recommendation_date=date(2026, 12, 8),
+            buy_price=Decimal("433.07"),
+            target_price=Decimal("474.02"),
+            stop_loss=Decimal("413.57"),
+            allocated_capital=Decimal("100000.00"),
+            status="IN_PROGRESS",
+            fill_confirmed=True,
+        )
+        sync_s.add(t_matured)
+        sync_s.add(t_carry)
+        sync_s.flush()
+
+        for d_num in range(1, 12):
+            sync_s.add(SwingTradeAuditPrice(
+                audit_id=t_matured.id,
+                day_number=d_num,
+                trade_date=date(2026, 11, 26) + timedelta(days=d_num - 1),
+                open_price=Decimal("1000.00"),
+                high_price=Decimal("1025.00"),
+                low_price=Decimal("995.00"),
+                close_price=Decimal("1020.00"),
+                change_pct_from_buy=Decimal("2.00"),
+            ))
+        for d_num in range(1, 4):
+            sync_s.add(SwingTradeAuditPrice(
+                audit_id=t_carry.id,
+                day_number=d_num,
+                trade_date=date(2026, 12, 8) + timedelta(days=d_num - 1),
+                open_price=Decimal("435.00"),
+                high_price=Decimal("472.00"),
+                low_price=Decimal("433.00"),
+                close_price=Decimal("471.55"),
+                change_pct_from_buy=Decimal("8.89"),
+            ))
+        sync_s.commit()
+
+        with patch.object(SwingAuditService, "update_daily_prices", new=AsyncMock(return_value={})):
+            res = await SwingAuditService.rollover_to_next_cycle(db, square_off_remaining=True)
+
+        assert res["status"] == "success"
+        comp = res["completed_cycle"]
+        assert comp["win_trades"] == 1
+        assert comp["loss_trades"] == 0
+        assert comp["win_rate"] == 100.0
+        assert comp["carried_forward_trades"] == 1
+        assert comp["carried_forward_mtm_pnl"] > 8000.0
+        # Matured PnL only includes SBIN (+2000), NOT GHCL (+8890)
+        assert abs(comp["total_pnl_rupees"] - 2000.0) < 1.0
+
+        sync_s.expire_all()
+        c1_summary = await SwingAuditService.get_cycle_summary(db, cycle_id=c1.id)
+        assert c1_summary["cycle"]["carried_forward_trades"] == 1
+        assert c1_summary["cycle"]["closed_trades"] == 1
+
+        c2_id = uuid.UUID(res["active_cycle"]["id"])
+        c2_audits = sync_s.execute(select(SwingTradeAudit).where(SwingTradeAudit.cycle_id == c2_id)).scalars().all()
+        assert len(c2_audits) == 1
+        assert c2_audits[0].symbol == "GHCL.NS"
+        assert c2_audits[0].status == "IN_PROGRESS"
+        c2_dps = sync_s.execute(select(SwingTradeAuditPrice).where(SwingTradeAuditPrice.audit_id == c2_audits[0].id)).scalars().all()
+        assert len(c2_dps) == 3
+    finally:
+        sync_s.close()
+        engine.dispose()

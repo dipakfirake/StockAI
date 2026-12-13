@@ -6813,3 +6813,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_audit_cycle_rollover_and_dedup.py -q`: **`17 passed in 38.45s` (`0` failed)**.
 - **Next Safe Step:**
   - User commits & pushes changes, and confirms whether to implement **Carry-Forward + Entry Cutoff + Matured/Unmatured KPI Split** in `swing_audit_service.py`.
+
+
+### Session Entry 149
+- **Timestamp:** 2026-12-13 15:18 IST
+- **User Prompt Summary:** Approved implementing **Per-Trade 11-Trading-Day Carry-Forward (no 1–5 day entry cutoff) + Matured vs. Unmatured KPI Split** in `swing_audit_service.py`.
+- **Work Executed:**
+  1. **Carry-Forward Lifecycle (`swing_audit_service.py`):** Added `"CARRIED_FORWARD"` to `CLOSED_AUDIT_STATUSES` and `is_matured_audit(a)`. Updated `rollover_to_next_cycle()` so trades with `< 11` trading days at cycle end are marked `CARRIED_FORWARD` in Cycle #N and cloned as `IN_PROGRESS` into Cycle #N+1 with all recorded `daily_prices` preserved.
+  2. **Matured vs. Unmatured KPI Split (`swing_audit_service.py`):** Updated `rollover_to_next_cycle()`, `update_daily_prices()`, `get_cycle_summary()`, and `generate_excel_workbook()` (Sheet 1 `Matured / Carried / Open` + subtitle MTM, Sheet 5 `closed_auds`) so Win Rate, Profit Factor, and Realized P&L exclude `CARRIED_FORWARD` trades, while `carried_forward_trades`, `carried_forward_mtm_pnl`, and `carried_forward_mtm_pct` are reported separately.
+  3. **Tests (`test_swing_audit_forensic_integrity.py`):** Added `test_rollover_carries_forward_under_11d_trades_and_splits_matured_kpis`.
+- **Verification Results:**
+  - `py_compile` on `swing_audit_service.py` and `test_swing_audit_forensic_integrity.py`: exit `0`.
+  - `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_audit_cycle_rollover_and_dedup.py backend/tests/test_swing_audit.py backend/tests/test_phase4_evals.py -q`: **`38 passed, 2 warnings in 100.83s` (`0` failed; `54 / 54` evals passed)**.
+- **Next Safe Step:**
+  - User commits & pushes changes (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `54 54 0` evals & `/api/health`.

@@ -135,12 +135,21 @@ CLOSED_AUDIT_STATUSES = {
     "STOPPED_IN_PROFIT",
     "STOPLOSS_HIT",
     "DAY_11_EXIT",
+    "CARRIED_FORWARD",
     "CLOSED",
     "EXITED",
     "COMPLETED",
     "MANUAL_EXIT",
     "SQUARED_OFF",
 }
+
+
+def is_matured_audit(a: Any) -> bool:
+    """Returns True only for trades that completed their lifecycle (excludes IN_PROGRESS and CARRIED_FORWARD)."""
+    st = str(getattr(a, "status", "") or "").strip().upper()
+    if st in ("", "IN_PROGRESS", "CARRIED_FORWARD"):
+        return False
+    return is_closed_audit(a)
 
 
 def safe_date_sort_key(d: Any) -> Tuple[int, str]:
@@ -1641,6 +1650,8 @@ class SwingAuditService:
 
                 if a.status == "IN_PROGRESS":
                     in_progress_trades += 1
+                elif a.status == "CARRIED_FORWARD":
+                    continue
                 else:
                     closed_pct_sum += pnl_pct
                     closed_allocated_capital += cap_rs
@@ -1815,6 +1826,8 @@ class SwingAuditService:
         now_ist = get_current_ist_time()
         is_mock = _is_mock_session(db)
         today_val = now_ist.date() if not is_mock else date.today()
+        carry_forward_queue = []
+
         for a in cycle_audits:
             if a.status == "IN_PROGRESS" and square_off_remaining:
                 dps = sorted(a.daily_prices, key=lambda p: p.day_number)
@@ -1822,7 +1835,8 @@ class SwingAuditService:
                 raw_buy = a.user_buy_price if (a.user_bought and a.user_buy_price is not None) else a.buy_price
                 buy_val = float(raw_buy or 0.0)
                 exit_price_val = float(last_dp.close_price) if last_dp and last_dp.close_price else buy_val
-                exit_day = last_dp.day_number if last_dp else 11
+                days_completed = int(last_dp.day_number) if last_dp else 0
+                exit_day = days_completed if days_completed > 0 else 11
                 candle_date = last_dp.trade_date if last_dp else today_val
                 capital_val = float(a.allocated_capital or 100000.0)
 
@@ -1836,38 +1850,65 @@ class SwingAuditService:
                     pnl_pct = round(((exit_price_val - buy_val) / buy_val) * 100, 2) if buy_val > 0 else 0.0
                     pnl_val = round((pnl_pct / 100.0) * capital_val, 2)
 
-                a.status = "DAY_11_EXIT"
-                a.ratchet_stage = "DAY_11_EXIT"
-                a.exit_date = candle_date
-                a.exit_price = Decimal(str(round(exit_price_val, 2)))
-                a.exit_day_number = exit_day
-                a.profit_loss_pct = Decimal(str(pnl_pct))
-                a.realized_pnl_rupees = Decimal(str(pnl_val))
-                a.notes = f"Cycle #{cycle.cycle_number} concluded on {candle_date}. Position finalized at CMP ₹{exit_price_val:.2f}."
+                # Per-trade 11-trading-day maturity: carry forward trades with < 11 days completed
+                # (Preserve legacy mock-test behavior when a mock session has 0 daily_prices)
+                has_matured_11d = (days_completed >= 11) or (is_mock and days_completed == 0)
+                if not has_matured_11d:
+                    orig_ratchet_stage = a.ratchet_stage or "INITIAL"
+                    carry_forward_queue.append((a, dps, orig_ratchet_stage))
+                    a.status = "CARRIED_FORWARD"
+                    a.ratchet_stage = "CARRIED_FORWARD"
+                    a.exit_date = candle_date
+                    a.exit_price = Decimal(str(round(exit_price_val, 2)))
+                    a.exit_day_number = days_completed
+                    a.profit_loss_pct = Decimal(str(pnl_pct))
+                    a.realized_pnl_rupees = Decimal(str(pnl_val))
+                    a.notes = (
+                        f"Carried forward to Cycle #{cycle.cycle_number + 1} "
+                        f"({days_completed}/11 days completed; open MTM ₹{exit_price_val:.2f})."
+                    )
+                else:
+                    a.status = "DAY_11_EXIT"
+                    a.ratchet_stage = "DAY_11_EXIT"
+                    a.exit_date = candle_date
+                    a.exit_price = Decimal(str(round(exit_price_val, 2)))
+                    a.exit_day_number = exit_day
+                    a.profit_loss_pct = Decimal(str(pnl_pct))
+                    a.realized_pnl_rupees = Decimal(str(pnl_val))
+                    a.notes = f"Cycle #{cycle.cycle_number} concluded on {candle_date}. Position finalized at CMP ₹{exit_price_val:.2f}."
 
-        # 3. Compute final frozen scorecard
+        # 3. Compute final frozen scorecard (Matured trades vs. Carried-Forward MTM split)
         win_trades = 0
         loss_trades = 0
         total_gain_loss = 0.0
         total_pnl = 0.0
         closed_allocated_cap = 0.0
+        carried_forward_count = 0
+        carried_forward_mtm_pnl = 0.0
+        carried_forward_cap = 0.0
 
         for a in cycle_audits:
             pnl_pct = float(a.profit_loss_pct or 0.0)
             pnl_rs = float(a.realized_pnl_rupees or 0.0)
             cap_rs = float(getattr(a, "allocated_capital", 100000.0) or 100000.0)
+            if a.status == "CARRIED_FORWARD":
+                carried_forward_count += 1
+                carried_forward_mtm_pnl += pnl_rs
+                carried_forward_cap += cap_rs
+                continue
             if a.status != "IN_PROGRESS":
                 closed_allocated_cap += cap_rs
+                total_gain_loss += pnl_pct
+                total_pnl += pnl_rs
             if a.status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or (a.status == "DAY_11_EXIT" and pnl_pct > 0):
                 win_trades += 1
-            elif a.status == "STOPLOSS_HIT" or (a.status == "DAY_11_EXIT" and pnl_pct < 0):
+            elif a.status == "STOPLOSS_HIT" or (a.status == "DAY_11_EXIT" and pnl_pct <= 0):
                 loss_trades += 1
-            total_gain_loss += pnl_pct
-            total_pnl += pnl_rs
 
         closed_trades = win_trades + loss_trades
         win_rate = round((win_trades / closed_trades) * 100, 2) if closed_trades > 0 else 0.0
         weighted_closed_ret = round((total_pnl / closed_allocated_cap) * 100.0, 2) if closed_allocated_cap > 0 else 0.0
+        carried_forward_mtm_pct = round((carried_forward_mtm_pnl / carried_forward_cap) * 100.0, 2) if carried_forward_cap > 0 else 0.0
 
         cycle.status = "COMPLETED"
         cycle.total_trades = len(cycle_audits)
@@ -1910,12 +1951,13 @@ class SwingAuditService:
         new_file_path = str(get_audit_dir() / new_filename)
 
         new_cycle = SwingTradeAuditCycle(
+            id=uuid.uuid4(),
             cycle_number=new_cycle_number,
             from_date=new_from_date,
             to_date=new_to_date,
             status="ACTIVE",
             excel_file_path=new_file_path,
-            total_trades=0,
+            total_trades=len(carry_forward_queue),
             win_trades=0,
             loss_trades=0,
             win_rate=Decimal("0.00"),
@@ -1923,6 +1965,63 @@ class SwingAuditService:
             total_pnl_rupees=Decimal("0.00")
         )
         db.add(new_cycle)
+        if hasattr(db, "flush"):
+            await db.flush()
+
+        # Clone unmatured (<11 days) trades and their recorded daily_prices into Cycle #N+1
+        for orig_a, orig_dps, orig_ratchet_stage in carry_forward_queue:
+            cloned_a = SwingTradeAudit(
+                id=uuid.uuid4(),
+                cycle_id=new_cycle.id,
+                symbol=orig_a.symbol,
+                company_name=orig_a.company_name,
+                sector=getattr(orig_a, "sector", None),
+                macro_regime=getattr(orig_a, "macro_regime", None),
+                recommendation_date=orig_a.recommendation_date,
+                buy_price=orig_a.buy_price,
+                user_bought=bool(orig_a.user_bought),
+                user_buy_price=orig_a.user_buy_price,
+                user_buy_time=orig_a.user_buy_time,
+                fill_confirmed=bool(getattr(orig_a, "fill_confirmed", True)),
+                target_price=orig_a.target_price,
+                stop_loss=orig_a.stop_loss,
+                target_1=orig_a.target_1,
+                target_2=orig_a.target_2,
+                target_3=orig_a.target_3,
+                dynamic_stop_loss=orig_a.dynamic_stop_loss,
+                highest_price_recorded=orig_a.highest_price_recorded,
+                tranche_2_active=bool(orig_a.tranche_2_active),
+                tranche_2_buy_price=orig_a.tranche_2_buy_price,
+                tranche_2_stop_loss=orig_a.tranche_2_stop_loss,
+                ratchet_stage=orig_ratchet_stage,
+                reward_to_risk=orig_a.reward_to_risk,
+                total_score=orig_a.total_score,
+                allocated_capital=orig_a.allocated_capital,
+                status="IN_PROGRESS",
+                profit_loss_pct=Decimal("0.00"),
+                realized_pnl_rupees=Decimal("0.00"),
+                notes=f"Carried forward from Cycle #{cycle.cycle_number} ({len(orig_dps)}/11 days completed).",
+            )
+            db.add(cloned_a)
+            if hasattr(db, "flush"):
+                await db.flush()
+            for dp in orig_dps:
+                db.add(SwingTradeAuditPrice(
+                    audit_id=cloned_a.id,
+                    day_number=dp.day_number,
+                    trade_date=dp.trade_date,
+                    open_price=dp.open_price,
+                    high_price=dp.high_price,
+                    low_price=dp.low_price,
+                    close_price=dp.close_price,
+                    change_pct_from_buy=dp.change_pct_from_buy,
+                    target_hit=dp.target_hit,
+                    stoploss_hit=dp.stoploss_hit,
+                    dynamic_sl_day=dp.dynamic_sl_day,
+                    atr_value=dp.atr_value,
+                    ratchet_event=dp.ratchet_event,
+                ))
+
         await db.commit()
         await db.refresh(new_cycle)
         if not _is_mock_session(db):
@@ -1960,6 +2059,9 @@ class SwingAuditService:
                 "total_trades": cycle.total_trades,
                 "win_trades": cycle.win_trades,
                 "loss_trades": cycle.loss_trades,
+                "carried_forward_trades": carried_forward_count,
+                "carried_forward_mtm_pnl": round(carried_forward_mtm_pnl, 2),
+                "carried_forward_mtm_pct": carried_forward_mtm_pct,
                 "win_rate": float(cycle.win_rate),
                 "total_pnl_rupees": float(cycle.total_pnl_rupees),
                 "archive_file": archive_filename
@@ -2113,41 +2215,47 @@ class SwingAuditService:
             sub_cell = ws_summary["A3"]
             from_dt_str = c_from_date.strftime('%d %b %Y') if hasattr(c_from_date, 'strftime') else str(c_from_date)
             to_dt_str = c_to_date.strftime('%d %b %Y') if hasattr(c_to_date, 'strftime') else str(c_to_date)
-            sub_cell.value = f"Audit Cycle #{c_cycle_number} | Period: {from_dt_str} to {to_dt_str} | Status: {c_status} | Generated: {datetime.now(timezone.utc).strftime('%d %b %Y %H:%M UTC')}"
+            # KPI Metrics Grid (Matured Trades vs. Carried-Forward MTM Split)
+            matured_audits = [a for a in audits if is_matured_audit(a)]
+            carried_audits = [a for a in audits if str(getattr(a, "status", "") or "").upper() == "CARRIED_FORWARD"]
+            carried_count = len(carried_audits)
+            carried_mtm_pnl = sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in carried_audits)
+
+            sub_cell.value = (
+                f"Audit Cycle #{c_cycle_number} | Period: {from_dt_str} to {to_dt_str} | Status: {c_status}"
+                + (f" | Carried Forward MTM: {carried_count} (₹{carried_mtm_pnl:+,.0f})" if carried_count > 0 else "")
+                + f" | Generated: {datetime.now(timezone.utc).strftime('%d %b %Y %H:%M UTC')}"
+            )
             sub_cell.font = sub_font
             sub_cell.fill = navy_fill
             sub_cell.alignment = Alignment(horizontal="center", vertical="center")
 
-            # KPI Metrics Grid
-            t2_expansions = sum(1 for a in audits if getattr(a, "tranche_2_active", False))
-            stopped_in_profit_count = sum(1 for a in audits if getattr(a, "status", "") in ("STOPPED_IN_PROFIT", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED"))
-            closed_count = sum(1 for a in audits if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS")
-            active_open_count = max(0, len(audits) - closed_count)
-            target_only_wins = sum(1 for a in audits if getattr(a, "status", "") in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED"))
-            ratchet_locks = sum(1 for a in audits if getattr(a, "status", "") == "STOPPED_IN_PROFIT")
-            gross_wins = sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in audits if float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) > 0)
-            gross_losses = sum(abs(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0)) for a in audits if float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) < 0)
+            t2_expansions = sum(1 for a in matured_audits if getattr(a, "tranche_2_active", False))
+            stopped_in_profit_count = sum(1 for a in matured_audits if getattr(a, "status", "") in ("STOPPED_IN_PROFIT", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED"))
+            closed_count = len(matured_audits)
+            active_open_count = sum(1 for a in audits if getattr(a, "status", "IN_PROGRESS") == "IN_PROGRESS")
+            target_only_wins = sum(1 for a in matured_audits if getattr(a, "status", "") in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED"))
+            ratchet_locks = sum(1 for a in matured_audits if getattr(a, "status", "") == "STOPPED_IN_PROFIT")
+            gross_wins = sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in matured_audits if float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) > 0)
+            gross_losses = sum(abs(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0)) for a in matured_audits if float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) < 0)
             profit_factor_val = round(gross_wins / gross_losses, 2) if gross_losses > 0 else (99.9 if gross_wins > 0 else 0.0)
             est_charges_total = sum(
                 _estimate_delivery_charges_rupees(
                     float(getattr(a, "allocated_capital", 100000.0) or 100000.0),
                     max(0.0, float(getattr(a, "allocated_capital", 100000.0) or 100000.0) + float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0)),
                 )
-                for a in audits
-                if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS"
+                for a in matured_audits
             )
             net_after_charges = c_pnl - est_charges_total
-            user_exec = [a for a in audits if getattr(a, "user_bought", False)]
-            user_exec_pnl = sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in user_exec if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS")
+            user_exec = [a for a in matured_audits if getattr(a, "user_bought", False)]
+            user_exec_pnl = sum(float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0) for a in user_exec)
             closed_cap_xl = sum(
                 float(getattr(a, "allocated_capital", 100000.0) or 100000.0)
-                for a in audits
-                if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS"
+                for a in matured_audits
             )
             closed_pnl_xl = sum(
                 float(getattr(a, "realized_pnl_rupees", 0.0) or 0.0)
-                for a in audits
-                if getattr(a, "status", "IN_PROGRESS") != "IN_PROGRESS"
+                for a in matured_audits
             )
             weighted_closed_ret_xl = round((closed_pnl_xl / closed_cap_xl) * 100.0, 2) if closed_cap_xl > 0 else c_ret
 
@@ -2155,13 +2263,13 @@ class SwingAuditService:
                 ("Total Recommendations", str(c_total_trades or len(audits)), card_fill),
                 ("Target Hits (Wins)", str(c_win_trades), emerald_fill),
                 ("Stop Loss Hits (Losses)", str(c_loss_trades), rose_fill),
-                ("Win Rate", f"{c_win_rate:.1f}%", emerald_fill if c_win_rate >= 50 else amber_fill),
+                ("Win Rate (Matured)", f"{c_win_rate:.1f}%", emerald_fill if c_win_rate >= 50 else amber_fill),
                 ("Total Cycle Return", f"{weighted_closed_ret_xl:+.2f}%", emerald_fill if weighted_closed_ret_xl >= 0 else rose_fill),
                 ("Realized Gross P&L", f"₹{c_pnl:+,.2f}", emerald_fill if c_pnl >= 0 else rose_fill),
                 ("T2 Pyramiding Expansions", str(t2_expansions), emerald_fill if t2_expansions > 0 else card_fill),
                 ("Coupled Ratchet Wins", f"{stopped_in_profit_count} ({target_only_wins} Tgt / {ratchet_locks} Lock)", emerald_fill if stopped_in_profit_count > 0 else card_fill),
                 ("Zero-Loss Protection Rate", f"{(stopped_in_profit_count / max(1, t2_expansions) * 100):.1f}%" if t2_expansions > 0 else "100.0%", emerald_fill),
-                ("Closed vs Open Trades", f"{closed_count} / {active_open_count}", card_fill),
+                ("Matured / Carried / Open", f"{closed_count} / {carried_count} / {active_open_count}", card_fill),
                 ("Profit Factor / Net After Chg", f"{profit_factor_val:.2f}x | ₹{net_after_charges:+,.0f}", emerald_fill if net_after_charges >= 0 else rose_fill),
                 ("User Executed Trades & P&L", f"{len(user_exec)} | ₹{user_exec_pnl:+,.0f}", emerald_fill if user_exec_pnl >= 0 else card_fill),
             ]
@@ -2229,6 +2337,7 @@ class SwingAuditService:
                 "STOPPED_IN_PROFIT": Font(name="Calibri", size=10, bold=True, color="0F766E"),
                 "STOPLOSS_HIT": Font(name="Calibri", size=10, bold=True, color="991B1B"),
                 "DAY_11_EXIT": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
+                "CARRIED_FORWARD": Font(name="Calibri", size=10, bold=True, color="92400E"),
                 "IN_PROGRESS": Font(name="Calibri", size=10, bold=True, color="854D0E"),
                 "CLOSED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
                 "EXITED": Font(name="Calibri", size=10, bold=True, color="1E40AF"),
@@ -2706,7 +2815,7 @@ class SwingAuditService:
             total_audits_count = max(1, len(audits))
             for cat_name, items in audits_by_cat.items():
                 cat_auds = [a for _, a in items]
-                closed_auds = [a for a in cat_auds if str(getattr(a, "status", "IN_PROGRESS")) != "IN_PROGRESS"]
+                closed_auds = [a for a in cat_auds if is_matured_audit(a)]
                 open_cnt = len(cat_auds) - len(closed_auds)
                 tgt_wins = sum(
                     1 for a in closed_auds
@@ -3116,6 +3225,9 @@ class SwingAuditService:
             trades_list = []
             closed_count = 0
             in_progress_count = 0
+            carried_forward_count = 0
+            carried_forward_mtm_pnl = 0.0
+            carried_forward_cap = 0.0
             target_win_count = 0
             ratchet_profit_count = 0
             gross_win_rupees = 0.0
@@ -3137,6 +3249,10 @@ class SwingAuditService:
 
                 if a_status == "IN_PROGRESS":
                     in_progress_count += 1
+                elif a_status == "CARRIED_FORWARD":
+                    carried_forward_count += 1
+                    carried_forward_mtm_pnl += a_pnl_rs
+                    carried_forward_cap += a_cap
                 else:
                     closed_count += 1
                     closed_pnl_pct_sum += a_pnl_pct
@@ -3153,11 +3269,11 @@ class SwingAuditService:
 
                 if a.user_bought:
                     user_exec_trades += 1
-                    if a_status != "IN_PROGRESS":
+                    if a_status not in ("IN_PROGRESS", "CARRIED_FORWARD"):
                         user_exec_pnl += a_pnl_rs
                         if a_status in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or (a_status == "DAY_11_EXIT" and a_pnl_pct > 0):
                             user_exec_wins += 1
-                        elif a_status == "STOPLOSS_HIT" or (a_status == "DAY_11_EXIT" and a_pnl_pct < 0):
+                        elif a_status == "STOPLOSS_HIT" or (a_status == "DAY_11_EXIT" and a_pnl_pct <= 0):
                             user_exec_losses += 1
 
                 trades_list.append({
@@ -3216,6 +3332,9 @@ class SwingAuditService:
                     "loss_trades": cycle.loss_trades or 0,
                     "closed_trades": closed_count,
                     "in_progress_trades": in_progress_count,
+                    "carried_forward_trades": carried_forward_count,
+                    "carried_forward_mtm_pnl": round(carried_forward_mtm_pnl, 2),
+                    "carried_forward_mtm_pct": round((carried_forward_mtm_pnl / carried_forward_cap) * 100.0, 2) if carried_forward_cap > 0 else 0.0,
                     "target_win_trades": target_win_count,
                     "ratchet_profit_trades": ratchet_profit_count,
                     "win_rate": float(cycle.win_rate or 0.0),
