@@ -204,6 +204,55 @@ class MarketDepthService:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
+    @staticmethod
+    def enrich_orderbook_microstructure(depth_data: dict) -> dict:
+        """
+        Compute institutional Order Book Imbalance (`OBI`), weighted Level-1 Micro-Price,
+        and Wall/Absorption spoof risk (`U-186`, `U-187`) on 5-level books.
+        """
+        if not isinstance(depth_data, dict):
+            return depth_data
+        bids = depth_data.get("bids") or []
+        asks = depth_data.get("asks") or []
+        tot_b = int(depth_data.get("total_buy_qty") or sum(int(b.get("quantity") or 0) for b in bids))
+        tot_a = int(depth_data.get("total_sell_qty") or sum(int(a.get("quantity") or 0) for a in asks))
+        sum_b5 = sum(int(b.get("quantity") or 0) for b in bids[:5])
+        sum_a5 = sum(int(a.get("quantity") or 0) for a in asks[:5])
+
+        # Bounded [-1.0, +1.0] 5-level Order Book Imbalance (`U-186`)
+        obi = round((sum_b5 - sum_a5) / max(1, sum_b5 + sum_a5), 4) if (sum_b5 > 0 or sum_a5 > 0) else 0.0
+
+        b0_p = float(bids[0].get("price") or 0.0) if bids else 0.0
+        b0_q = int(bids[0].get("quantity") or 0) if bids else 0
+        a0_p = float(asks[0].get("price") or 0.0) if asks else 0.0
+        a0_q = int(asks[0].get("quantity") or 0) if asks else 0
+        ltp = float(depth_data.get("ltp") or b0_p or a0_p or 0.0)
+
+        if b0_p > 0 and a0_p > 0 and (b0_q + a0_q) > 0:
+            micro_price = round((b0_p * a0_q + a0_p * b0_q) / (b0_q + a0_q), 2)
+        else:
+            micro_price = round(ltp, 2)
+
+        # Spoof / Absorption Wall detection (`U-187`): top-level concentration or deep wall asymmetry
+        top_bid_share = (b0_q / max(1, sum_b5)) if sum_b5 > 0 else 0.0
+        top_ask_share = (a0_q / max(1, sum_a5)) if sum_a5 > 0 else 0.0
+        if top_ask_share >= 0.58 and obi < -0.25:
+            wall_signal = "HEAVY_ASK_WALL_RESISTANCE"
+        elif top_bid_share >= 0.58 and obi > 0.25:
+            wall_signal = "HEAVY_BID_WALL_SUPPORT"
+        elif abs(obi) >= 0.35:
+            wall_signal = "BULL_ABSORPTION" if obi > 0 else "BEAR_PRESSURE"
+        else:
+            wall_signal = "BALANCED_BOOK"
+
+        out = dict(depth_data)
+        out["obi"] = obi
+        out["micro_price"] = micro_price
+        out["wall_signal"] = wall_signal
+        out["top_bid_concentration"] = round(top_bid_share, 2)
+        out["top_ask_concentration"] = round(top_ask_share, 2)
+        return out
+
     @classmethod
     async def get_market_depth(cls, symbol: str, simulate: bool = False) -> dict:
         """
@@ -307,20 +356,56 @@ class MarketDepthService:
                     }
 
                 # Store in Redis with 300s TTL (market closed data is static)
+                depth_data = cls.enrich_orderbook_microstructure(depth_data)
                 await cache_set(cache_key, depth_data, ttl=300)
                 return depth_data
 
             # Case B: Market is OPEN (09:15 - 15:30 IST)
-            # 2. Check Fyers WebSocket live stream status
+            # 2. Focus DepthUpdate WS (`<= 1` scrip) & read memory WS cache with zero REST overhead (`U-185`)
             if fyers_stream_service.is_connected and MarketDataService._fyers_token_valid:
-                # If the socket is live, query live socket depth or request depth subscription
                 try:
-                    await fyers_stream_service.subscribe_symbols([norm_symbol])
+                    await fyers_stream_service.subscribe_active_depth(clean_symbol)
+                    from backend.services.fyers_stream import get_fresh_memory_depth
+                    ws_depth = get_fresh_memory_depth(clean_symbol, max_age_seconds=5.0)
+                    if ws_depth and (ws_depth.get("bids") and ws_depth.get("asks")):
+                        quote_ws = await market_data_service.fetch_quote(clean_symbol) or {}
+                        ltp_ws = float(quote_ws.get("price") or ws_depth.get("micro_price") or ws_depth["bids"][0]["price"])
+                        b0 = float(ws_depth["bids"][0]["price"])
+                        a0 = float(ws_depth["asks"][0]["price"])
+                        sp = round(max(0.05, a0 - b0), 2)
+                        tot_b = int(ws_depth.get("total_buy_qty") or 0)
+                        tot_a = int(ws_depth.get("total_sell_qty") or 0)
+                        br = round(tot_b / max(1, tot_b + tot_a) * 100.0, 1)
+                        depth_data = {
+                            "symbol": clean_symbol,
+                            "ltp": quantize_tick(ltp_ws),
+                            "previous_close": float(quote_ws.get("previous_close") or ltp_ws),
+                            "open": float(quote_ws.get("open") or ltp_ws),
+                            "high": float(quote_ws.get("high") or ltp_ws),
+                            "low": float(quote_ws.get("low") or ltp_ws),
+                            "volume": int(quote_ws.get("volume") or 0),
+                            "atp": float(quote_ws.get("atp") or ltp_ws),
+                            "lower_circuit": quantize_tick(float(quote_ws.get("previous_close") or ltp_ws) * 0.90),
+                            "upper_circuit": quantize_tick(float(quote_ws.get("previous_close") or ltp_ws) * 1.10),
+                            "spread": sp,
+                            "spread_pct": round((sp / max(a0, 1e-6)) * 100.0, 3),
+                            "bids": ws_depth["bids"],
+                            "asks": ws_depth["asks"],
+                            "total_buy_qty": tot_b,
+                            "total_sell_qty": tot_a,
+                            "buy_ratio": br,
+                            "sell_ratio": round(100.0 - br, 1),
+                            "data_source": "Fyers WS DepthUpdate Live",
+                            "is_realtime": True,
+                            "is_market_open": True,
+                            "market_status": "OPEN",
+                            "timestamp": ws_depth.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+                        }
                 except Exception as e:
                     logger.debug(f"Fyers depth socket subscription notice: {e}")
 
             # 3. Check Fyers REST rate budget (briefly wait for spacing slot instead of dropping to synthetic)
-            can_call_fyers = await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=0.8)
+            can_call_fyers = (depth_data is None) and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=0.8)
             if can_call_fyers:
                 try:
                     fyers_instance = await MarketDataService._get_fyers_client()
@@ -414,6 +499,7 @@ class MarketDepthService:
                 depth_data = cls.generate_synthetic_depth(clean_symbol, quote, is_open=True)
 
             # Store in Redis with 3.0s TTL during market hours to prevent depth poller churn
+            depth_data = cls.enrich_orderbook_microstructure(depth_data)
             await cache_set(cache_key, depth_data, ttl=3)
             return depth_data
 

@@ -42,10 +42,14 @@ class BacktestEngine:
         start_date: str,
         end_date: str,
         initial_capital: float = 100000.0,
+        timeframe: str = "1d",
     ) -> dict:
-        """Run a backtest for a given strategy and symbol."""
+        """Run a backtest for a given strategy and symbol across `1d`, `15m`, or `5m` (`U-140`)."""
         if strategy not in SUPPORTED_STRATEGIES:
             raise ValueError(f"Unsupported strategy '{strategy}'. Choose from: {SUPPORTED_STRATEGIES}")
+        tf = str(timeframe or "1d").lower().strip()
+        if tf not in ("1d", "15m", "5m"):
+            tf = "1d"
 
         # Fetch dynamic settings
         from backend.core.database import AsyncSessionLocal
@@ -53,10 +57,13 @@ class BacktestEngine:
         from sqlalchemy import select
         
         dynamic_settings = {}
-        async with AsyncSessionLocal() as db:
-            db_settings = (await db.execute(select(SystemSettings))).scalars().all()
-            for s in db_settings:
-                dynamic_settings[s.key] = s.get_typed_value()
+        try:
+            async with AsyncSessionLocal() as db:
+                db_settings = (await db.execute(select(SystemSettings))).scalars().all()
+                for s in db_settings:
+                    dynamic_settings[s.key] = s.get_typed_value()
+        except Exception:
+            dynamic_settings = {}
                 
         slippage_pct = dynamic_settings.get("default_slippage", 0.001) # 0.1%
         commission = dynamic_settings.get("default_commission", 20.0)
@@ -64,7 +71,7 @@ class BacktestEngine:
         # Fetch historical candles
         candles = await market_data_service.fetch_candles(
             symbol=symbol,
-            timeframe="1d",
+            timeframe=tf,
             start_date=start_date,
             end_date=end_date,
             limit=2000,
@@ -72,6 +79,20 @@ class BacktestEngine:
 
         if len(candles) < 50:
             raise ValueError(f"Insufficient historical data for {symbol} (got {len(candles)} candles, need ≥ 50)")
+
+        if tf in ("15m", "5m"):
+            res = BacktestEngine._run_intraday_replay(
+                candles=candles,
+                strategy=strategy,
+                params=params,
+                initial_capital=initial_capital,
+                symbol=symbol,
+                slippage_pct=slippage_pct,
+                commission=commission,
+                timeframe=tf,
+            )
+            res["benchmark"] = {"total_return_pct": 0.0, "max_drawdown_pct": 0.0}
+            return res
 
         df = candles_to_df(candles)
 
@@ -109,8 +130,143 @@ class BacktestEngine:
         elif strategy == "smc_liquidity_fvg":
             res = BacktestEngine._smc_liquidity_fvg(df, params, initial_capital, symbol, slippage_pct, commission)
         
+        res["timeframe"] = tf
         res["benchmark"] = benchmark_metrics
         return res
+
+    @staticmethod
+    def _run_intraday_replay(
+        *,
+        candles: list[dict],
+        strategy: str,
+        params: dict,
+        initial_capital: float,
+        symbol: str,
+        slippage_pct: float,
+        commission: float,
+        timeframe: str = "15m",
+    ) -> dict:
+        """
+        Dedicated Intraday Replay Simulator (`U-140`):
+        - Enforces IST window (`09:30–14:40` fresh entries, mandatory `15:20 IST` square-off)
+        - Applies intraday statutory fees (`0.025%` sell STT + `0.003%` exch/GST + `₹20` per leg)
+        - Uses daily-resampled equity returns for unbiased annualized Sharpe & Sortino.
+        """
+        from backend.core.market_hours import IST_TZ
+        from backend.services.ml.intraday_engine import extract_intraday_feature_frame
+
+        fdf = extract_intraday_feature_frame(pd.DataFrame(candles))
+        if fdf.empty or len(fdf) < 25:
+            return {"symbol": symbol, "strategy": strategy, "timeframe": timeframe, "metrics": BacktestEngine._compute_metrics([], [], initial_capital), "trades": [], "equity_curve": []}
+
+        equity = float(initial_capital)
+        position: Optional[dict] = None
+        trades: list[dict] = []
+        equity_curve: list[dict] = []
+        slip = min(0.0025, max(0.0003, float(slippage_pct or 0.0008)))
+        comm = float(commission or 20.0)
+
+        for i in range(20, len(fdf)):
+            row = fdf.iloc[i]
+            ts = fdf.index[i]
+            ts_str = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+            ist_m = int(row.get("ist_mins", 600))
+            px = float(row["close"])
+            hi = float(row["high"])
+            lo = float(row["low"])
+            cur_day = row["date_ist"]
+
+            if position is not None:
+                # 1. Forced EOD square-off at >= 15:20 IST (or new trading day open)
+                eod_force = (ist_m >= 15 * 60 + 20) or (position["day"] != cur_day)
+                sl_hit = lo <= position["sl"] if position["dir"] == "BUY" else hi >= position["sl"]
+                tp_hit = hi >= position["tp"] if position["dir"] == "BUY" else lo <= position["tp"]
+
+                exit_p = None
+                outcome = None
+                if sl_hit:
+                    exit_p = position["sl"] * (1.0 - slip if position["dir"] == "BUY" else 1.0 + slip)
+                    outcome = "STOP_LOSS"
+                elif tp_hit:
+                    exit_p = position["tp"] * (1.0 - slip if position["dir"] == "BUY" else 1.0 + slip)
+                    outcome = "TARGET_HIT"
+                elif eod_force:
+                    exit_p = px * (1.0 - slip if position["dir"] == "BUY" else 1.0 + slip)
+                    outcome = "EOD_SQUARE_OFF_1520"
+
+                if exit_p is not None:
+                    mult = 1.0 if position["dir"] == "BUY" else -1.0
+                    qty = position["qty"]
+                    sell_val = (exit_p * qty) if position["dir"] == "BUY" else (position["entry"] * qty)
+                    intraday_stt = sell_val * 0.00025 + (exit_p * qty + position["entry"] * qty) * 0.00004
+                    pnl = mult * (exit_p - position["entry"]) * qty - (comm * 2.0) - intraday_stt
+                    equity += pnl
+                    trades.append({
+                        "entry": round(position["entry"], 2),
+                        "exit": round(exit_p, 2),
+                        "direction": position["dir"],
+                        "pnl": round(pnl, 2),
+                        "entry_date": position["entry_date"],
+                        "exit_date": ts_str,
+                        "outcome": outcome,
+                    })
+                    position = None
+
+            # Fresh entries only inside 09:30–14:40 IST (excluding 11:45–13:15 extreme chop unless high TOD-RVOL)
+            in_entry_win = (9 * 60 + 30) <= ist_m <= (14 * 60 + 40)
+            in_lunch = (11 * 60 + 45) <= ist_m <= (13 * 60 + 15)
+            tod_rvol = float(row.get("tod_rvol", row.get("rvol_20", 1.0)))
+            if position is None and in_entry_win and (not in_lunch or tod_rvol >= 1.5) and px > 0:
+                atr = max(float(row["atr14"]), px * 0.003)
+                sig_dir = None
+                if strategy == "rsi_mean_reversion":
+                    if row["rsi_14"] <= float(params.get("oversold", 35)) and row["vwap_zscore"] < -0.5:
+                        sig_dir = "BUY"
+                    elif row["rsi_14"] >= float(params.get("overbought", 68)) and row["vwap_zscore"] > 0.5:
+                        sig_dir = "SELL"
+                else:
+                    if row["ema9_dist"] > row["ema21_dist"] and row["vwap_zscore"] > 0 and row["orb_pos"] > 0.15 and 40 <= row["rsi_14"] <= 72:
+                        sig_dir = "BUY"
+                    elif row["ema9_dist"] < row["ema21_dist"] and row["vwap_zscore"] < 0 and row["orb_pos"] < -0.15 and 28 <= row["rsi_14"] <= 60:
+                        sig_dir = "SELL"
+
+                if sig_dir:
+                    entry_p = px * (1.0 + slip if sig_dir == "BUY" else 1.0 - slip)
+                    sl_dist = min(1.5 * atr, entry_p * 0.012)
+                    sl_p = entry_p - sl_dist if sig_dir == "BUY" else entry_p + sl_dist
+                    tp_p = entry_p + 2.0 * sl_dist if sig_dir == "BUY" else entry_p - 2.0 * sl_dist
+                    qty = max(1, min(int((equity * 0.01) / max(0.25, sl_dist)), int(equity / entry_p)))
+                    position = {
+                        "dir": sig_dir,
+                        "entry": entry_p,
+                        "qty": qty,
+                        "sl": sl_p,
+                        "tp": tp_p,
+                        "day": cur_day,
+                        "entry_date": ts_str,
+                    }
+
+            mtm = ((px - position["entry"]) * position["qty"] * (1.0 if position["dir"] == "BUY" else -1.0)) if position else 0.0
+            equity_curve.append({"date": ts_str, "day": str(cur_day), "equity": round(equity + mtm, 2)})
+
+        # Daily-resampled equity curve avoids inflated bar-count Sharpe (`U-140`)
+        daily_curve: list[dict] = []
+        by_day: dict[str, float] = {}
+        for pt in equity_curve:
+            by_day[pt["day"]] = pt["equity"]
+        for d_k, eq_v in by_day.items():
+            daily_curve.append({"date": d_k, "equity": eq_v})
+
+        metrics = BacktestEngine._compute_metrics(trades, daily_curve or equity_curve, initial_capital)
+        return {
+            "symbol": symbol,
+            "strategy": strategy,
+            "timeframe": timeframe,
+            "params": params,
+            "metrics": metrics,
+            "trades": trades[-25:],
+            "equity_curve": [{"date": x["date"], "equity": x["equity"]} for x in equity_curve[-300:]],
+        }
 
     @staticmethod
     def _compute_metrics(trades: list[dict], equity_curve: list[dict], initial_capital: float) -> dict:

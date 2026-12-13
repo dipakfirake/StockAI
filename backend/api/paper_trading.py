@@ -30,6 +30,32 @@ class PlaceOrderRequest(BaseModel):
     target_3: float | None = None
     trailing_enabled: bool = True
     idempotency_key: str | None = None
+    instrument_type: str = "EQUITY"
+    underlying: str | None = None
+    expiry_date: str | None = None
+    strike_price: float | None = None
+    option_type: str | None = None
+    lot_size: int = 1
+    lots: int = 1
+    strategy_name: str | None = None
+
+
+class BasketLegRequest(BaseModel):
+    action: str
+    type: str = "CE"
+    strike: float
+    price: float | None = None
+    ratio: int = 1
+
+
+class PlaceBasketRequest(BaseModel):
+    underlying: str
+    strategy_name: str
+    legs: list[BasketLegRequest]
+    lots: int = 1
+    product_type: str = "NRML"
+    expiry_date: str | None = None
+    idempotency_key: str | None = None
 
 
 @router.post("")
@@ -79,6 +105,14 @@ async def place_paper_trade(
             target_2=request.target_2,
             target_3=request.target_3,
             trailing_enabled=request.trailing_enabled,
+            instrument_type=request.instrument_type.upper(),
+            underlying=request.underlying,
+            expiry_date=request.expiry_date,
+            strike_price=request.strike_price,
+            option_type=request.option_type,
+            lot_size=request.lot_size,
+            lots=request.lots,
+            strategy_name=request.strategy_name,
         )
         response_data = {
             "trade_id": str(trade.id),
@@ -86,6 +120,16 @@ async def place_paper_trade(
             "direction": trade.direction,
             "order_type": trade.order_type,
             "product_type": trade.product_type,
+            "instrument_type": getattr(trade, "instrument_type", "EQUITY") or "EQUITY",
+            "underlying": getattr(trade, "underlying", None),
+            "expiry_date": trade.expiry_date.isoformat() if getattr(trade, "expiry_date", None) else None,
+            "strike_price": float(trade.strike_price) if getattr(trade, "strike_price", None) is not None else None,
+            "option_type": getattr(trade, "option_type", None),
+            "lot_size": int(getattr(trade, "lot_size", 1) or 1),
+            "lots": int(getattr(trade, "lots", 1) or 1),
+            "margin_blocked": float(trade.margin_blocked) if getattr(trade, "margin_blocked", None) is not None else None,
+            "basket_id": str(trade.basket_id) if getattr(trade, "basket_id", None) else None,
+            "strategy_name": getattr(trade, "strategy_name", None),
             "quantity": trade.quantity,
             "entry_price": float(trade.entry_price) if trade.entry_price else None,
             "limit_price": float(trade.limit_price) if trade.limit_price else None,
@@ -112,6 +156,46 @@ async def place_paper_trade(
             await idempotency_manager.mark_failed(effective_key)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        if effective_key:
+            await idempotency_manager.mark_failed(effective_key)
+        raise
+
+
+@router.post("/basket")
+async def place_fno_strategy_basket(
+    request: PlaceBasketRequest,
+    idempotency_key_header: str | None = Header(None, alias="Idempotency-Key"),
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Execute an atomic multi-leg F&O paper strategy basket (Iron Condor, Spreads, Straddle) (`U-169`)."""
+    effective_key = idempotency_key_header or request.idempotency_key
+    if effective_key:
+        idempotency_status, cached_rec = await idempotency_manager.get_or_create(effective_key)
+        if idempotency_status == "IN_PROGRESS":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Identical basket order is currently processing.")
+        if idempotency_status == "COMPLETED" and cached_rec:
+            return JSONResponse(status_code=cached_rec.response_status_code, content=cached_rec.response_body, headers={"X-Idempotent-Replay": "true"})
+
+    try:
+        res = await paper_trading_service.place_basket_order(
+            db=db,
+            user_id=str(current_user.id),
+            underlying=request.underlying.upper(),
+            strategy_name=request.strategy_name,
+            legs=[lg.model_dump() for lg in request.legs],
+            lots=request.lots,
+            product_type=request.product_type.upper(),
+            expiry_date=request.expiry_date,
+        )
+        if effective_key:
+            await idempotency_manager.mark_completed(effective_key, 200, res)
+        return res
+    except ValueError as e:
+        if effective_key:
+            await idempotency_manager.mark_failed(effective_key)
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
         if effective_key:
             await idempotency_manager.mark_failed(effective_key)
         raise
@@ -154,6 +238,16 @@ async def list_paper_trades(
             "direction": t.direction,
             "order_type": t.order_type,
             "product_type": t.product_type,
+            "instrument_type": getattr(t, "instrument_type", "EQUITY") or "EQUITY",
+            "underlying": getattr(t, "underlying", None),
+            "expiry_date": t.expiry_date.isoformat() if getattr(t, "expiry_date", None) else None,
+            "strike_price": float(t.strike_price) if getattr(t, "strike_price", None) is not None else None,
+            "option_type": getattr(t, "option_type", None),
+            "lot_size": int(getattr(t, "lot_size", 1) or 1),
+            "lots": int(getattr(t, "lots", 1) or 1),
+            "margin_blocked": float(t.margin_blocked) if getattr(t, "margin_blocked", None) is not None else None,
+            "basket_id": str(t.basket_id) if getattr(t, "basket_id", None) else None,
+            "strategy_name": getattr(t, "strategy_name", None),
             "quantity": t.quantity,
             "entry_price": float(t.entry_price) if t.entry_price is not None else None,
             "exit_price": exit_meta["exit_price"],

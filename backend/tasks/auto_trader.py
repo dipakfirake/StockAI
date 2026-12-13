@@ -20,13 +20,32 @@ logger = get_logger(__name__)
 AI_TRADER_ID = "00000000-0000-0000-0000-000000000000"
 MAX_CAPITAL_PER_TRADE = 100000  # ₹1 Lakh virtual capital per trade
 MAX_OPEN_POSITIONS = 4
+MAX_POSITIONS_PER_SECTOR = 2      # U-129 sector concentration guardrail
 MAX_DAILY_LOSSES = 2
+MAX_DAILY_MTM_LOSS_INR = -2500.0  # U-130 daily combined loss circuit breaker
 MAX_CANDIDATES_PER_SCAN = 8
 
 SCAN_WINDOW_START = dtime(9, 20, 0)
 SCAN_WINDOW_END = dtime(15, 25, 0)
 ENTRY_WINDOW_START = dtime(9, 30, 0)
 ENTRY_WINDOW_END = dtime(14, 15, 0)
+
+# Dynamic sector cluster map for Auto-Trader concentration protection (`U-129`)
+_AUTO_TRADER_SECTORS = {
+    "ICICIBANK.NS": "BANK", "HDFCBANK.NS": "BANK", "SBIN.NS": "BANK", "AXISBANK.NS": "BANK",
+    "KOTAKBANK.NS": "BANK", "BAJFINANCE.NS": "FINANCE", "FEDERALBNK.NS": "BANK",
+    "CHOLAFIN.NS": "FINANCE", "INDUSINDBK.NS": "BANK", "BANKBARODA.NS": "BANK", "PNB.NS": "BANK",
+    "TCS.NS": "IT", "INFY.NS": "IT", "HCLTECH.NS": "IT", "WIPRO.NS": "IT", "TECHM.NS": "IT",
+    "MARUTI.NS": "AUTO", "M&M.NS": "AUTO", "TMPV.NS": "AUTO", "TMCV.NS": "AUTO", "BAJAJ-AUTO.NS": "AUTO",
+    "RELIANCE.NS": "ENERGY", "ONGC.NS": "ENERGY", "NTPC.NS": "ENERGY", "POWERGRID.NS": "ENERGY",
+    "SUNPHARMA.NS": "PHARMA", "DIVISLAB.NS": "PHARMA", "DRREDDY.NS": "PHARMA", "CIPLA.NS": "PHARMA",
+    "TATASTEEL.NS": "METAL", "JSWSTEEL.NS": "METAL", "HINDALCO.NS": "METAL",
+    "HAL.NS": "DEFENCE", "BEL.NS": "DEFENCE", "ZENTEC.NS": "DEFENCE",
+    "LT.NS": "INFRA", "BHARTIARTL.NS": "TELECOM", "HINDUNILVR.NS": "FMCG", "ITC.NS": "FMCG",
+    "TITAN.NS": "CONSUMER", "ASIANPAINT.NS": "CONSUMER", "TRENT.NS": "CONSUMER", "DIXON.NS": "CONSUMER",
+}
+
+_LAST_LOSS_COOLDOWN_UNTIL: datetime | None = None
 
 # Liquid flagship Nifty universe validated across Walk-Forward folds (<= 50 bulk Fyers quote cap)
 AUTO_TRADER_UNIVERSE = [
@@ -36,6 +55,42 @@ AUTO_TRADER_UNIVERSE = [
     "HINDUNILVR.NS", "ITC.NS", "TITAN.NS", "ASIANPAINT.NS", "TATASTEEL.NS", "ONGC.NS",
     "NTPC.NS", "POWERGRID.NS", "FEDERALBNK.NS", "ZENTEC.NS",
 ]
+
+
+async def refresh_dynamic_auto_trader_universe(limit: int = 35) -> list[str]:
+    """
+    Build morning Auto-Trader universe from Top Bhavcopy liquid leaders + Intraday leaders (`U-128`),
+    staying strictly inside Fyers single-call `<= 50` batch cap.
+    """
+    from backend.services.ml.intraday_engine import INTRADAY_ELIGIBLE_UNIVERSE
+    merged = list(dict.fromkeys([*AUTO_TRADER_UNIVERSE[:20], *INTRADAY_ELIGIBLE_UNIVERSE]))
+    try:
+        from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+        funnel_items, _ = await asyncio.wait_for(
+            bhavcopy_service.run_local_vectorized_funnel(limit=25, min_price=50.0, min_turnover_cr=15.0, min_bars=60),
+            timeout=2.5,
+        )
+        leaders = [str(it["symbol"]) for it in (funnel_items or []) if isinstance(it, dict) and it.get("symbol")]
+        if leaders:
+            merged = list(dict.fromkeys([*leaders[:25], *AUTO_TRADER_UNIVERSE[:15]]))
+    except Exception:
+        pass
+    return merged[:max(20, min(limit, 42))]
+
+
+async def scan_preopen_ieop_shortlist(symbols: list[str]) -> list[dict]:
+    """Pre-Open `09:07–09:14 IST` Equilibrium Order-Match scanner (`U-125`) via 1 bulk quote call."""
+    try:
+        quotes = await market_data_service.fetch_quotes_bulk(list(symbols)[:45])
+        movers = []
+        for sym, q in (quotes or {}).items():
+            chg = float((q or {}).get("change_pct") or 0.0)
+            if abs(chg) >= 1.25:
+                movers.append({"symbol": sym, "gap_pct": round(chg, 2), "price": float((q or {}).get("price") or 0.0)})
+        movers.sort(key=lambda x: abs(x["gap_pct"]), reverse=True)
+        return movers[:10]
+    except Exception:
+        return []
 
 
 def is_auto_trader_scan_window(now_ist: datetime | None = None) -> bool:
@@ -362,6 +417,74 @@ async def count_open_positions(db: AsyncSession) -> int:
     return int(result.scalar() or 0)
 
 
+async def count_sector_open_positions(db: AsyncSession, symbol: str) -> int:
+    """Count open AI Auto-Trader positions in the same sector cluster (`U-129`)."""
+    target_sec = _AUTO_TRADER_SECTORS.get(symbol, "OTHER")
+    if target_sec == "OTHER":
+        return 0
+    res = await db.execute(
+        select(PaperTrade.symbol).where(
+            PaperTrade.user_id == uuid_lib.UUID(AI_TRADER_ID),
+            PaperTrade.status == "OPEN",
+        )
+    )
+    open_syms = [r[0] for r in res.all() if r and r[0]]
+    return sum(1 for s in open_syms if _AUTO_TRADER_SECTORS.get(s, "OTHER") == target_sec)
+
+
+async def check_daily_mtm_circuit_breaker(db: AsyncSession, now_ist: datetime | None = None) -> tuple[bool, float]:
+    """Check combined today realized PnL + open memory-quote MTM against `MAX_DAILY_MTM_LOSS_INR` (`U-130`)."""
+    now_ref = (now_ist or get_current_ist_time()).astimezone(IST_TZ)
+    today_ist = now_ref.date()
+    day_start_utc = datetime.combine(today_ist, dtime.min, tzinfo=IST_TZ).astimezone(timezone.utc) - timedelta(days=1)
+
+    rows = (
+        await db.execute(
+            select(PaperTrade).where(
+                PaperTrade.user_id == uuid_lib.UUID(AI_TRADER_ID),
+                PaperTrade.opened_at >= day_start_utc,
+            )
+        )
+    ).scalars().all()
+
+    net_pnl_today = 0.0
+    from backend.services.fyers_stream import get_fresh_memory_quote
+    for tr in rows:
+        if tr.status == "CLOSED" and tr.realized_pnl is not None:
+            c_dt = tr.closed_at.astimezone(IST_TZ).date() if isinstance(tr.closed_at, datetime) else today_ist
+            if c_dt == today_ist:
+                net_pnl_today += float(tr.realized_pnl)
+        elif tr.status == "OPEN" and tr.entry_price is not None:
+            mq = get_fresh_memory_quote(tr.symbol, max_age_seconds=30.0)
+            if mq and float(mq.get("price") or 0) > 0:
+                px = float(mq["price"])
+                mult = 1.0 if tr.direction == "BUY" else -1.0
+                net_pnl_today += mult * (px - float(tr.entry_price)) * int(tr.quantity or 0)
+
+    tripped = net_pnl_today <= MAX_DAILY_MTM_LOSS_INR
+    return tripped, round(net_pnl_today, 2)
+
+
+async def confirm_5m_trigger(symbol: str, action: str) -> bool:
+    """Confirm 15m setup with clean 5m close alignment relative to VWAP/prev bar (`U-126`)."""
+    try:
+        bars_5m = await asyncio.wait_for(market_data_service.fetch_candles(symbol, "5m", limit=18), timeout=4.0)
+        if not bars_5m or len(bars_5m) < 4:
+            return True
+        c_last = float(bars_5m[-1].get("close") or 0)
+        o_last = float(bars_5m[-1].get("open") or c_last)
+        c_prev = float(bars_5m[-2].get("close") or c_last)
+        if c_last <= 0:
+            return True
+        if action == "BUY":
+            return c_last >= o_last or c_last > c_prev
+        if action == "SELL":
+            return c_last <= o_last or c_last < c_prev
+    except Exception:
+        return True
+    return True
+
+
 async def count_daily_losses(db: AsyncSession, now_ist: datetime | None = None) -> int:
     """Count realized losing AI trades closed today (IST) for daily circuit-breaker protection."""
     now_ref = (now_ist or get_current_ist_time()).astimezone(IST_TZ)
@@ -452,14 +575,47 @@ async def execute_smc_trade_if_confirmed(*args, **kwargs):
             return setup
 
         async def _place(session: AsyncSession):
+            global _LAST_LOSS_COOLDOWN_UNTIL
+            now_ref_i = (now_ist or get_current_ist_time()).astimezone(IST_TZ)
+            # Lunch lull guard (`11:45–13:15 IST`, `U-122`): skip low-conviction entries during chop window
+            hm_now = now_ref_i.hour * 60 + now_ref_i.minute
+            if enforce_entry_window and (11 * 60 + 45) <= hm_now <= (13 * 60 + 15):
+                ind_rvol = float(indicators_15m.get("rvol") or 1.0)
+                if ind_rvol < 1.35:
+                    logger.debug(f"[AutoTrader] Skipping {symbol} during Lunch Lull chop window (RVOL={ind_rvol:.2f}).")
+                    return None
+
+            # Overnight Gap chase veto (`U-121`)
+            if abs(float(smc_data.get("gap_pct", 0.0) or 0.0)) > 2.5 and action == "BUY":
+                logger.info(f"[AutoTrader] Skipping {symbol} extreme gap >2.5% fade trap.")
+                return None
+
+            # 60-min cooldown after rapid consecutive losses (`U-130`)
+            if _LAST_LOSS_COOLDOWN_UNTIL and now_ref_i < _LAST_LOSS_COOLDOWN_UNTIL:
+                logger.warning(f"[AutoTrader] Active 60m chop-loss cooldown until {_LAST_LOSS_COOLDOWN_UNTIL.strftime('%H:%M')}.")
+                return None
+
             if await check_existing_position(session, symbol):
                 logger.debug(f"[AutoTrader] Skipping {symbol}, already have an OPEN position.")
                 return None
             if await count_open_positions(session) >= MAX_OPEN_POSITIONS:
                 logger.info(f"[AutoTrader] Skipping {symbol}, max concurrent positions ({MAX_OPEN_POSITIONS}) reached.")
                 return None
+            if await count_sector_open_positions(session, symbol) >= MAX_POSITIONS_PER_SECTOR:
+                logger.info(f"[AutoTrader] Skipping {symbol}, sector cap ({MAX_POSITIONS_PER_SECTOR}) reached (`U-129`).")
+                return None
             if await count_daily_losses(session, now_ist=now_ist) >= MAX_DAILY_LOSSES:
                 logger.warning(f"[AutoTrader] Daily loss circuit breaker triggered ({MAX_DAILY_LOSSES} losses today). Skipping {symbol}.")
+                _LAST_LOSS_COOLDOWN_UNTIL = now_ref_i + timedelta(minutes=60)
+                return None
+            mtm_tripped, day_mtm_val = await check_daily_mtm_circuit_breaker(session, now_ist=now_ist)
+            if mtm_tripped:
+                logger.warning(f"[AutoTrader] Daily MTM drawdown breaker triggered (₹{day_mtm_val:,.0f}). Skipping {symbol}.")
+                return None
+
+            # Optional 5m execution timing trigger (`U-126`) on live loop
+            if db is None and not await confirm_5m_trigger(symbol, action):
+                logger.debug(f"[AutoTrader] 5m execution timing not yet aligned for {symbol} {action}.")
                 return None
 
             risk_per_share = max(0.5, abs(current_price - stop_val))
@@ -485,6 +641,7 @@ async def execute_smc_trade_if_confirmed(*args, **kwargs):
                 target_2=t2,
                 target_3=t3,
                 trailing_enabled=True,
+                strategy_name="INTRADAY_50PCT_T1_BE",
             )
             logger.info(
                 f"✅ [AutoTrader] Executed {action} {symbol} qty={quantity} | "
@@ -495,7 +652,10 @@ async def execute_smc_trade_if_confirmed(*args, **kwargs):
         if db is not None:
             return await _place(db)
         async with AsyncSessionLocal() as local_db:
-            return await _place(local_db)
+            res_trade = await _place(local_db)
+            if res_trade is not None:
+                await local_db.commit()
+            return res_trade
 
     except Exception as e:
         logger.error(f"[AutoTrader] Error executing multi-timeframe check for {symbol}: {e}")
@@ -528,11 +688,29 @@ async def auto_trader_loop():
                 logger.debug(f"[AutoTrader] Error checking enable_auto_trader: {dbe}")
 
             if smc_engine.last_generated_date != now_ist.date() or not (smc_engine.get_daily_context() or smc_engine.get_watchlist()):
-                await smc_engine.generate_daily_watchlist(AUTO_TRADER_UNIVERSE)
+                dyn_universe = await refresh_dynamic_auto_trader_universe(limit=35)
+                await smc_engine.generate_daily_watchlist(dyn_universe)
 
             if not is_entry_window_open(now_ist):
-                logger.debug("[AutoTrader] Outside entry window (09:30-14:15 IST); skipping new entries.")
-                await asyncio.sleep(300)
+                logger.debug("[AutoTrader] Outside entry window (09:30-14:15 IST); monitoring fast WS exits only.")
+                try:
+                    from backend.services.fyers_stream import get_fresh_memory_quote
+                    async with AsyncSessionLocal() as mdb:
+                        open_rows = (
+                            await mdb.execute(
+                                select(PaperTrade).where(
+                                    PaperTrade.user_id == uuid_lib.UUID(AI_TRADER_ID),
+                                    PaperTrade.status == "OPEN",
+                                )
+                            )
+                        ).scalars().all()
+                        has_ws_tick = any(get_fresh_memory_quote(r.symbol, max_age_seconds=10.0) for r in open_rows)
+                        if open_rows and has_ws_tick:
+                            await PaperTradingService.evaluate_open_trades(mdb)
+                            await mdb.commit()
+                except Exception:
+                    pass
+                await asyncio.sleep(30)
                 continue
 
             universe_map = {}
@@ -573,4 +751,22 @@ async def auto_trader_loop():
         except Exception as e:
             logger.error(f"🤖 Auto-Trader loop error: {e}")
 
-        await asyncio.sleep(300)
+        # 30s sub-cycle WS/memory exit sweep (`U-132`), full 15m bar re-scan every 5 cycles (~150s)
+        for _tick_idx in range(4):
+            await asyncio.sleep(30)
+            try:
+                from backend.services.fyers_stream import get_fresh_memory_quote
+                async with AsyncSessionLocal() as mdb:
+                    open_rows = (
+                        await mdb.execute(
+                            select(PaperTrade).where(
+                                PaperTrade.user_id == uuid_lib.UUID(AI_TRADER_ID),
+                                PaperTrade.status == "OPEN",
+                            )
+                        )
+                    ).scalars().all()
+                    if open_rows and any(get_fresh_memory_quote(r.symbol, max_age_seconds=15.0) for r in open_rows):
+                        await PaperTradingService.evaluate_open_trades(mdb)
+                        await mdb.commit()
+            except Exception:
+                pass

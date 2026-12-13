@@ -110,8 +110,8 @@ async def test_eval_harness_phase1_and_combined_evals_pass():
     assert report["evals_passed"] == 12, f"Phase 1 Evals failed: {json.dumps(failed, indent=2)}"
 
     combined = await run_all_evals_suite()
-    assert combined["total_evals"] == 22
-    assert combined["evals_passed"] == 22
+    assert combined["total_evals"] >= 22
+    assert combined["evals_passed"] == combined["total_evals"]
 
 
 def test_alembic_head_matches_phase1_foundation():
@@ -123,7 +123,9 @@ def test_alembic_head_matches_phase1_foundation():
     cfg.set_main_option("script_location", str(alembic_dir))
     cfg.set_main_option("version_locations", str(alembic_dir / "versions"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "20261208_0004"
+    revs = [rev.revision for rev in script.walk_revisions()]
+    assert "20261208_0004" in revs
+    assert script.get_current_head() == "20261210_0005"
 
 
 @pytest.mark.asyncio

@@ -134,6 +134,33 @@ _NIFTY25_FALLBACK_MCAP = {
     "ASIANPAINT.NS": 2_400_000_000_000,
 }
 
+# Full 50-stock Nifty-50 Heatmap Registry (<= 50 exact Fyers single-call bulk cap, `U-191`)
+_NIFTY50_HEATMAP_META = {
+    **_NIFTY25_FALLBACK_MCAP,
+    "ADANIENT.NS": 2_900_000_000_000, "ADANIPORTS.NS": 2_800_000_000_000, "APOLLOHOSP.NS": 1_000_000_000_000,
+    "BAJAJ-AUTO.NS": 2_500_000_000_000, "BEL.NS": 2_200_000_000_000, "BPCL.NS": 1_350_000_000_000,
+    "BRITANNIA.NS": 1_200_000_000_000, "CIPLA.NS": 1_250_000_000_000, "COALINDIA.NS": 2_600_000_000_000,
+    "DRREDDY.NS": 1_100_000_000_000, "EICHERMOT.NS": 1_350_000_000_000, "GRASIM.NS": 1_750_000_000_000,
+    "HDFCLIFE.NS": 1_400_000_000_000, "HEROMOTOCO.NS": 1_050_000_000_000, "HINDALCO.NS": 1_450_000_000_000,
+    "INDUSINDBK.NS": 900_000_000_000, "JSWSTEEL.NS": 2_300_000_000_000, "NESTLEIND.NS": 2_200_000_000_000,
+    "ONGC.NS": 3_200_000_000_000, "SBILIFE.NS": 1_650_000_000_000, "SHRIRAMFIN.NS": 1_150_000_000_000,
+    "TATACONSUM.NS": 1_050_000_000_000, "TECHM.NS": 1_550_000_000_000, "TRENT.NS": 2_100_000_000_000,
+    "WIPRO.NS": 2_900_000_000_000,
+}
+
+_HEATMAP_SECTORS = {
+    "RELIANCE.NS": "Energy", "ONGC.NS": "Energy", "NTPC.NS": "Energy", "POWERGRID.NS": "Energy", "COALINDIA.NS": "Energy", "BPCL.NS": "Energy",
+    "TCS.NS": "IT", "INFY.NS": "IT", "HCLTECH.NS": "IT", "WIPRO.NS": "IT", "TECHM.NS": "IT",
+    "HDFCBANK.NS": "Banking", "ICICIBANK.NS": "Banking", "SBIN.NS": "Banking", "KOTAKBANK.NS": "Banking", "AXISBANK.NS": "Banking", "INDUSINDBK.NS": "Banking",
+    "BAJFINANCE.NS": "Financials", "BAJAJFINSV.NS": "Financials", "HDFCLIFE.NS": "Financials", "SBILIFE.NS": "Financials", "SHRIRAMFIN.NS": "Financials",
+    "MARUTI.NS": "Auto", "M&M.NS": "Auto", "TMPV.NS": "Auto", "BAJAJ-AUTO.NS": "Auto", "EICHERMOT.NS": "Auto", "HEROMOTOCO.NS": "Auto",
+    "ITC.NS": "FMCG", "HINDUNILVR.NS": "FMCG", "NESTLEIND.NS": "FMCG", "BRITANNIA.NS": "FMCG", "TATACONSUM.NS": "FMCG",
+    "SUNPHARMA.NS": "Pharma", "CIPLA.NS": "Pharma", "DRREDDY.NS": "Pharma", "APOLLOHOSP.NS": "Pharma",
+    "TATASTEEL.NS": "Metals", "JSWSTEEL.NS": "Metals", "HINDALCO.NS": "Metals",
+    "LT.NS": "Infra & CapGoods", "ULTRACEMCO.NS": "Materials", "GRASIM.NS": "Materials", "ADANIPORTS.NS": "Infra & CapGoods",
+    "ADANIENT.NS": "Conglomerate", "BHARTIARTL.NS": "Telecom", "TITAN.NS": "Consumer", "TRENT.NS": "Consumer", "ASIANPAINT.NS": "Consumer", "BEL.NS": "Defence",
+}
+
 
 def _normalize_fno_underlying(symbol: str) -> str:
     safe_symbol = sanitize_symbol(symbol)
@@ -690,68 +717,165 @@ async def get_advanced_indicators(
 
 @router.get("/heatmap")
 async def get_market_heatmap(current_user=Depends(get_current_user)):
-    """Get Nifty 50 heatmap data via ultra-fast Fyers bulk quotes with Redis caching and genuine market_cap weighting."""
-    cache_key = "market:heatmap"
+    """Get 50-stock Nifty-50 Heatmap with Market-Cap weighting, RS vs Nifty & F&O OI Delta (`U-191`)."""
+    cache_key = "market:heatmap:v2"
     cached = await cache_get(cache_key)
     if cached and cached.get("heatmap"):
         return cached
 
-    top_symbols = list(_NIFTY25_FALLBACK_MCAP.keys())
-    cap_map = dict(_NIFTY25_FALLBACK_MCAP)
-    try:
-        cap_cache = await cache_get("market:nifty25_mcap:v1")
-        if isinstance(cap_cache, dict) and cap_cache:
-            cap_map.update(cap_cache)
-        else:
+    top_symbols = list(_NIFTY50_HEATMAP_META.keys())[:50]
+    cap_map = dict(_NIFTY50_HEATMAP_META)
+    fut_oi_map: dict[str, dict] = {}
+    import os as _os
+    if not _os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            cap_cache = await cache_get("market:nifty50_mcap:v1")
+            if isinstance(cap_cache, dict) and cap_cache:
+                cap_map.update(cap_cache)
+            else:
+                from backend.core.database import AsyncSessionLocal
+                from backend.models.stock import Stock
+                from sqlalchemy import select
+                async with AsyncSessionLocal() as db:
+                    rows = (await db.execute(select(Stock.symbol, Stock.market_cap).where(Stock.symbol.in_(top_symbols)))).all()
+                    db_caps = {str(r[0]): float(r[1]) for r in rows if r[1] and float(r[1]) > 0}
+                    if db_caps:
+                        cap_map.update(db_caps)
+                        await cache_set("market:nifty50_mcap:v1", db_caps, ttl=3600)
             from backend.core.database import AsyncSessionLocal
-            from backend.models.stock import Stock
-            from sqlalchemy import select
-            async with AsyncSessionLocal() as db:
-                rows = (await db.execute(select(Stock.symbol, Stock.market_cap).where(Stock.symbol.in_(top_symbols)))).all()
-                db_caps = {str(r[0]): float(r[1]) for r in rows if r[1] and float(r[1]) > 0}
-                if db_caps:
-                    cap_map.update(db_caps)
-                    await cache_set("market:nifty25_mcap:v1", db_caps, ttl=3600)
-    except Exception:
-        pass
+            from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+            async with AsyncSessionLocal() as fdb:
+                fut_oi_map = await asyncio.wait_for(bhavcopy_service.get_futures_db_context(fdb, top_symbols), timeout=1.5)
+        except Exception:
+            pass
 
-    quotes_map = await market_data_service.fetch_quotes_bulk(top_symbols)
+    quotes_map, nsei_q = await asyncio.gather(
+        market_data_service.fetch_quotes_bulk(top_symbols),
+        market_data_service.fetch_quote("^NSEI"),
+        return_exceptions=True,
+    )
+    if not isinstance(quotes_map, dict):
+        quotes_map = {}
+    nifty_chg = float(nsei_q.get("change_pct") or 0.0) if isinstance(nsei_q, dict) else 0.0
+
     heatmap = []
+    sec_agg: dict[str, dict] = {}
     for sym, q in quotes_map.items():
         if q.get("price", 0) > 0:
             item = dict(q)
-            if not item.get("market_cap"):
-                item["market_cap"] = cap_map.get(sym, 1e12)
+            mcap = float(item.get("market_cap") or cap_map.get(sym, 1e12))
+            sec = _HEATMAP_SECTORS.get(sym, "Other")
+            chg = float(item.get("change_pct") or 0.0)
+            rs_nifty = round(chg - nifty_chg, 2)
+            oi_ctx = fut_oi_map.get(sym) or {}
+            item["market_cap"] = mcap
+            item["sector"] = sec
+            item["rs_vs_nifty_pct"] = rs_nifty
+            item["oi_change_pct"] = float(oi_ctx.get("oi_change_pct") or 0.0)
             heatmap.append(item)
-    result = {"heatmap": heatmap}
+            sa = sec_agg.setdefault(sec, {"sector": sec, "total_mcap": 0.0, "weighted_chg": 0.0, "count": 0})
+            sa["total_mcap"] += mcap
+            sa["weighted_chg"] += chg * mcap
+            sa["count"] += 1
+
+    sector_summary = [
+        {
+            "sector": s["sector"],
+            "count": s["count"],
+            "avg_change_pct": round(s["weighted_chg"] / max(1.0, s["total_mcap"]), 2),
+        }
+        for s in sorted(sec_agg.values(), key=lambda x: x["total_mcap"], reverse=True)
+    ]
+    result = {"heatmap": heatmap, "sectors": sector_summary, "nifty_change_pct": round(nifty_chg, 2)}
     if heatmap:
         await cache_set(cache_key, result, ttl=5)
     return result
 
 
+@router.get("/options/ban-list")
+async def get_fno_ban_list(current_user=Depends(get_current_user)):
+    """Return NSE F&O Security Ban (>=95% MWPL) & near-ban (>=80% MWPL) monitor (`U-156`)."""
+    from backend.data.ingestion.nse_scraper import nse_scraper
+    return await nse_scraper.fetch_fno_ban_and_mwpl()
+
+
+@router.post("/options/payoff")
+async def compute_custom_options_payoff(
+    payload: dict,
+    current_user=Depends(get_current_user),
+):
+    """Multi-leg PnL(Spot, Time, IV Crush) strategy payoff simulator, portfolio Greeks & margin (`U-153`, `U-164`)."""
+    from backend.services.options_engine import OptionsChainGenerator
+
+    legs = payload.get("legs") or []
+    spot_price = float(payload.get("spot_price") or 0.0)
+    if spot_price <= 0 or not legs or len(legs) > 8:
+        raise HTTPException(status_code=400, detail="Provide positive spot_price and 1..8 option legs.")
+    symbol = sanitize_symbol(str(payload.get("symbol") or "NIFTY"))
+    lot_size = int(payload.get("lot_size") or OptionsChainGenerator.get_lot_size(_normalize_fno_underlying(symbol), spot_price=spot_price))
+    lots = max(1, min(int(payload.get("lots") or 1), 100))
+    dte = max(0, min(int(payload.get("days_to_expiry") or 5), 180))
+    iv_pct = max(5.0, min(float(payload.get("iv_pct") or 15.0), 150.0))
+    q_div = max(0.0, min(float(payload.get("dividend_yield") or 0.0), 0.15))
+
+    return OptionsChainGenerator.compute_multi_leg_payoff(
+        spot_price=spot_price,
+        legs=legs,
+        days_to_expiry=dte,
+        iv_pct=iv_pct,
+        lot_size=lot_size,
+        lots=lots,
+        q=q_div,
+    )
+
+
+@router.get("/options/{symbol}/gex")
+async def get_options_gex_surface(
+    symbol: str,
+    expiry: Optional[str] = Query(None),
+    current_user=Depends(get_current_user),
+):
+    """Return Net Dealer Gamma Exposure (`GEX`), Gamma Flip price, Volatility Smile & Unusual OI flow (`U-146`, `U-147`, `U-159`)."""
+    chain_obj = await get_options_chain(symbol=symbol, expiry=expiry, current_user=current_user)
+    return {
+        "symbol": chain_obj.get("symbol"),
+        "spot_price": chain_obj.get("spot_price"),
+        "expiry_date": chain_obj.get("expiry_date"),
+        "gex": chain_obj.get("gex") or {},
+        "volatility_surface": chain_obj.get("volatility_surface") or {},
+        "oi_flow_summary": chain_obj.get("oi_flow_summary") or {},
+        "max_pain_pin_band": chain_obj.get("max_pain_pin_band") or {},
+        "put_call_parity": chain_obj.get("put_call_parity") or {},
+        "unusual_activity": chain_obj.get("unusual_activity") or [],
+    }
+
+
 @router.get("/options/{symbol}")
 async def get_options_chain(
     symbol: str,
+    expiry: Optional[str] = Query(None),
     current_user=Depends(get_current_user)
 ):
-    """Dynamically generate realistic options chain using Black-Scholes, underlying effective IV, and live Fyers/Yahoo data."""
+    """Dynamically generate institutional options chain with real IV solver, 2nd-order Greeks, GEX, Vol-Edge & Ban Check (`U-144`..`U-168`)."""
     from backend.services.options_engine import options_engine
-    from backend.services.options_intelligence import options_intelligence
+    from backend.services.options_intelligence import load_iv_pcr_history_context, options_intelligence
     from backend.core.executors import run_in_ml_executor
 
     try:
         safe_symbol = sanitize_symbol(symbol)
         sym_clean = _normalize_fno_underlying(safe_symbol)
+        exp_tag = (expiry or "near").strip()[:10]
 
-        opt_cache_key = f"market:options_chain:v1:{sym_clean}"
+        opt_cache_key = f"market:options_chain:v2:{sym_clean}:{exp_tag}"
         cached_opt = await cache_get(opt_cache_key)
         if isinstance(cached_opt, dict) and cached_opt.get("chain"):
             return cached_opt
 
-        quote, vix_quote, bars = await asyncio.gather(
+        quote, vix_quote, bars, ban_data = await asyncio.gather(
             market_data_service.fetch_quote(sym_clean),
             market_data_service.fetch_quote("^INDIAVIX"),
             market_data_service.fetch_candles(sym_clean, "1d", limit=90),
+            nse_scraper.fetch_fno_ban_and_mwpl(),
             return_exceptions=True,
         )
         if isinstance(quote, Exception) or not quote or not quote.get("price"):
@@ -762,8 +886,26 @@ async def get_options_chain(
         bar_list = bars if (not isinstance(bars, Exception) and isinstance(bars, list)) else []
         effective_iv = options_intelligence.compute_effective_iv(sym_clean, bar_list, current_vix)
 
+        ban_dict = ban_data if isinstance(ban_data, dict) else {}
+        mwpl_map = ban_dict.get("mwpl_map") or {}
+        from backend.services.expiry_calendar import normalize_fno_key
+        fn_key = normalize_fno_key(sym_clean)
+        ban_entry = mwpl_map.get(sym_clean) or mwpl_map.get(fn_key) or {}
+        fno_ban_active = bool(ban_entry.get("in_ban")) or (fn_key in set(ban_dict.get("ban_symbols") or [])) or (sym_clean in set(ban_dict.get("ban_symbols") or []))
+
+        iv_hist_ctx: dict = {}
+        days_to_earnings: Optional[int] = None
+        import os as _os
+        if not _os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from backend.core.database import AsyncSessionLocal
+                async with AsyncSessionLocal() as _odb:
+                    iv_hist_ctx = await asyncio.wait_for(load_iv_pcr_history_context(_odb, sym_clean), timeout=1.2)
+            except Exception:
+                iv_hist_ctx = {}
+
         from backend.services.options_chain_feeder import fetch_option_chain
-        chain_data = await fetch_option_chain(sym_clean, spot_price, effective_iv)
+        chain_data = await fetch_option_chain(sym_clean, spot_price, effective_iv, expiry_date=expiry)
 
         def _build_intel_only():
             if not isinstance(chain_data, dict):
@@ -771,6 +913,8 @@ async def get_options_chain(
             chain_obj = dict(chain_data)
             chain_obj["effective_iv"] = round(effective_iv, 2)
             chain_obj["india_vix"] = round(current_vix, 2)
+            chain_obj["fno_ban_active"] = fno_ban_active
+            chain_obj["mwpl_used_pct"] = float(ban_entry.get("mwpl_used_pct") or 0.0)
             intel = None
             if chain_obj.get("chain") and len(bar_list) >= 60:
                 try:
@@ -780,6 +924,9 @@ async def get_options_chain(
                         candles=bar_list,
                         vix_level=current_vix,
                         chain_data=chain_obj,
+                        fno_ban_active=fno_ban_active,
+                        iv_history=iv_hist_ctx,
+                        days_to_earnings=days_to_earnings,
                     )
                 except Exception as ex:
                     logger.warning(f"Options intelligence note for {sym_clean}: {ex}")
@@ -846,6 +993,7 @@ async def get_futures_contract_analysis(
     vix_val = float(vix_quote["price"]) if (not isinstance(vix_quote, Exception) and vix_quote and vix_quote.get("price")) else 15.0
 
     fctx: dict = {}
+    expected_div_rs = 0.0
     import os as _os
     if not _os.getenv("PYTEST_CURRENT_TEST"):
         try:
@@ -854,6 +1002,14 @@ async def get_futures_contract_analysis(
             async with AsyncSessionLocal() as _fdb:
                 ctx_map = await asyncio.wait_for(bhavcopy_service.get_futures_db_context(_fdb, [sym_clean]), timeout=1.5)
                 fctx = ctx_map.get(sym_clean) or {}
+            # Dividend-adjusted fair basis (`U-180`): check 24h cached corporate actions
+            if not sym_clean.startswith("^"):
+                ca = await asyncio.wait_for(nse_scraper.fetch_corporate_actions(sym_clean), timeout=1.5)
+                divs = (ca or {}).get("dividends") or []
+                if divs and spot_val:
+                    latest_d = divs[0]
+                    # Apply annual dividend expectation approximation if recent recurring payer
+                    expected_div_rs = round(float(latest_d.get("amount") or 0.0) * (dte_clamped / 365.0), 2)
         except Exception:
             fctx = {}
 
@@ -873,6 +1029,7 @@ async def get_futures_contract_analysis(
             rollover_spread=fctx.get("rollover_spread"),
             mwpl_used_pct=float(fctx.get("mwpl_used_pct") or 0.0),
             vix_level=vix_val,
+            expected_dividends_rs=expected_div_rs,
         )
     )
     if not analysis:

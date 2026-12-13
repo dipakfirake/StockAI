@@ -1,0 +1,23 @@
+{
+  "splits": "Train<=2023 (incl COVID2020 & Inflation2022) | Val=2024 | BlindOOS=2025-2026",
+  "sub_categories": {
+    "index": {
+      "artifact": "lgb_futures_index.txt",
+      "train_samples": 1686,
+      "val_samples": 215,
+      "oos_samples_2025_2026": 460,
+      "trees": 85,
+      "oos_auc": 0.4571,
+      "oos_brier": 0.2722
+    },
+    "stock": {
+      "artifact": "lgb_futures_stock.txt",
+      "train_samples": 27629,
+      "val_samples": 3640,
+      "oos_samples_2025_2026": 7821,
+      "trees": 85,
+      "oos_auc": 0.4739,
+      "oos_brier": 0.254
+    }
+  }
+}

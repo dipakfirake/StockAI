@@ -1122,11 +1122,35 @@ export default function ChartPage() {
     if (showVolumeProfile) {
       stocksApi.getVolumeProfile(symbol, timeframe)
         .then(res => {
-          if (activeSymbolRef.current === reqSym) setVolumeProfile(res.data)
+          if (activeSymbolRef.current === reqSym) {
+            setVolumeProfile(res.data)
+          }
         })
         .catch(err => console.error('VP load error:', err))
     }
   }, [symbol, timeframe, showVolumeProfile])
+
+  useEffect(() => {
+    const series = candleSeriesRef.current
+    if (!series || !showVolumeProfile || !volumeProfile) return
+    const lines: any[] = []
+    const poc = Number(volumeProfile.poc_price ?? volumeProfile.poc ?? 0)
+    const vah = Number(volumeProfile.vah ?? 0)
+    const val = Number(volumeProfile.val ?? 0)
+    if (poc > 0) lines.push(series.createPriceLine({ price: poc, color: '#fbbf24', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: 'POC' }))
+    if (vah > 0) lines.push(series.createPriceLine({ price: vah, color: '#10b981', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'VAH' }))
+    if (val > 0) lines.push(series.createPriceLine({ price: val, color: '#ef4444', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'VAL' }))
+    if (Array.isArray(volumeProfile.naked_pocs)) {
+      volumeProfile.naked_pocs.slice(0, 2).forEach((np: number) => {
+        if (np > 0) lines.push(series.createPriceLine({ price: Number(np), color: '#a855f7', lineWidth: 1, lineStyle: 3, axisLabelVisible: true, title: 'nPOC' }))
+      })
+    }
+    return () => {
+      lines.forEach((l) => {
+        try { series.removePriceLine(l) } catch {}
+      })
+    }
+  }, [volumeProfile, showVolumeProfile])
 
   async function loadChartData() {
     const reqSym = symbol
@@ -2214,6 +2238,12 @@ export default function ChartPage() {
                 <div style={{ padding: '4px 8px', fontSize: 11, color: '#fbbf24', textAlign: 'center', borderTop: '1px solid var(--color-border)', marginTop: 4 }}>
                   VAH: {typeof volumeProfile.vah === 'number' ? volumeProfile.vah.toFixed(1) : (volumeProfile.vah ?? 'N/A')}<br/>
                   VAL: {typeof volumeProfile.val === 'number' ? volumeProfile.val.toFixed(1) : (volumeProfile.val ?? 'N/A')}
+                  {Array.isArray(volumeProfile.hvn_levels) && volumeProfile.hvn_levels.length > 0 && (
+                    <div>HVN: {volumeProfile.hvn_levels.slice(0, 2).map((v: number) => Number(v).toFixed(0)).join(', ')}</div>
+                  )}
+                  {Array.isArray(volumeProfile.lvn_levels) && volumeProfile.lvn_levels.length > 0 && (
+                    <div>LVN: {volumeProfile.lvn_levels.slice(0, 2).map((v: number) => Number(v).toFixed(0)).join(', ')}</div>
+                  )}
                 </div>
                 <div style={{ flex: 1, display: 'flex', flexDirection: 'column-reverse', width: '100%' }}>
                   {volumeProfile.bins.map((bin: any, idx: number) => {

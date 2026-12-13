@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,13 +54,46 @@ class PaperTradingService:
         target_2: float | None = None,
         target_3: float | None = None,
         trailing_enabled: bool = True,
+        instrument_type: str = "EQUITY",
+        underlying: str | None = None,
+        expiry_date: date | str | None = None,
+        strike_price: float | None = None,
+        option_type: str | None = None,
+        lot_size: int = 1,
+        lots: int = 1,
+        margin_blocked: float | None = None,
+        basket_id: uuid.UUID | str | None = None,
+        strategy_name: str | None = None,
+        entry_price_override: float | None = None,
     ) -> PaperTrade:
-        """Place a simulated order with strict financial validation."""
-        # 1. Direction and symbol sanitization
+        """Place a simulated equity or F&O order with strict financial validation (`U-169`)."""
+        # 1. Direction, instrument type, and symbol sanitization
         if direction not in ("BUY", "SELL"):
             raise ValueError(f"Invalid direction '{direction}'. Must be BUY or SELL.")
-        if not re.match(r"^[A-Za-z0-9.\-:&_]{1,30}$", symbol):
+        if not re.match(r"^[A-Za-z0-9.\-:&_]{1,64}$", symbol):
             raise ValueError(f"Invalid symbol format '{symbol}'. Potential malicious input.")
+
+        inst_type = str(instrument_type or "EQUITY").upper().strip()
+        if inst_type not in ("EQUITY", "OPT_CE", "OPT_PE", "FUT"):
+            raise ValueError(f"Invalid instrument_type '{inst_type}'.")
+        is_fno = inst_type != "EQUITY"
+
+        parsed_exp: date | None = None
+        if isinstance(expiry_date, date):
+            parsed_exp = expiry_date
+        elif isinstance(expiry_date, str) and expiry_date.strip():
+            parsed_exp = date.fromisoformat(expiry_date.strip()[:10])
+
+        eff_lot_size = max(1, int(lot_size or 1))
+        eff_lots = max(1, int(lots or 1))
+        if is_fno and eff_lot_size > 1 and quantity % eff_lot_size != 0:
+            raise ValueError(
+                f"F&O order quantity ({quantity}) for {symbol} must be an exact multiple of lot_size ({eff_lot_size})."
+            )
+        if is_fno and lot_size <= 1 and underlying:
+            from backend.services.expiry_calendar import get_lot_size
+            eff_lot_size = get_lot_size(underlying)
+            eff_lots = max(1, quantity // max(1, eff_lot_size))
 
         # 2. Quantity boundaries (anti-overflow & sanity bounds)
         if quantity <= 0:
@@ -72,28 +106,53 @@ class PaperTradingService:
         if order_type not in ("MARKET", "LIMIT", "SL", "SL_LIMIT"):
             raise ValueError(f"Invalid order type '{order_type}'.")
 
-        # Normalize product_type aliases (CNC -> DELIVERY, MIS -> INTRADAY)
+        # Normalize product_type aliases (CNC -> DELIVERY, MIS -> INTRADAY, NRML -> NRML for F&O)
         norm_product = product_type.upper().strip()
         if norm_product in ("CNC", "DELIVERY"):
             product_type = "DELIVERY"
         elif norm_product in ("MIS", "INTRADAY"):
             product_type = "INTRADAY"
+        elif norm_product == "NRML" and is_fno:
+            product_type = "NRML"
         else:
-            raise ValueError(f"Invalid product type '{product_type}'. Must be INTRADAY (MIS) or DELIVERY (CNC).")
-        
+            raise ValueError(f"Invalid product type '{product_type}'. Must be INTRADAY (MIS), DELIVERY (CNC), or NRML (F&O).")
+
         # Enforce Short Selling logic: short sales in Indian equities must be INTRADAY
-        if direction == "SELL" and product_type == "DELIVERY":
-            # Automatically adapt simulated short selling to INTRADAY
+        if not is_fno and direction == "SELL" and product_type == "DELIVERY":
             product_type = "INTRADAY"
 
-        # For MARKET orders, attempt immediate execution if market is open
-        # For simplicity in simulation, we fetch current quote and execute immediately.
-        # If market closed, we might reject or queue it (currently we reject if no price).
-        quote = await market_data_service.fetch_quote(symbol)
-        if not quote or not quote.get("price"):
-            raise ValueError(f"Cannot fetch price for {symbol}. Market may be closed.")
+        if is_fno and underlying:
+            try:
+                from backend.data.ingestion.nse_scraper import nse_scraper
+                from backend.services.expiry_calendar import normalize_fno_key
+                ban_info = await nse_scraper.fetch_fno_ban_and_mwpl()
+                ban_syms = {normalize_fno_key(x) for x in (ban_info.get("ban_symbols") or [])}
+                if normalize_fno_key(underlying) in ban_syms:
+                    raise ValueError(f"{underlying} is currently under NSE F&O Security Ban (MWPL >= 95%). Fresh orders blocked.")
+            except ValueError:
+                raise
+            except Exception:
+                pass
 
-        raw_price = quote["price"]
+        # Fetch price (option chain lookup for OPT_CE/OPT_PE or primary quote feed)
+        raw_price: float = 0.0
+        if entry_price_override and float(entry_price_override) > 0:
+            raw_price = float(entry_price_override)
+        elif inst_type in ("OPT_CE", "OPT_PE") and underlying and strike_price:
+            quote = await PaperTradingService._fetch_option_contract_quote(
+                underlying=underlying,
+                strike_price=float(strike_price),
+                option_type="CE" if inst_type == "OPT_CE" else "PE",
+                expiry_date=parsed_exp,
+            )
+            if quote and quote.get("price", 0) > 0:
+                raw_price = float(quote["price"])
+        if raw_price <= 0:
+            quote = await market_data_service.fetch_quote(symbol if not (is_fno and underlying) else (underlying or symbol))
+            if quote and quote.get("price"):
+                raw_price = float(quote["price"])
+        if raw_price <= 0:
+            raise ValueError(f"Cannot fetch price for {symbol}. Market may be closed.")
 
         # 3. Notional risk limit (anti-leverage / capital overflow protection)
         notional_value = raw_price * quantity
@@ -135,10 +194,12 @@ class PaperTradingService:
 
         # Order Book Liquidity Matching Engine ("Only sell when someone buys / Only buy when someone sells")
         from backend.services.market_depth_service import market_depth_service, MarketDepthService
-        try:
-            depth = await market_depth_service.get_market_depth(symbol)
-        except Exception:
-            depth = None
+        depth = None
+        if inst_type == "EQUITY":
+            try:
+                depth = await market_depth_service.get_market_depth(symbol)
+            except Exception:
+                depth = None
 
         if order_type == "MARKET":
             if depth:
@@ -199,6 +260,25 @@ class PaperTradingService:
         else:
             eff_target_price = target_price
 
+        eff_commission = float(settings.DEFAULT_COMMISSION)
+        if is_fno:
+            from backend.services.options_engine import OptionsChainGenerator
+            ch = OptionsChainGenerator.calculate_fno_statutory_charges(
+                [{"action": direction, "type": (option_type or "XX"), "strike": float(strike_price or 0.0), "price": float(entry_price or raw_price), "lots": eff_lots, "lot_size": eff_lot_size}],
+                lot_size=eff_lot_size,
+                lots=eff_lots,
+                instrument_type="FUT" if inst_type == "FUT" else "OPT",
+            )
+            eff_commission = float(ch.get("total_inr") or eff_commission)
+            if margin_blocked is None:
+                eff_margin = round(float(entry_price or raw_price) * quantity * (0.20 if inst_type == "FUT" else (1.0 if direction == "BUY" else 3.5)), 2)
+            else:
+                eff_margin = round(float(margin_blocked), 2)
+        else:
+            eff_margin = None
+
+        parsed_basket_uuid = uuid.UUID(str(basket_id)) if basket_id else None
+
         trade = PaperTrade(
             user_id=uuid.UUID(str(user_id)),
             symbol=symbol,
@@ -217,7 +297,17 @@ class PaperTradingService:
             ratchet_stage="INITIAL",
             trailing_enabled=bool(trailing_enabled),
             status=status,
-            commission=Decimal(str(settings.DEFAULT_COMMISSION)),
+            commission=Decimal(str(round(eff_commission, 2))),
+            instrument_type=inst_type,
+            underlying=underlying.upper() if underlying else None,
+            expiry_date=parsed_exp,
+            strike_price=Decimal(str(strike_price)) if strike_price is not None else None,
+            option_type=(option_type.upper()[:4] if option_type else ("CE" if inst_type == "OPT_CE" else ("PE" if inst_type == "OPT_PE" else None))),
+            lot_size=eff_lot_size,
+            lots=eff_lots,
+            margin_blocked=Decimal(str(eff_margin)) if eff_margin is not None else None,
+            basket_id=parsed_basket_uuid,
+            strategy_name=(str(strategy_name)[:80] if strategy_name else None),
         )
 
         if status == "OPEN" and entry_price is not None:
@@ -282,6 +372,122 @@ class PaperTradingService:
         return trade
 
     @staticmethod
+    async def _fetch_option_contract_quote(
+        *,
+        underlying: str,
+        strike_price: float,
+        option_type: str,
+        expiry_date: date | None = None,
+    ) -> dict | None:
+        """Resolve current option premium from live/cached option chain for realistic F&O order fill & MTM (`U-169`)."""
+        try:
+            from backend.services.options_chain_feeder import fetch_option_chain
+            spot_q = await market_data_service.fetch_quote(underlying)
+            spot = float((spot_q or {}).get("price") or 0.0)
+            if spot <= 0:
+                return None
+            exp_iso = expiry_date.isoformat() if expiry_date else None
+            chain_obj = await fetch_option_chain(underlying, spot, expiry_date=exp_iso)
+            for row in (chain_obj or {}).get("chain") or []:
+                if abs(float(row.get("strike") or 0.0) - float(strike_price)) < 0.5:
+                    side = row.get(option_type.upper()) or {}
+                    px = float(side.get("lastPrice") or 0.0)
+                    if px > 0:
+                        return {"price": px, "delta": side.get("delta"), "gamma": side.get("gamma"), "theta": side.get("theta"), "vega": side.get("vega")}
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    async def place_basket_order(
+        db: AsyncSession,
+        *,
+        user_id: str,
+        underlying: str,
+        strategy_name: str,
+        legs: list[dict[str, Any]],
+        lots: int = 1,
+        product_type: str = "NRML",
+        expiry_date: date | str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically execute a multi-leg Options/F&O strategy basket with hedged margin estimation (`U-169`)."""
+        if not legs or len(legs) > 6:
+            raise ValueError("Strategy basket must contain 1 to 6 legs.")
+
+        from backend.services.expiry_calendar import compute_expiry_schedule, get_lot_size, normalize_fno_key
+        from backend.services.options_engine import OptionsChainGenerator
+
+        spot_q = await market_data_service.fetch_quote(underlying)
+        spot = float((spot_q or {}).get("price") or 0.0)
+        if spot <= 0:
+            raise ValueError(f"Cannot resolve spot price for {underlying} basket execution.")
+
+        lot_size = get_lot_size(underlying, spot_price=spot)
+        sched = compute_expiry_schedule(underlying)
+        exp_str = str(expiry_date)[:10] if expiry_date else str(sched["active_expiry"])
+        exp_tag = datetime.fromisoformat(exp_str).strftime("%y%b").upper()
+        norm_key = normalize_fno_key(underlying)
+        basket_uuid = uuid.uuid4()
+
+        margin_info = OptionsChainGenerator.estimate_fno_margin(legs, spot_price=spot, lot_size=lot_size, lots=lots)
+        total_margin = float(margin_info.get("estimated_margin_inr") or 0.0)
+        per_leg_margin = round(total_margin / max(1, len(legs)), 2)
+
+        placed: list[PaperTrade] = []
+        qty = max(1, lot_size * max(1, int(lots or 1)))
+        for lg in legs:
+            act = str(lg.get("action") or "BUY").upper()
+            opt_t = str(lg.get("type") or "CE").upper()
+            strike_v = float(lg.get("strike") or 0.0)
+            leg_px = float(lg.get("price") or 0.0) or None
+            contract_sym = f"{norm_key}{exp_tag}{int(strike_v) if strike_v.is_integer() else strike_v}{opt_t}"
+            tr = await PaperTradingService.place_order(
+                db=db,
+                user_id=user_id,
+                symbol=contract_sym,
+                direction=act,
+                quantity=qty,
+                order_type="MARKET",
+                product_type=product_type,
+                trailing_enabled=False,
+                instrument_type=f"OPT_{opt_t}" if opt_t in ("CE", "PE") else "FUT",
+                underlying=underlying,
+                expiry_date=exp_str,
+                strike_price=strike_v,
+                option_type=opt_t,
+                lot_size=lot_size,
+                lots=lots,
+                margin_blocked=per_leg_margin,
+                basket_id=basket_uuid,
+                strategy_name=strategy_name,
+                entry_price_override=leg_px,
+            )
+            placed.append(tr)
+
+        return {
+            "basket_id": str(basket_uuid),
+            "strategy_name": strategy_name,
+            "underlying": underlying,
+            "expiry_date": exp_str,
+            "lot_size": lot_size,
+            "lots": lots,
+            "margin": margin_info,
+            "trades": [
+                {
+                    "trade_id": str(t.id),
+                    "symbol": t.symbol,
+                    "direction": t.direction,
+                    "quantity": t.quantity,
+                    "strike_price": float(t.strike_price) if t.strike_price is not None else None,
+                    "option_type": t.option_type,
+                    "entry_price": float(t.entry_price) if t.entry_price is not None else None,
+                    "status": t.status,
+                }
+                for t in placed
+            ],
+        }
+
+    @staticmethod
     async def close_trade(
         db: AsyncSession,
         trade_id: str,
@@ -310,10 +516,136 @@ class PaperTradingService:
             )
             return trade
 
+    @staticmethod
+    async def _fetch_option_contract_quote(
+        *,
+        underlying: str,
+        strike_price: float,
+        option_type: str,
+        expiry_date: date | None = None,
+    ) -> dict | None:
+        """Resolve current option premium from live/cached option chain for realistic F&O order fill & MTM (`U-169`)."""
+        try:
+            from backend.services.options_chain_feeder import fetch_option_chain
+            spot_q = await market_data_service.fetch_quote(underlying)
+            spot = float((spot_q or {}).get("price") or 0.0)
+            if spot <= 0:
+                return None
+            exp_iso = expiry_date.isoformat() if expiry_date else None
+            chain_obj = await fetch_option_chain(underlying, spot, expiry_date=exp_iso)
+            for row in (chain_obj or {}).get("chain") or []:
+                if abs(float(row.get("strike") or 0.0) - float(strike_price)) < 0.5:
+                    side = row.get(option_type.upper()) or {}
+                    px = float(side.get("lastPrice") or 0.0)
+                    if px > 0:
+                        return {"price": px, "delta": side.get("delta"), "gamma": side.get("gamma"), "theta": side.get("theta"), "vega": side.get("vega")}
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    async def place_basket_order(
+        db: AsyncSession,
+        *,
+        user_id: str,
+        underlying: str,
+        strategy_name: str,
+        legs: list[dict[str, Any]],
+        lots: int = 1,
+        product_type: str = "NRML",
+        expiry_date: date | str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically execute a multi-leg Options/F&O strategy basket with hedged margin estimation (`U-169`)."""
+        if not legs or len(legs) > 6:
+            raise ValueError("Strategy basket must contain 1 to 6 legs.")
+
+        from backend.services.expiry_calendar import compute_expiry_schedule, get_lot_size, normalize_fno_key
+        from backend.services.options_engine import OptionsChainGenerator
+
+        spot_q = await market_data_service.fetch_quote(underlying)
+        spot = float((spot_q or {}).get("price") or 0.0)
+        if spot <= 0:
+            raise ValueError(f"Cannot resolve spot price for {underlying} basket execution.")
+
+        lot_size = get_lot_size(underlying, spot_price=spot)
+        sched = compute_expiry_schedule(underlying)
+        exp_str = str(expiry_date)[:10] if expiry_date else str(sched["active_expiry"])
+        exp_tag = datetime.fromisoformat(exp_str).strftime("%y%b").upper()
+        norm_key = normalize_fno_key(underlying)
+        basket_uuid = uuid.uuid4()
+
+        margin_info = OptionsChainGenerator.estimate_fno_margin(legs, spot_price=spot, lot_size=lot_size, lots=lots)
+        total_margin = float(margin_info.get("estimated_margin_inr") or 0.0)
+        per_leg_margin = round(total_margin / max(1, len(legs)), 2)
+
+        placed: list[PaperTrade] = []
+        qty = max(1, lot_size * max(1, int(lots or 1)))
+        for lg in legs:
+            act = str(lg.get("action") or "BUY").upper()
+            opt_t = str(lg.get("type") or "CE").upper()
+            strike_v = float(lg.get("strike") or 0.0)
+            leg_px = float(lg.get("price") or 0.0) or None
+            contract_sym = f"{norm_key}{exp_tag}{int(strike_v) if strike_v.is_integer() else strike_v}{opt_t}"
+            tr = await PaperTradingService.place_order(
+                db=db,
+                user_id=user_id,
+                symbol=contract_sym,
+                direction=act,
+                quantity=qty,
+                order_type="MARKET",
+                product_type=product_type,
+                trailing_enabled=False,
+                instrument_type=f"OPT_{opt_t}" if opt_t in ("CE", "PE") else "FUT",
+                underlying=underlying,
+                expiry_date=exp_str,
+                strike_price=strike_v,
+                option_type=opt_t,
+                lot_size=lot_size,
+                lots=lots,
+                margin_blocked=per_leg_margin,
+                basket_id=basket_uuid,
+                strategy_name=strategy_name,
+                entry_price_override=leg_px,
+            )
+            placed.append(tr)
+
+        return {
+            "basket_id": str(basket_uuid),
+            "strategy_name": strategy_name,
+            "underlying": underlying,
+            "expiry_date": exp_str,
+            "lot_size": lot_size,
+            "lots": lots,
+            "margin": margin_info,
+            "trades": [
+                {
+                    "trade_id": str(t.id),
+                    "symbol": t.symbol,
+                    "direction": t.direction,
+                    "quantity": t.quantity,
+                    "strike_price": float(t.strike_price) if t.strike_price is not None else None,
+                    "option_type": t.option_type,
+                    "entry_price": float(t.entry_price) if t.entry_price is not None else None,
+                    "status": t.status,
+                }
+                for t in placed
+            ],
+        }
+
         if trade.status != "OPEN":
             raise ValueError("Trade is already closed or cancelled.")
 
-        quote = await market_data_service.fetch_quote(trade.symbol)
+        inst_type = str(getattr(trade, "instrument_type", "EQUITY") or "EQUITY").upper()
+        quote = None
+        if inst_type in ("OPT_CE", "OPT_PE") and getattr(trade, "underlying", None) and getattr(trade, "strike_price", None):
+            quote = await PaperTradingService._fetch_option_contract_quote(
+                underlying=trade.underlying,
+                strike_price=float(trade.strike_price),
+                option_type=getattr(trade, "option_type", None) or ("CE" if inst_type == "OPT_CE" else "PE"),
+                expiry_date=getattr(trade, "expiry_date", None),
+            )
+        if not quote or not quote.get("price"):
+            quote = await market_data_service.fetch_quote(trade.symbol)
         if not quote or not quote.get("price"):
             raise ValueError(f"Cannot fetch exit price for {trade.symbol}.")
 
@@ -346,6 +678,122 @@ class PaperTradingService:
         return trade
 
     @staticmethod
+    async def _fetch_option_contract_quote(
+        *,
+        underlying: str,
+        strike_price: float,
+        option_type: str,
+        expiry_date: date | None = None,
+    ) -> dict | None:
+        """Resolve current option premium from live/cached option chain for realistic F&O order fill & MTM (`U-169`)."""
+        try:
+            from backend.services.options_chain_feeder import fetch_option_chain
+            spot_q = await market_data_service.fetch_quote(underlying)
+            spot = float((spot_q or {}).get("price") or 0.0)
+            if spot <= 0:
+                return None
+            exp_iso = expiry_date.isoformat() if expiry_date else None
+            chain_obj = await fetch_option_chain(underlying, spot, expiry_date=exp_iso)
+            for row in (chain_obj or {}).get("chain") or []:
+                if abs(float(row.get("strike") or 0.0) - float(strike_price)) < 0.5:
+                    side = row.get(option_type.upper()) or {}
+                    px = float(side.get("lastPrice") or 0.0)
+                    if px > 0:
+                        return {"price": px, "delta": side.get("delta"), "gamma": side.get("gamma"), "theta": side.get("theta"), "vega": side.get("vega")}
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    async def place_basket_order(
+        db: AsyncSession,
+        *,
+        user_id: str,
+        underlying: str,
+        strategy_name: str,
+        legs: list[dict[str, Any]],
+        lots: int = 1,
+        product_type: str = "NRML",
+        expiry_date: date | str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically execute a multi-leg Options/F&O strategy basket with hedged margin estimation (`U-169`)."""
+        if not legs or len(legs) > 6:
+            raise ValueError("Strategy basket must contain 1 to 6 legs.")
+
+        from backend.services.expiry_calendar import compute_expiry_schedule, get_lot_size, normalize_fno_key
+        from backend.services.options_engine import OptionsChainGenerator
+
+        spot_q = await market_data_service.fetch_quote(underlying)
+        spot = float((spot_q or {}).get("price") or 0.0)
+        if spot <= 0:
+            raise ValueError(f"Cannot resolve spot price for {underlying} basket execution.")
+
+        lot_size = get_lot_size(underlying, spot_price=spot)
+        sched = compute_expiry_schedule(underlying)
+        exp_str = str(expiry_date)[:10] if expiry_date else str(sched["active_expiry"])
+        exp_tag = datetime.fromisoformat(exp_str).strftime("%y%b").upper()
+        norm_key = normalize_fno_key(underlying)
+        basket_uuid = uuid.uuid4()
+
+        margin_info = OptionsChainGenerator.estimate_fno_margin(legs, spot_price=spot, lot_size=lot_size, lots=lots)
+        total_margin = float(margin_info.get("estimated_margin_inr") or 0.0)
+        per_leg_margin = round(total_margin / max(1, len(legs)), 2)
+
+        placed: list[PaperTrade] = []
+        qty = max(1, lot_size * max(1, int(lots or 1)))
+        for lg in legs:
+            act = str(lg.get("action") or "BUY").upper()
+            opt_t = str(lg.get("type") or "CE").upper()
+            strike_v = float(lg.get("strike") or 0.0)
+            leg_px = float(lg.get("price") or 0.0) or None
+            contract_sym = f"{norm_key}{exp_tag}{int(strike_v) if strike_v.is_integer() else strike_v}{opt_t}"
+            tr = await PaperTradingService.place_order(
+                db=db,
+                user_id=user_id,
+                symbol=contract_sym,
+                direction=act,
+                quantity=qty,
+                order_type="MARKET",
+                product_type=product_type,
+                trailing_enabled=False,
+                instrument_type=f"OPT_{opt_t}" if opt_t in ("CE", "PE") else "FUT",
+                underlying=underlying,
+                expiry_date=exp_str,
+                strike_price=strike_v,
+                option_type=opt_t,
+                lot_size=lot_size,
+                lots=lots,
+                margin_blocked=per_leg_margin,
+                basket_id=basket_uuid,
+                strategy_name=strategy_name,
+                entry_price_override=leg_px,
+            )
+            placed.append(tr)
+
+        return {
+            "basket_id": str(basket_uuid),
+            "strategy_name": strategy_name,
+            "underlying": underlying,
+            "expiry_date": exp_str,
+            "lot_size": lot_size,
+            "lots": lots,
+            "margin": margin_info,
+            "trades": [
+                {
+                    "trade_id": str(t.id),
+                    "symbol": t.symbol,
+                    "direction": t.direction,
+                    "quantity": t.quantity,
+                    "strike_price": float(t.strike_price) if t.strike_price is not None else None,
+                    "option_type": t.option_type,
+                    "entry_price": float(t.entry_price) if t.entry_price is not None else None,
+                    "status": t.status,
+                }
+                for t in placed
+            ],
+        }
+
+    @staticmethod
     async def _execute_exit(
         trade: PaperTrade,
         exit_price_raw: float,
@@ -364,21 +812,23 @@ class PaperTradingService:
         exit_direction = "SELL" if trade.direction == "BUY" else "BUY"
         exit_price = None
         depth_used = False
+        inst_type = str(getattr(trade, "instrument_type", "EQUITY") or "EQUITY").upper()
 
-        try:
-            depth = await market_depth_service.get_market_depth(trade.symbol)
-            if depth:
-                exec_p, _, exec_status, _ = MarketDepthService.calculate_order_book_execution(
-                    depth=depth,
-                    direction=exit_direction,
-                    quantity=trade.quantity,
-                    order_type="MARKET",
-                )
-                if exec_status == "FILLED" and exec_p > 0:
-                    exit_price = float(exec_p)
-                    depth_used = True
-        except Exception:
-            pass
+        if inst_type == "EQUITY":
+            try:
+                depth = await market_depth_service.get_market_depth(trade.symbol)
+                if depth:
+                    exec_p, _, exec_status, _ = MarketDepthService.calculate_order_book_execution(
+                        depth=depth,
+                        direction=exit_direction,
+                        quantity=trade.quantity,
+                        order_type="MARKET",
+                    )
+                    if exec_status == "FILLED" and exec_p > 0:
+                        exit_price = float(exec_p)
+                        depth_used = True
+            except Exception:
+                pass
 
         if enforce_divergence_guard and depth_used and exit_price is not None and exit_price_raw > 0:
             div_pct = abs(exit_price - exit_price_raw) / exit_price_raw
@@ -432,12 +882,20 @@ class PaperTradingService:
 
         multiplier = 1 if trade.direction == "BUY" else -1
 
-        # Calculate STT (0.1% on sell side for delivery)
+        # Calculate STT / statutory exit taxes
         stt_tax = 0.0
-        if trade.product_type == "DELIVERY":
-            # Delivery Buy: no STT on entry, 0.1% on exit.
-            # (In reality, STT is 0.1% on both sides, but for this simulation we apply 0.1% on exit value)
-            stt_tax = exit_price * trade.quantity * 0.001
+        if inst_type == "EQUITY":
+            if trade.product_type == "DELIVERY":
+                stt_tax = exit_price * trade.quantity * 0.001
+        else:
+            from backend.services.options_engine import OptionsChainGenerator
+            ch_ex = OptionsChainGenerator.calculate_fno_statutory_charges(
+                [{"action": exit_direction, "type": getattr(trade, "option_type", "XX") or "XX", "strike": float(getattr(trade, "strike_price", 0) or 0), "price": float(exit_price), "lots": int(getattr(trade, "lots", 1) or 1), "lot_size": int(getattr(trade, "lot_size", 1) or 1)}],
+                lot_size=int(getattr(trade, "lot_size", 1) or 1),
+                lots=int(getattr(trade, "lots", 1) or 1),
+                instrument_type="FUT" if inst_type == "FUT" else "OPT",
+            )
+            stt_tax = float(ch_ex.get("total_inr") or 0.0)
 
         realized_pnl = multiplier * (exit_price - float(trade.entry_price)) * trade.quantity - float(trade.commission) - stt_tax
 
@@ -789,6 +1247,7 @@ class PaperTradingService:
                     trigger_level = t1_val
                 else:
                     # 2. Apply Progressive Ratchet SL Step-Ups (Two-Step Intraday vs Wide Delivery)
+                    prev_stage_before_ratchet = new_stage
                     new_sl_val, new_stage, sl_changed = PaperTradingService._step_ratchet_sl(
                         direction=trade.direction,
                         product_type=prod_type,
@@ -809,16 +1268,76 @@ class PaperTradingService:
                         trade.stop_loss = Decimal(str(new_sl_val))
                     curr_sl = float(trade.stop_loss) if trade.stop_loss is not None else new_sl_val
 
+                    # Partial 50% booking @ 1.0R (`T1`) + Breakeven SL Shift for Auto-Trader (`U-131`) & 90m Stagnation Time-Stop (`U-123`)
+                    strat_tag = str(getattr(trade, "strategy_name", "") or "").upper()
+                    t1_hit_cond = (t1_val > 0 and ((current_price >= t1_val) if is_buy else (current_price <= t1_val)))
+                    if (
+                        strat_tag == "INTRADAY_50PCT_T1_BE"
+                        and prod_type == "INTRADAY"
+                        and trade.quantity >= 4
+                        and t1_hit_cond
+                        and prev_stage_before_ratchet in ("INITIAL", "RISK_REDUCED")
+                    ):
+                        half_qty = trade.quantity // 2
+                        rem_qty = trade.quantity - half_qty
+                        if half_qty >= 1 and rem_qty >= 1:
+                            mult_sign = 1.0 if is_buy else -1.0
+                            be_sl = round(entry_p * (1.0015 if is_buy else 0.9985), 4)
+                            part_pnl = mult_sign * (current_price - entry_p) * half_qty - 10.0
+                            closed_part = PaperTrade(
+                                user_id=trade.user_id,
+                                symbol=trade.symbol,
+                                direction=trade.direction,
+                                order_type="MARKET",
+                                product_type=trade.product_type,
+                                quantity=half_qty,
+                                entry_price=trade.entry_price,
+                                exit_price=Decimal(str(round(current_price, 4))),
+                                commission=Decimal("10.00"),
+                                stt_tax=Decimal("0.00"),
+                                realized_pnl=Decimal(str(round(part_pnl, 4))),
+                                status="CLOSED",
+                                closed_by="AUTO_SYSTEM",
+                                exit_reason="SYSTEM_AUTO_PARTIAL_T1_50PCT",
+                                ratchet_stage="PARTIAL_50_T1_BOOKED",
+                                strategy_name="INTRADAY_50PCT_BOOKED",
+                                opened_at=trade.opened_at,
+                                closed_at=datetime.now(timezone.utc),
+                            )
+                            db.add(closed_part)
+                            trade.quantity = rem_qty
+                            trade.commission = Decimal("10.00")
+                            trade.stop_loss = Decimal(str(be_sl))
+                            curr_sl = be_sl
+                            new_stage = "BREAKEVEN_LOCKED"
+                            trade.strategy_name = "INTRADAY_RUNNER_ACTIVE"
+                    elif (
+                        strat_tag in ("INTRADAY_50PCT_T1_BE", "INTRADAY_TIME_STOP")
+                        and prod_type == "INTRADAY"
+                        and init_sl_val is not None
+                        and isinstance(trade.opened_at, datetime)
+                    ):
+                        opened_utc = trade.opened_at if trade.opened_at.tzinfo else trade.opened_at.replace(tzinfo=timezone.utc)
+                        held_mins = (datetime.now(timezone.utc) - opened_utc).total_seconds() / 60.0
+                        risk_dist = abs(entry_p - float(init_sl_val))
+                        cur_r = (((current_price - entry_p) if is_buy else (entry_p - current_price)) / risk_dist) if risk_dist > 0 else 0.0
+                        if held_mins >= 90.0 and -0.35 <= cur_r < 0.40:
+                            # Stagnant 90m time-stop: exit flat/scratch to rotate slot cleanly (`U-123`)
+                            new_stage = "TIME_STOP_STAGNANT"
+                            triggered_exit = True
+                            trigger_level = current_price
+
                     # Check stop-loss trigger on current tick
-                    sl_hit = (current_price <= curr_sl) if is_buy else (current_price >= curr_sl)
-                    if sl_hit:
-                        in_profit = (curr_sl >= entry_p) if is_buy else (curr_sl <= entry_p)
-                        if new_stage != "INITIAL" and in_profit:
-                            new_stage = "STOPPED_IN_PROFIT"
-                        else:
-                            new_stage = "STOPLOSS_HIT"
-                        triggered_exit = True
-                        trigger_level = curr_sl
+                    if not triggered_exit:
+                        sl_hit = (current_price <= curr_sl) if is_buy else (current_price >= curr_sl)
+                        if sl_hit:
+                            in_profit = (curr_sl >= entry_p) if is_buy else (curr_sl <= entry_p)
+                            if new_stage != "INITIAL" and in_profit:
+                                new_stage = "STOPPED_IN_PROFIT"
+                            else:
+                                new_stage = "STOPLOSS_HIT"
+                            triggered_exit = True
+                            trigger_level = curr_sl
 
                 trade.ratchet_stage = new_stage
             else:
@@ -851,6 +1370,7 @@ class PaperTradingService:
                         "TARGET_1_ACHIEVED": "SYSTEM_AUTO_TARGET_1",
                         "STOPPED_IN_PROFIT": "SYSTEM_AUTO_STOP_IN_PROFIT",
                         "STOPLOSS_HIT": "SYSTEM_AUTO_STOPLOSS",
+                        "TIME_STOP_STAGNANT": "SYSTEM_AUTO_TIME_STOP",
                     }
                     reason_code = stage_reason_map.get(new_stage, "SYSTEM_AUTO_TARGET")
                 else:
@@ -932,6 +1452,8 @@ class PaperTradingService:
         "SYSTEM_AUTO_TARGET_3": "System Auto-Sell (Target 3 Achieved)",
         "SYSTEM_AUTO_STOP_IN_PROFIT": "System Auto-Sell (Trailing Profit Lock Hit)",
         "SYSTEM_AUTO_STOPLOSS": "System Auto-Sell (Stop-Loss Triggered)",
+        "SYSTEM_AUTO_TIME_STOP": "System Auto-Sell (90m Intraday Time-Stop)",
+        "SYSTEM_AUTO_PARTIAL_T1_50PCT": "Partial 50% Profit Booked @ 1.0R (SL @ Breakeven)",
         "SYSTEM_AUTO_EOD_INTRADAY": "System Auto-Sell (15:20 IST Intraday Square-Off)",
         "USER_MANUAL_EXIT": "User Manual Exit",
         "USER_CANCELLED": "User Cancelled Order",

@@ -50,13 +50,19 @@ def _assemble_normalized_chain(
     dte: int,
     chain_source: str,
     is_simulated: bool,
+    available_expiries: Optional[List[str]] = None,
+    spot_chg_pct: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     if spot_price <= 0 or not raw_rows:
         return None
 
     lot_size = get_lot_size(symbol, spot_price=spot_price)
     r = 0.07
-    T = max(1.0 / 365.0, float(max(1, dte)) / 365.0)
+    T = (
+        OptionsChainGenerator.compute_expiry_time_years(expiry_iso)
+        if int(dte) <= 0
+        else max(1.0 / (365.0 * 24.0), float(dte) / 365.0)
+    )
     chain: List[Dict[str, Any]] = []
     tot_ce_oi = 0
     tot_pe_oi = 0
@@ -67,20 +73,39 @@ def _assemble_normalized_chain(
         pair = raw_rows[strike]
         ce_raw = pair.get("CE") or {}
         pe_raw = pair.get("PE") or {}
+        ce_ltp_raw = float(ce_raw.get("ltp") or 0.0)
+        pe_ltp_raw = float(pe_raw.get("ltp") or 0.0)
         ce_iv = float(ce_raw.get("iv") or 0.0)
         pe_iv = float(pe_raw.get("iv") or 0.0)
+
+        # Solve real market-implied IV via Newton-Raphson / Brent when live LTP exists without exchange IV (`U-144`)
+        if ce_iv <= 0.5 and ce_ltp_raw > 0.1:
+            solved_ce = BlackScholesEngine.implied_volatility(ce_ltp_raw, spot_price, strike, T, r, is_call=True)
+            if solved_ce is not None:
+                ce_iv = solved_ce * 100.0
+        if pe_iv <= 0.5 and pe_ltp_raw > 0.1:
+            solved_pe = BlackScholesEngine.implied_volatility(pe_ltp_raw, spot_price, strike, T, r, is_call=False)
+            if solved_pe is not None:
+                pe_iv = solved_pe * 100.0
+
         sig_ce = max(0.08, (ce_iv / 100.0) if ce_iv > 1.0 else (effective_iv / 100.0))
         sig_pe = max(0.08, (pe_iv / 100.0) if pe_iv > 1.0 else (effective_iv / 100.0))
 
         bs_ce = BlackScholesEngine.calculate_greeks(spot_price, strike, T, r, sig_ce, is_call=True)
         bs_pe = BlackScholesEngine.calculate_greeks(spot_price, strike, T, r, sig_pe, is_call=False)
 
-        ce_ltp = float(ce_raw.get("ltp") or 0.0) or bs_ce["premium"]
-        pe_ltp = float(pe_raw.get("ltp") or 0.0) or bs_pe["premium"]
+        ce_ltp = ce_ltp_raw or bs_ce["premium"]
+        pe_ltp = pe_ltp_raw or bs_pe["premium"]
         ce_oi = int(ce_raw.get("oi") or 0)
         pe_oi = int(pe_raw.get("oi") or 0)
         ce_chg = int(ce_raw.get("oi_change") or 0)
         pe_chg = int(pe_raw.get("oi_change") or 0)
+        ce_vol = int(ce_raw.get("volume") or 0)
+        pe_vol = int(pe_raw.get("volume") or 0)
+        ce_bid = float(ce_raw.get("bid") or 0.0) or round(max(0.05, ce_ltp * 0.992), 2)
+        ce_ask = float(ce_raw.get("ask") or 0.0) or round(max(ce_bid + 0.05, ce_ltp * 1.008), 2)
+        pe_bid = float(pe_raw.get("bid") or 0.0) or round(max(0.05, pe_ltp * 0.992), 2)
+        pe_ask = float(pe_raw.get("ask") or 0.0) or round(max(pe_bid + 0.05, pe_ltp * 1.008), 2)
 
         tot_ce_oi += max(0, ce_oi)
         tot_pe_oi += max(0, pe_oi)
@@ -91,6 +116,9 @@ def _assemble_normalized_chain(
             "strike": strike,
             "CE": {
                 "lastPrice": round(ce_ltp, 2),
+                "bid": round(ce_bid, 2),
+                "ask": round(ce_ask, 2),
+                "volume": ce_vol,
                 "openInterest": ce_oi,
                 "oiChange": ce_chg,
                 "impliedVolatility": round(sig_ce * 100.0, 2),
@@ -98,9 +126,16 @@ def _assemble_normalized_chain(
                 "gamma": bs_ce["gamma"],
                 "theta": bs_ce["theta"],
                 "vega": bs_ce["vega"],
+                "rho": bs_ce["rho"],
+                "vanna": bs_ce["vanna"],
+                "charm": bs_ce["charm"],
+                "vomma": bs_ce["vomma"],
             },
             "PE": {
                 "lastPrice": round(pe_ltp, 2),
+                "bid": round(pe_bid, 2),
+                "ask": round(pe_ask, 2),
+                "volume": pe_vol,
                 "openInterest": pe_oi,
                 "oiChange": pe_chg,
                 "impliedVolatility": round(sig_pe * 100.0, 2),
@@ -108,6 +143,10 @@ def _assemble_normalized_chain(
                 "gamma": bs_pe["gamma"],
                 "theta": bs_pe["theta"],
                 "vega": bs_pe["vega"],
+                "rho": bs_pe["rho"],
+                "vanna": bs_pe["vanna"],
+                "charm": bs_pe["charm"],
+                "vomma": bs_pe["vomma"],
             },
         })
 
@@ -130,10 +169,21 @@ def _assemble_normalized_chain(
             min_pain = pain
             max_pain = k
 
-    return {
+    sched = compute_expiry_schedule(symbol)
+    exps = available_expiries or [
+        x for x in (
+            expiry_iso,
+            sched.get("active_expiry"),
+            sched.get("next_weekly_expiry"),
+            sched.get("next_monthly_expiry"),
+            sched.get("following_monthly_expiry"),
+        ) if x
+    ]
+    base_res = {
         "symbol": symbol,
         "spot_price": round(spot_price, 2),
         "expiry_date": expiry_iso,
+        "available_expiries": list(dict.fromkeys(exps)),
         "days_to_expiry": max(1, int(dte)),
         "pcr": pcr,
         "max_pain": max_pain,
@@ -144,9 +194,15 @@ def _assemble_normalized_chain(
         "chain_source": chain_source,
         "chain": chain,
     }
+    return OptionsChainGenerator.enrich_and_analyze_chain(base_res, spot_chg_pct=spot_chg_pct)
 
 
-async def _fetch_fyers_option_chain(symbol: str, spot_price: float, effective_iv: float) -> Optional[Dict[str, Any]]:
+async def _fetch_fyers_option_chain(
+    symbol: str,
+    spot_price: float,
+    effective_iv: float,
+    expiry_date: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     from backend.services.market_data import MarketDataService, market_data_service
     from backend.services.fyers_rate_governor import PRIORITY_INTERACTIVE, fyers_rate_governor
 
@@ -164,7 +220,7 @@ async def _fetch_fyers_option_chain(symbol: str, spot_price: float, effective_iv
 
     fyers_sym = MarketDataService._normalise_symbol(symbol)
     headers = {"Authorization": f"{cid}:{tok}"}
-    params = {"symbol": fyers_sym, "strikecount": 15}
+    params: Dict[str, Any] = {"symbol": fyers_sym, "strikecount": 15}
 
     async def _do_http():
         async with httpx.AsyncClient(timeout=4.0) as client:
@@ -176,7 +232,7 @@ async def _fetch_fyers_option_chain(symbol: str, spot_price: float, effective_iv
     data = await fyers_rate_governor.execute(
         _do_http,
         priority=PRIORITY_INTERACTIVE,
-        coalescing_key=f"oc:{fyers_sym}",
+        coalescing_key=f"oc:{fyers_sym}:{expiry_date or 'near'}",
         timeout=5.0,
     )
     if not isinstance(data, dict) or str(data.get("s", "")).lower() != "ok":
@@ -193,12 +249,38 @@ async def _fetch_fyers_option_chain(symbol: str, spot_price: float, effective_iv
 
     sched = compute_expiry_schedule(symbol)
     expiry_list = oc_payload.get("expiryData") or []
-    exp_iso = sched["active_expiry"]
-    if isinstance(expiry_list, list) and expiry_list and isinstance(expiry_list[0], dict):
-        exp_iso = _parse_any_expiry_str(expiry_list[0].get("date") or expiry_list[0].get("expiry"), exp_iso)
+    avail_isos: List[str] = []
+    matched_ts = None
+    for ed in expiry_list:
+        if isinstance(ed, dict):
+            iso = _parse_any_expiry_str(ed.get("date") or ed.get("expiry"), "")
+            if iso:
+                avail_isos.append(iso)
+                if expiry_date and iso == expiry_date and ed.get("expiry"):
+                    matched_ts = ed.get("expiry")
 
+    # If user picked a later available expiry and Fyers returned a UNIX timestamp for it, refetch that expiry cleanly
+    if expiry_date and matched_ts and (not avail_isos or expiry_date != avail_isos[0]):
+        try:
+            async def _do_http_exp():
+                async with httpx.AsyncClient(timeout=4.0) as client:
+                    r2 = await client.get(_FYERS_OC_URL, params={**params, "timestamp": matched_ts}, headers=headers)
+                    return r2.json() if r2.status_code == 200 else {}
+            d2 = await fyers_rate_governor.execute(
+                _do_http_exp,
+                priority=PRIORITY_INTERACTIVE,
+                coalescing_key=f"oc:{fyers_sym}:{matched_ts}",
+                timeout=5.0,
+            )
+            if isinstance(d2, dict) and str(d2.get("s", "")).lower() == "ok" and (d2.get("data") or {}).get("optionsChain"):
+                oc_payload = d2.get("data") or oc_payload
+                raw_list = oc_payload.get("optionsChain") or raw_list
+        except Exception:
+            pass
+
+    exp_iso = expiry_date or (avail_isos[0] if avail_isos else sched["active_expiry"])
     try:
-        dte = max(1, (date.fromisoformat(exp_iso) - date.today()).days)
+        dte = max(0, (date.fromisoformat(exp_iso) - date.today()).days)
     except Exception:
         dte = int(sched["dte_active"])
 
@@ -217,6 +299,9 @@ async def _fetch_fyers_option_chain(symbol: str, spot_price: float, effective_iv
             continue
         by_strike.setdefault(strike, {})[opt_type] = {
             "ltp": float(item.get("ltp") or 0.0),
+            "bid": float(item.get("bid") or item.get("bidPrice") or 0.0),
+            "ask": float(item.get("ask") or item.get("askPrice") or 0.0),
+            "volume": int(item.get("volume") or item.get("v") or 0),
             "oi": int(item.get("oi") or 0),
             "oi_change": int(item.get("oich") or item.get("oi_change") or 0),
             "iv": float(item.get("iv") or 0.0),
@@ -231,10 +316,16 @@ async def _fetch_fyers_option_chain(symbol: str, spot_price: float, effective_iv
         dte=dte,
         chain_source="Fyers Live Option Chain",
         is_simulated=False,
+        available_expiries=avail_isos or None,
     )
 
 
-async def _fetch_nse_option_chain(symbol: str, spot_price: float, effective_iv: float) -> Optional[Dict[str, Any]]:
+async def _fetch_nse_option_chain(
+    symbol: str,
+    spot_price: float,
+    effective_iv: float,
+    expiry_date: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     import os
     if os.getenv("PYTEST_CURRENT_TEST"):
         return None
@@ -262,11 +353,18 @@ async def _fetch_nse_option_chain(symbol: str, spot_price: float, effective_iv: 
     if not rows:
         return None
 
-    nearest_exp = str(expiries[0]) if expiries else None
     sched = compute_expiry_schedule(symbol)
+    avail_nse = [(_parse_any_expiry_str(str(e), ""), str(e)) for e in expiries if _parse_any_expiry_str(str(e), "")]
+    avail_isos = [a[0] for a in avail_nse]
+    nearest_exp = str(expiries[0]) if expiries else None
+    if expiry_date:
+        for iso_e, raw_e in avail_nse:
+            if iso_e == expiry_date:
+                nearest_exp = raw_e
+                break
     exp_iso = _parse_any_expiry_str(nearest_exp or "", sched["active_expiry"])
     try:
-        dte = max(1, (date.fromisoformat(exp_iso) - date.today()).days)
+        dte = max(0, (date.fromisoformat(exp_iso) - date.today()).days)
     except Exception:
         dte = int(sched["dte_active"])
 
@@ -286,6 +384,9 @@ async def _fetch_nse_option_chain(symbol: str, spot_price: float, effective_iv: 
             if isinstance(s_obj, dict):
                 pair[side] = {
                     "ltp": float(s_obj.get("lastPrice") or 0.0),
+                    "bid": float(s_obj.get("bidprice") or 0.0),
+                    "ask": float(s_obj.get("askPrice") or 0.0),
+                    "volume": int(s_obj.get("totalTradedVolume") or 0),
                     "oi": int(s_obj.get("openInterest") or 0),
                     "oi_change": int(s_obj.get("changeinOpenInterest") or 0),
                     "iv": float(s_obj.get("impliedVolatility") or 0.0),
@@ -307,6 +408,7 @@ async def _fetch_nse_option_chain(symbol: str, spot_price: float, effective_iv: 
         dte=dte,
         chain_source="NSE Live Option Chain",
         is_simulated=False,
+        available_expiries=avail_isos[:6] or None,
     )
 
 
@@ -314,15 +416,17 @@ async def fetch_option_chain(
     symbol: str,
     spot_price: float,
     effective_iv: float = 15.0,
+    expiry_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Fetch option chain via single-flight coalescing (`U-141`):
+    Fetch option chain via single-flight coalescing (`U-141`, `U-168`):
     Fyers `/data/options-chain-v3` -> NSE Option Chain API -> Honest Black-Scholes Modeled Fallback.
     """
     from backend.data.ingestion.nse_scraper import nse_scraper
 
     norm = normalize_fno_key(symbol)
-    ck = f"market:options_chain:feeder:v1:{norm}"
+    exp_tag = expiry_date or "near"
+    ck = f"market:options_chain:feeder:v1:{norm}:{exp_tag}"
     cached = await cache_get(ck)
     if isinstance(cached, dict) and cached.get("chain") and not cached.get("is_simulated_chain", True):
         return cached
@@ -333,7 +437,7 @@ async def fetch_option_chain(
             return cached_in
 
         try:
-            fyers_res = await _fetch_fyers_option_chain(symbol, spot_price, effective_iv)
+            fyers_res = await _fetch_fyers_option_chain(symbol, spot_price, effective_iv, expiry_date=expiry_date)
             if fyers_res and fyers_res.get("chain"):
                 ttl = 20 if nse_scraper.is_market_open() else 180
                 await cache_set(ck, fyers_res, ttl=ttl)
@@ -342,7 +446,7 @@ async def fetch_option_chain(
             logger.debug(f"[OptionsFeeder] Fyers OC skipped for {symbol}: {exc}")
 
         try:
-            nse_res = await _fetch_nse_option_chain(symbol, spot_price, effective_iv)
+            nse_res = await _fetch_nse_option_chain(symbol, spot_price, effective_iv, expiry_date=expiry_date)
             if nse_res and nse_res.get("chain"):
                 ttl = 25 if nse_scraper.is_market_open() else 180
                 await cache_set(ck, nse_res, ttl=ttl)
@@ -350,6 +454,6 @@ async def fetch_option_chain(
         except Exception as exc:
             logger.debug(f"[OptionsFeeder] NSE OC skipped for {symbol}: {exc}")
 
-        return OptionsChainGenerator.generate_chain(symbol, spot_price, effective_iv)
+        return OptionsChainGenerator.generate_chain(symbol, spot_price, effective_iv, expiry_date=expiry_date)
 
     return await cache_manager.single_flight.execute(f"sf:{ck}", _load)

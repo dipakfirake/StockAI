@@ -179,6 +179,8 @@ class OptionIvHistory(Base):
     call_wall: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     put_wall: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     max_pain: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    skew_25d: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    term_spread: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )

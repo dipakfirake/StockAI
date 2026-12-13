@@ -19,9 +19,10 @@ IST = pytz.timezone("Asia/Kolkata")
 
 
 def _is_market_open() -> bool:
-    """Check if NSE market is currently open (09:15–15:30 IST Mon-Fri)."""
+    """Check if NSE market is currently open (09:15–15:30 IST on trading days excluding holidays)."""
+    from backend.services.expiry_calendar import is_trading_day
     now_ist = datetime.now(IST)
-    if now_ist.weekday() >= 5:  # Sat/Sun
+    if not is_trading_day(now_ist.date()):
         return False
     market_open = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
     market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)

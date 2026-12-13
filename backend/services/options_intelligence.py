@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Dict, List, Optional
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
 
 import lightgbm as lgb
 import numpy as np
@@ -131,8 +132,82 @@ def extract_options_features(candles: List[dict], vix_level: float = 15.0) -> Op
     })
 
 
-def compute_oi_walls_and_ivr(chain_data: Dict[str, Any], hv20: float, current_vix: float) -> Dict[str, Any]:
-    """Extract Call OI Resistance Wall, Put OI Support Wall, Max Pain, PCR, and IV Rank."""
+def check_chain_liquidity(
+    chain_data: Dict[str, Any],
+    spot_price: float,
+    *,
+    is_index: bool,
+    max_spread_pct: float = 3.5,
+) -> Dict[str, Any]:
+    """Filter illiquid option strikes (`Spread > 3.5%` or thin OI) (`U-161`)."""
+    chain = chain_data.get("chain") or []
+    is_sim = bool(chain_data.get("is_simulated_chain", True))
+    min_oi = 50_000 if is_index else 5_000
+    atm_window = max(spot_price * 0.06, 1.0)
+    near_rows = [r for r in chain if abs(float(r.get("strike") or 0.0) - spot_price) <= atm_window]
+    if not near_rows:
+        near_rows = chain
+
+    spreads: List[float] = []
+    illiquid_count = 0
+    for row in near_rows:
+        for side in ("CE", "PE"):
+            leg = row.get(side) or {}
+            ltp = float(leg.get("lastPrice") or 0.0)
+            bid = float(leg.get("bid") or 0.0)
+            ask = float(leg.get("ask") or 0.0)
+            oi = int(leg.get("openInterest") or 0)
+            sp_pct = ((ask - bid) / ask * 100.0) if (ask > 0 and bid > 0 and ask >= bid) else 0.0
+            if sp_pct > 0:
+                spreads.append(sp_pct)
+            if (not is_sim) and ltp > 1.0 and (sp_pct > max_spread_pct or oi < min_oi):
+                illiquid_count += 1
+
+    med_spread = round(float(np.median(spreads)), 2) if spreads else 0.0
+    total_sides = max(1, len(near_rows) * 2)
+    return {
+        "liquidity_ok": True if is_sim else (illiquid_count < total_sides * 0.65 and med_spread <= max_spread_pct),
+        "median_spread_pct": med_spread,
+        "illiquid_near_strikes": illiquid_count,
+        "min_oi_threshold": min_oi,
+        "is_simulated_chain": is_sim,
+    }
+
+
+async def load_iv_pcr_history_context(db: Any, symbol: str) -> Dict[str, Any]:
+    """Load up to 252 days of `OptionIvHistory` for true historical IVR, IVP & PCR Z-Score (`U-148`, `U-151`)."""
+    if db is None:
+        return {}
+    try:
+        from sqlalchemy import select
+        from backend.models.market_foundations import OptionIvHistory
+        from backend.services.expiry_calendar import normalize_fno_key
+
+        norm = normalize_fno_key(symbol)
+        cands = list({symbol.upper(), norm, f"{norm}.NS", f"^{norm}"})
+        rows = (
+            await db.execute(
+                select(OptionIvHistory.atm_iv, OptionIvHistory.pcr_oi, OptionIvHistory.max_pain)
+                .where(OptionIvHistory.symbol.in_(cands))
+                .order_by(OptionIvHistory.trade_date.desc())
+                .limit(252)
+            )
+        ).all()
+        ivs = [float(r[0]) for r in rows if r[0] is not None and float(r[0]) > 0]
+        pcrs = [float(r[1]) for r in rows if r[1] is not None and float(r[1]) > 0]
+        prev_mp = float(rows[0][2]) if rows and rows[0][2] is not None else None
+        return {"ivs": ivs, "pcrs": pcrs, "prev_max_pain": prev_mp}
+    except Exception:
+        return {}
+
+
+def compute_oi_walls_and_ivr(
+    chain_data: Dict[str, Any],
+    hv20: float,
+    current_vix: float,
+    iv_history: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Extract Call/Put OI Walls, Max Pain migration, real 252D IVR/IVP (`U-148`), and PCR Z-Score (`U-151`)."""
     chain = chain_data.get("chain") or []
     spot = float(chain_data.get("spot_price") or 0.0)
     call_wall = spot
@@ -150,17 +225,52 @@ def compute_oi_walls_and_ivr(chain_data: Dict[str, Any], hv20: float, current_vi
             max_pe_oi = pe_oi
             put_wall = strike
 
-    # IVR rank relative to India VIX normalized 10-30 baseline + HV spread
-    iv_rank = float(np.clip(((current_vix - 10.5) / 18.5) * 100.0, 5.0, 99.0))
+    hist = iv_history or {}
+    ivs = [float(x) for x in (hist.get("ivs") or []) if x and float(x) > 0]
+    pcrs = [float(x) for x in (hist.get("pcrs") or []) if x and float(x) > 0]
+
+    surf_iv = float(((chain_data.get("volatility_surface") or {}).get("atm_iv")) or current_vix)
+    if len(ivs) >= 10:
+        lo_iv, hi_iv = min(ivs), max(ivs)
+        iv_rank = float(np.clip(((surf_iv - lo_iv) / max(0.5, hi_iv - lo_iv)) * 100.0, 0.0, 100.0))
+        iv_percentile = round((sum(1 for x in ivs if x <= surf_iv) / len(ivs)) * 100.0, 1)
+        ivr_source = "DB_252D_HISTORY"
+    else:
+        iv_rank = float(np.clip(((surf_iv - 10.5) / 18.5) * 100.0, 5.0, 99.0))
+        iv_percentile = round(iv_rank, 1)
+        ivr_source = "VIX_PROXY"
+
+    pcr_oi = float(chain_data.get("pcr") or 1.0)
+    pcr_zscore = 0.0
+    pcr_signal = "NEUTRAL"
+    if len(pcrs) >= 8:
+        mu_p = float(np.mean(pcrs))
+        sd_p = float(np.std(pcrs))
+        if sd_p > 0.02:
+            pcr_zscore = round((pcr_oi - mu_p) / sd_p, 2)
+            if pcr_zscore >= 2.0:
+                pcr_signal = "EXTREME_FEAR_BULLISH_CONTRARIAN"
+            elif pcr_zscore <= -2.0:
+                pcr_signal = "EXTREME_EUPHORIA_BEARISH_CONTRARIAN"
+
+    max_pain = float(chain_data.get("max_pain") or spot)
+    prev_mp = hist.get("prev_max_pain")
+    mp_shift = round(max_pain - float(prev_mp), 2) if (prev_mp is not None and float(prev_mp) > 0) else 0.0
+
     return {
         "call_resistance_wall": round(call_wall, 2),
         "put_support_wall": round(put_wall, 2),
-        "pcr_oi": float(chain_data.get("pcr") or 1.0),
-        "max_pain": float(chain_data.get("max_pain") or spot),
+        "pcr_oi": pcr_oi,
+        "pcr_zscore": pcr_zscore,
+        "pcr_signal": pcr_signal,
+        "max_pain": max_pain,
+        "max_pain_migration": mp_shift,
         "days_to_expiry": int(chain_data.get("days_to_expiry") or 5),
         "lot_size": int(chain_data.get("lot_size") or 50),
         "iv_rank": round(iv_rank, 1),
-        "iv_hv_spread": round(current_vix - hv20, 2),
+        "iv_percentile": iv_percentile,
+        "ivr_source": ivr_source,
+        "iv_hv_spread": round(surf_iv - hv20, 2),
     }
 
 
@@ -229,6 +339,8 @@ class OptionsIntelligenceService:
         vix_level: float = 15.0,
         chain_data: Optional[Dict[str, Any]] = None,
         fno_ban_active: bool = False,
+        iv_history: Optional[Dict[str, Any]] = None,
+        days_to_earnings: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         if spot_price <= 0 or not candles or len(candles) < 60:
             return None
@@ -251,6 +363,10 @@ class OptionsIntelligenceService:
         if not chain_data or not chain_data.get("chain"):
             return None
 
+        # Ensure chain enrichment (GEX, Vol Surface, Parity, Unusual Flow) is populated
+        if "gex" not in chain_data or "volatility_surface" not in chain_data:
+            chain_data = OptionsChainGenerator.enrich_and_analyze_chain(chain_data)
+
         def _pred(k: str, default_val: float) -> float:
             m = self.models.get(k)
             if m is None:
@@ -265,10 +381,25 @@ class OptionsIntelligenceService:
         prob_pe = _pred("pe", pe_fallback)
         prob_vol_exp = _pred("vol", vol_fallback)
 
-        chain_stats = compute_oi_walls_and_ivr(chain_data, hv20=hv20, current_vix=effective_iv)
+        chain_stats = compute_oi_walls_and_ivr(chain_data, hv20=hv20, current_vix=effective_iv, iv_history=iv_history)
+        liquidity_info = check_chain_liquidity(chain_data, spot_price, is_index=is_index)
         dte = chain_stats["days_to_expiry"]
         lot_size = chain_stats["lot_size"]
         sigma = max(0.10, effective_iv / 100.0)
+        vol_surface = chain_data.get("volatility_surface") or {}
+        gex_info = chain_data.get("gex") or {}
+
+        # Volatility-Edge Exploiter (`U-152`): compare ATM Straddle Implied Move % vs ML Forecast Move %
+        implied_move_pct = float(vol_surface.get("implied_move_pct") or round(sigma * math.sqrt(max(1, dte) / 365.0) * 80.0, 2))
+        forecast_daily_sig = max(8.0, hv20) / 100.0
+        forecast_move_pct = round(forecast_daily_sig * math.sqrt(max(1, dte) / 252.0) * 80.0 * (1.0 + 0.35 * (prob_vol_exp - 0.5)), 2)
+        vol_edge_ratio = round(implied_move_pct / max(0.15, forecast_move_pct), 2)
+        ivr_val = float(chain_stats["iv_rank"])
+        vol_edge_regime = (
+            "OVERPRICED_SELL_PREMIUM"
+            if (ivr_val >= 65.0 and vol_edge_ratio >= 1.25)
+            else ("UNDERPRICED_BUY_VOL" if (ivr_val <= 35.0 and prob_vol_exp >= 0.62) else "FAIR_VOL")
+        )
 
         # Combine calibrated CE/PE edge with trend momentum + Volatility Regime (`lgb_options_vol`)
         trend_tilt = float(np.clip(latest["ema9_dist"] * 1.4 + latest["ret_5d"] * 0.4, -0.08, 0.08))
@@ -289,7 +420,6 @@ class OptionsIntelligenceService:
             sub_category = "PUT_PE"
             action = "SELL"
         elif prob_vol_exp >= 0.56 and abs(raw_edge_ce) >= 0.018:
-            # Volatility expansion model favors directional Debit Spreads over short-premium Iron Condors
             if raw_edge_ce > 0:
                 option_bias = "CALL_CE"
                 sub_category = "CALL_CE"
@@ -300,10 +430,22 @@ class OptionsIntelligenceService:
                 action = "SELL"
 
         score = round(max(prob_ce, prob_pe, 0.50) * 100.0, 1)
-        strategy_vix = max(effective_iv, 19.0) if (prob_vol_exp < 0.46 and option_bias in ("CALL_CE", "PUT_PE")) else min(effective_iv, 16.5) if (prob_vol_exp >= 0.54 and option_bias in ("CALL_CE", "PUT_PE")) else effective_iv
-        strategy = OptionsChainGenerator.recommend_strategy(chain_data, action, score, strategy_vix) or {}
+        strategy_vix = (
+            max(effective_iv, 19.0)
+            if (prob_vol_exp < 0.46 and option_bias in ("CALL_CE", "PUT_PE"))
+            else (min(effective_iv, 16.5) if (prob_vol_exp >= 0.54 and option_bias in ("CALL_CE", "PUT_PE")) else effective_iv)
+        )
+        term_backw = str(vol_surface.get("term_regime") or "") == "BACKWARDATION_STRESS"
+        strategy = OptionsChainGenerator.recommend_strategy(
+            chain_data,
+            action,
+            score,
+            strategy_vix,
+            ivr=ivr_val,
+            prob_vol_exp=prob_vol_exp,
+            term_backwardation=term_backw,
+        ) or {}
 
-        # Compute statutory charges + daily Theta drag + Black-Scholes PoP
         chain_rows = sorted(chain_data["chain"], key=lambda r: r["strike"])
         atm_row = min(chain_rows, key=lambda r: abs(r["strike"] - spot_price))
         leg_key = "PE" if option_bias == "PUT_PE" else "CE"
@@ -311,8 +453,12 @@ class OptionsIntelligenceService:
         daily_theta_per_unit = float(atm_greeks.get("theta") or -2.5)
         daily_theta_lot_inr = round(daily_theta_per_unit * lot_size, 2)
 
-        # Statutory estimate: ~Rs 80 per two-leg spread (brokerage Rs 40 + SEBI/STT/GST)
-        statutory_cost_inr = 80.0
+        # Itemized statutory charges (`U-157`) instead of hardcoded ₹80
+        charges_detail = strategy.get("statutory_breakdown") or OptionsChainGenerator.calculate_fno_statutory_charges(
+            strategy.get("legs") or [], lot_size=lot_size
+        )
+        statutory_cost_inr = float(charges_detail.get("total_inr") or 80.0)
+
         raw_be = strategy.get("breakeven")
         if isinstance(raw_be, (int, float)) and raw_be > 0:
             be_val = float(raw_be)
@@ -332,36 +478,61 @@ class OptionsIntelligenceService:
             if dte <= 2 and prob_vol_exp < 0.45:
                 pop_pct = round(max(10.0, pop_pct - 10.0), 1)
         else:
-            # Neutral Iron Condor PoP computed strictly from ACTUAL short strikes & net credit
             legs = strategy.get("legs") or []
             short_ce_leg = next((lg for lg in legs if lg.get("action") == "SELL" and lg.get("type") == "CE"), None)
             short_pe_leg = next((lg for lg in legs if lg.get("action") == "SELL" and lg.get("type") == "PE"), None)
-            net_credit_unit = float(strategy.get("max_profit_per_lot") or 0.0) / max(1, lot_size)
-            be_low = float(short_pe_leg["strike"]) - net_credit_unit if short_pe_leg else spot_price * 0.985
-            be_high = float(short_ce_leg["strike"]) + net_credit_unit if short_ce_leg else spot_price * 1.015
+            if short_ce_leg or short_pe_leg:
+                net_credit_unit = float(strategy.get("max_profit_per_lot") or 0.0) / max(1, lot_size)
+                be_low = float(short_pe_leg["strike"]) - net_credit_unit if short_pe_leg else spot_price * 0.985
+                be_high = float(short_ce_leg["strike"]) + net_credit_unit if short_ce_leg else spot_price * 1.015
+                p_above_lo = compute_breakeven_pop_pct(spot=spot_price, breakeven=be_low, sigma=sigma, days_to_expiry=dte, direction="BULLISH")
+                p_below_hi = compute_breakeven_pop_pct(spot=spot_price, breakeven=be_high, sigma=sigma, days_to_expiry=dte, direction="BEARISH")
+                pop_pct = round(max(15.0, p_above_lo + p_below_hi - 100.0), 1)
+            else:
+                # Long Straddle / Volatility breakout PoP based on tail exceedances
+                debit_unit = float(strategy.get("max_loss_per_lot") or 0.0) / max(1, lot_size)
+                p_up = compute_breakeven_pop_pct(spot=spot_price, breakeven=spot_price + debit_unit, sigma=sigma, days_to_expiry=dte, direction="BULLISH")
+                p_dn = compute_breakeven_pop_pct(spot=spot_price, breakeven=max(1.0, spot_price - debit_unit), sigma=sigma, days_to_expiry=dte, direction="BEARISH")
+                pop_pct = round(min(75.0, p_up + p_dn), 1)
 
-            p_above_lo = compute_breakeven_pop_pct(
-                spot=spot_price, breakeven=be_low, sigma=sigma, days_to_expiry=dte, direction="BULLISH"
-            )
-            p_below_hi = compute_breakeven_pop_pct(
-                spot=spot_price, breakeven=be_high, sigma=sigma, days_to_expiry=dte, direction="BEARISH"
-            )
-            pop_pct = round(max(15.0, p_above_lo + p_below_hi - 100.0), 1)
-
+        # P(Touch 50% Profit) & Expected Value / CVaR (`U-166`)
+        p_win_dec = pop_pct / 100.0
+        pop_touch_pct = round(min(94.0, pop_pct * 1.28), 1)
         max_profit_net = round(max(0.0, float(strategy.get("max_profit_per_lot") or 0.0) - statutory_cost_inr), 2)
         max_loss_net = round(float(strategy.get("max_loss_per_lot") or 0.0) + statutory_cost_inr, 2)
+        expected_value_inr = round((p_win_dec * max_profit_net) - ((1.0 - p_win_dec) * max_loss_net), 2)
+        cvar_5pct_inr = round(-max_loss_net * 0.92, 2)
         poor_rr = max_profit_net <= 0.0 or (max_loss_net > 0 and (max_profit_net / max_loss_net) < 0.15)
 
-        # Theta-Crush Shield & Low-R:R Guard: reject expiry-week decay traps & ₹1 profit spreads cleanly
+        # 0-DTE Hero-Zero & Pin-Risk Guard (`U-155`)
+        gamma_flip = float(gex_info.get("gamma_flip_level") or spot_price)
+        max_pain_val = float(chain_stats["max_pain"] or spot_price)
+        pin_dist_pct = abs(spot_price - max_pain_val) / max(spot_price, 1.0) * 100.0
+        flip_dist_pct = abs(spot_price - gamma_flip) / max(spot_price, 1.0) * 100.0
+        hero_zero_trap = bool(dte <= 1 and ("Debit" in str(strategy.get("name", "")) or "Straddle" in str(strategy.get("name", ""))) and (pin_dist_pct <= 0.6 or flip_dist_pct <= 0.8))
+
         theta_shield_triggered = (
-            option_bias in ("CALL_CE", "PUT_PE")
-            and pop_pct < 38.0
-            and dte <= 3
-            and "Debit" in str(strategy.get("name", ""))
+            (
+                option_bias in ("CALL_CE", "PUT_PE")
+                and pop_pct < 38.0
+                and dte <= 3
+                and "Debit" in str(strategy.get("name", ""))
+            )
+            or (hero_zero_trap and expected_value_inr < 0)
+        )
+        earnings_iv_crush_veto = bool(
+            days_to_earnings is not None
+            and 0 <= int(days_to_earnings) <= 3
+            and ivr_val >= 65.0
+            and ("Debit" in str(strategy.get("name", "")) or "Straddle" in str(strategy.get("name", "")))
         )
         verdict = option_bias
         if fno_ban_active:
             verdict = "NO_TRADE_FNO_BAN"
+        elif earnings_iv_crush_veto:
+            verdict = "NO_TRADE_EARNINGS_IV_CRUSH"
+        elif not liquidity_info["liquidity_ok"]:
+            verdict = "NO_TRADE_ILLIQUID_CHAIN"
         elif theta_shield_triggered:
             verdict = "NO_TRADE_THETA_SHIELD"
         elif poor_rr:
@@ -390,6 +561,15 @@ class OptionsIntelligenceService:
             "prob_put_pe": round(prob_pe, 4),
             "prob_vol_expansion": round(prob_vol_exp, 4),
             "pop_net_theta_pct": pop_pct,
+            "pop_touch_50pct": pop_touch_pct,
+            "expected_value_inr": expected_value_inr,
+            "cvar_5pct_inr": cvar_5pct_inr,
+            "vol_edge": {
+                "implied_move_pct": implied_move_pct,
+                "ml_forecast_move_pct": forecast_move_pct,
+                "vol_edge_ratio": vol_edge_ratio,
+                "regime": vol_edge_regime,
+            },
             "models_used": models_loaded or ["options_bs_math_fallback"],
             "spot_price": round(spot_price, 2),
             "vix_level": round(effective_iv, 2),
@@ -402,17 +582,61 @@ class OptionsIntelligenceService:
                 "theta_per_unit": daily_theta_per_unit,
                 "theta_per_lot_inr": daily_theta_lot_inr,
                 "vega": atm_greeks.get("vega"),
+                "rho": atm_greeks.get("rho"),
+                "vanna": atm_greeks.get("vanna"),
+                "charm": atm_greeks.get("charm"),
+                "vomma": atm_greeks.get("vomma"),
                 "implied_volatility": atm_greeks.get("impliedVolatility"),
             },
             "chain_intelligence": chain_stats,
+            "gex_summary": {
+                "net_gex_inr": gex_info.get("net_gex_inr"),
+                "gex_regime": gex_info.get("gex_regime"),
+                "gamma_flip_level": gamma_flip,
+            },
+            "volatility_surface": vol_surface,
+            "liquidity_check": liquidity_info,
+            "hero_zero_trap_warning": hero_zero_trap,
             "strategy": {
                 **strategy,
                 "net_max_profit_per_lot_inr": max_profit_net,
                 "net_max_loss_per_lot_inr": max_loss_net,
                 "estimated_charges_inr": statutory_cost_inr,
+                "charges_breakdown": charges_detail,
                 "theta_shield_triggered": theta_shield_triggered,
             },
         }
+
+
+def compute_iron_condor_breach_alerts(
+    positions: List[dict],
+    spot_price: float,
+) -> List[Dict[str, Any]]:
+    """Detect active short option / Iron Condor adjustment triggers at 75% strike breach or 2x delta skew (`U-170`)."""
+    alerts: List[Dict[str, Any]] = []
+    if spot_price <= 0 or not positions:
+        return alerts
+    for pos in positions:
+        if str(pos.get("direction") or "").upper() != "SELL":
+            continue
+        strike = float(pos.get("strike_price") or 0.0)
+        entry_spot = float(pos.get("entry_spot") or spot_price)
+        opt_t = str(pos.get("option_type") or "").upper()
+        if strike <= 0 or opt_t not in ("CE", "PE"):
+            continue
+        dist_entry = abs(strike - entry_spot)
+        dist_now = (strike - spot_price) if opt_t == "CE" else (spot_price - strike)
+        breached_pct = (1.0 - max(0.0, dist_now) / max(1.0, dist_entry)) * 100.0 if dist_entry > 0 else (100.0 if dist_now <= 0 else 0.0)
+        if dist_now <= 0 or breached_pct >= 75.0:
+            alerts.append({
+                "symbol": pos.get("symbol"),
+                "strike": strike,
+                "option_type": opt_t,
+                "breach_pct": round(breached_pct, 1),
+                "severity": "HIGH",
+                "action": f"Short {strike} {opt_t} reached {breached_pct:.0f}% breach threshold — roll untested wing or close spread.",
+            })
+    return alerts
 
 
 options_intelligence = OptionsIntelligenceService()

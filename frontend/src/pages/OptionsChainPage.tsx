@@ -1,34 +1,54 @@
 import { useEffect, useState } from 'react'
-import { useLocation, useParams } from 'react-router-dom'
-import { marketApi } from '../services/api'
-import { Activity, Target, ShieldAlert, Zap, Layers, TrendingUp } from 'lucide-react'
+import { useLocation, useParams, useNavigate } from 'react-router-dom'
+import { marketApi, paperTradingApi } from '../services/api'
+import { Activity, Target, ShieldAlert, Zap, Layers, TrendingUp, Briefcase, Plus, Trash2 } from 'lucide-react'
 import StockSearchBox from '../components/StockSearchBox'
 import { deobfuscateTicker, sanitizeBrowserUrl } from '../utils/urlSecurity'
+import { formatINR } from '../utils/formatters'
 
-export default function OptionsChainPage() {
+interface OptionsChainPageProps {
+  initialView?: 'OPTIONS' | 'FUTURES'
+}
+
+export default function OptionsChainPage({ initialView }: OptionsChainPageProps = {}) {
   const location = useLocation()
+  const navigate = useNavigate()
   const { symbol: routeSymbol } = useParams()
   // Symbol is passed via route param or navigate state
   const initialSymbol = routeSymbol || (location.state as any)?.symbol || 'NIFTY.NS'
   const [data, setData] = useState<any>(null)
+  const [gexData, setGexData] = useState<any>(null)
+  const [selectedExpiry, setSelectedExpiry] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [viewGreeks, setViewGreeks] = useState(false)
-  const [activeView, setActiveView] = useState<'OPTIONS' | 'FUTURES'>('OPTIONS')
+  const [activeView, setActiveView] = useState<'OPTIONS' | 'FUTURES'>(initialView || 'OPTIONS')
   const [futuresData, setFuturesData] = useState<any>(null)
   const [futuresLoading, setFuturesLoading] = useState(false)
   const [futuresError, setFuturesError] = useState('')
+  const [basketLegs, setBasketLegs] = useState<Array<{ action: 'BUY' | 'SELL'; type: 'CE' | 'PE'; strike: number; price: number; ratio: number }>>([])
+  const [basketLots, setBasketLots] = useState(1)
+  const [payoffData, setPayoffData] = useState<any>(null)
+  const [payoffLoading, setPayoffLoading] = useState(false)
+  const [basketSubmitting, setBasketSubmitting] = useState(false)
+  const [basketFeedback, setBasketFeedback] = useState('')
 
   // Use a simple local input to change symbol
   const [inputSymbol, setInputSymbol] = useState(initialSymbol)
   const [activeSymbol, setActiveSymbol] = useState(initialSymbol)
 
   useEffect(() => {
-    fetchOptions(activeSymbol)
+    if (initialView && initialView !== activeView) {
+      setActiveView(initialView)
+    }
+  }, [initialView])
+
+  useEffect(() => {
+    fetchOptions(activeSymbol, selectedExpiry || undefined)
     if (activeView === 'FUTURES') {
       fetchFutures(activeSymbol, data?.days_to_expiry || 15)
     }
-  }, [activeSymbol])
+  }, [activeSymbol, selectedExpiry])
 
   useEffect(() => {
     if (activeView === 'FUTURES') {
@@ -55,21 +75,94 @@ export default function OptionsChainPage() {
           setInputSymbol(dec)
         }
       }
-      sanitizeBrowserUrl('/options')
+      sanitizeBrowserUrl(initialView === 'FUTURES' ? '/futures' : '/options')
     }
   }, [])
 
-  async function fetchOptions(sym: string) {
+  async function fetchOptions(sym: string, expiry?: string) {
     setLoading(true)
     setError('')
     try {
-      const res = await marketApi.getOptions(sym)
-      setData(res.data)
+      const [optRes, gexRes] = await Promise.allSettled([
+        marketApi.getOptions(sym, expiry),
+        marketApi.getOptionsGex(sym, expiry),
+      ])
+      if (optRes.status === 'fulfilled') {
+        const d = optRes.value.data
+        setData(d)
+        if (d?.ai_strategy?.legs?.length && basketLegs.length === 0) {
+          setBasketLegs(
+            d.ai_strategy.legs.map((l: any) => ({
+              action: l.action === 'SELL' ? 'SELL' : 'BUY',
+              type: l.type === 'PE' ? 'PE' : 'CE',
+              strike: Number(l.strike || d.spot_price || 0),
+              price: Number(l.price || 1),
+              ratio: Number(l.ratio || 1),
+            })),
+          )
+        }
+      } else {
+        throw optRes.reason
+      }
+      if (gexRes.status === 'fulfilled') {
+        setGexData(gexRes.value.data)
+      } else {
+        setGexData(null)
+      }
     } catch (err: any) {
       setError(err?.response?.data?.detail || `Failed to fetch live options chain for ${sym}.`)
       setData(null)
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function runPayoffPreview(legsToRun = basketLegs) {
+    if (!data || !legsToRun.length) return
+    setPayoffLoading(true)
+    try {
+      const res = await marketApi.computeOptionsPayoff({
+        symbol: data.symbol || activeSymbol,
+        spot_price: Number(data.spot_price || 0),
+        legs: legsToRun,
+        days_to_expiry: Number(data.days_to_expiry || 7),
+        iv_pct: Number(data.effective_iv ?? data.india_vix ?? 16),
+        lot_size: Number(data.lot_size || 25),
+        lots: basketLots,
+      })
+      setPayoffData(res.data)
+    } catch {
+      setPayoffData(null)
+    } finally {
+      setPayoffLoading(false)
+    }
+  }
+
+  async function handlePlaceBasket(strategyName = 'CUSTOM_OPTIONS_BASKET') {
+    if (!data || !basketLegs.length) return
+    setBasketSubmitting(true)
+    setBasketFeedback('')
+    try {
+      const res = await paperTradingApi.placeBasketOrder({
+        underlying: data.symbol || activeSymbol,
+        strategy_name: strategyName,
+        legs: basketLegs.map((l) => ({
+          action: l.action,
+          type: l.type,
+          strike: l.strike,
+          price: l.price,
+          ratio: l.ratio,
+        })),
+        lots: basketLots,
+        product_type: 'NRML',
+        expiry_date: data.expiry_date,
+      })
+      const count = res.data?.trades?.length || basketLegs.length
+      setBasketFeedback(`Executed ${count}-leg paper basket (${res.data?.basket_id || 'OK'}).`)
+    } catch (err: any) {
+      setBasketFeedback(err?.response?.data?.detail || 'Failed to place basket order.')
+    } finally {
+      setBasketSubmitting(false)
     }
   }
 
@@ -91,6 +184,9 @@ export default function OptionsChainPage() {
     e.preventDefault()
     if (inputSymbol.trim()) {
       // Update activeSymbol which triggers the useEffect — NO symbol written to URL
+      setSelectedExpiry('')
+      setBasketLegs([])
+      setPayoffData(null)
       setActiveSymbol(inputSymbol.trim().toUpperCase())
     }
   }
@@ -117,7 +213,7 @@ export default function OptionsChainPage() {
       </div>
 
       {/* Mode Switcher: Options Chain | Futures & Basis */}
-      <div className="mobile-scroll-tabs" style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+      <div className="mobile-scroll-tabs" style={{ display: 'flex', gap: 8, marginBottom: 16, alignItems: 'center', flexWrap: 'wrap' }}>
         <button
           type="button"
           onClick={() => setActiveView('OPTIONS')}
@@ -134,6 +230,24 @@ export default function OptionsChainPage() {
         >
           <TrendingUp size={14} /> Futures Basis &amp; Rollover
         </button>
+        {Array.isArray(data?.available_expiries) && data.available_expiries.length > 0 && (
+          <select
+            className="input"
+            aria-label="Select Option Expiry"
+            value={selectedExpiry || data.expiry_date || ''}
+            onChange={(e) => setSelectedExpiry(e.target.value)}
+            style={{ width: 'auto', minWidth: 140, padding: '6px 10px', fontSize: 12.5 }}
+          >
+            {data.available_expiries.map((exp: string) => (
+              <option key={exp} value={exp}>Exp: {exp}</option>
+            ))}
+          </select>
+        )}
+        {data?.fno_ban_active && (
+          <span className="badge badge-sell" style={{ fontSize: 11 }}>
+            F&amp;O BAN · MWPL {Number(data.mwpl_used_pct || 0).toFixed(0)}%
+          </span>
+        )}
       </div>
 
       {loading ? (
@@ -203,29 +317,36 @@ export default function OptionsChainPage() {
               ) : fm ? (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 175px), 1fr))', gap: 12 }}>
                   <div style={{ padding: 12, borderRadius: 8, background: 'var(--color-bg-secondary)' }}>
-                    <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Futures / Spot</div>
+                    <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Futures / Dividend Fair Value</div>
                     <div className="mono" style={{ fontSize: 16, fontWeight: 700 }}>{Number(fm.futures_price || data.spot_price || 0).toFixed(2)}</div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>Basis {Number(fm.basis_pct || 0).toFixed(2)}%</div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                      Fair {Number(fm.fair_futures_price || fm.futures_price || 0).toFixed(2)} · Basis {Number(fm.basis_pct || 0).toFixed(2)}%
+                    </div>
+                    {fm.arbitrage_flag && fm.arbitrage_flag !== 'FAIR_VALUE' && (
+                      <div style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--color-accent-blue)', marginTop: 2 }}>{fm.arbitrage_flag}</div>
+                    )}
                   </div>
                   <div style={{ padding: 12, borderRadius: 8, background: 'var(--color-bg-secondary)' }}>
                     <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Annual CoC vs 91D T-Bill</div>
                     <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: (fm.cost_of_carry_vs_tbill_pct || 0) >= 0 ? 'var(--color-bullish)' : 'var(--color-bearish)' }}>
                       {Number(fm.cost_of_carry_annual_pct || 0).toFixed(2)}% ({(fm.cost_of_carry_vs_tbill_pct || 0) >= 0 ? '+' : ''}{Number(fm.cost_of_carry_vs_tbill_pct || 0).toFixed(2)}%)
                     </div>
-                    <div style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>{fm.basis_regime || 'FAIR_CARRY'}</div>
-                  </div>
-                  <div style={{ padding: 12, borderRadius: 8, background: 'var(--color-bg-secondary)' }}>
-                    <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>OI Quadrant &amp; Intensity</div>
-                    <div className="mono" style={{ fontSize: 14.5, fontWeight: 700 }}>{fm.oi_quadrant || 'NEUTRAL'}</div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
-                      3D: {fm.oi_3d_pct ?? 0}% · 5D: {fm.oi_5d_pct ?? 0}% · {fm.oi_intensity_ratio ?? 1}x
+                    <div style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                      {fm.basis_regime || 'FAIR_CARRY'} · Cal Yield {Number(fm.annualized_calendar_yield_pct || 0).toFixed(1)}%
                     </div>
                   </div>
                   <div style={{ padding: 12, borderRadius: 8, background: 'var(--color-bg-secondary)' }}>
-                    <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Rollover Regime</div>
+                    <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>OI Quadrant &amp; VWAP-OI</div>
+                    <div className="mono" style={{ fontSize: 14.5, fontWeight: 700 }}>{fm.oi_quadrant || 'NEUTRAL'}</div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                      3D: {fm.oi_3d_pct ?? 0}% · 5D: {fm.oi_5d_pct ?? 0}% · {fm.vwap_oi_signal || 'NEUTRAL'}
+                    </div>
+                  </div>
+                  <div style={{ padding: 12, borderRadius: 8, background: 'var(--color-bg-secondary)' }}>
+                    <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Rollover &amp; 1.5% Risk Lots</div>
                     <div className="mono" style={{ fontSize: 14.5, fontWeight: 700 }}>{fm.rollover_signal || 'NORMAL'}</div>
                     <div className="mono" style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
-                      Lot: {futuresData?.lot_size ?? ra.lot_size ?? data.lot_size ?? '—'} · MWPL: {Number(fm.mwpl_used_pct || 0).toFixed(1)}%
+                      Lot: {futuresData?.lot_size ?? ra.lot_size ?? data.lot_size ?? '—'} · Max Lots: {ra.recommended_max_lots_1_5pct_risk ?? 1} · MWPL: {Number(fm.mwpl_used_pct || 0).toFixed(1)}%
                     </div>
                   </div>
                 </div>
@@ -252,11 +373,18 @@ export default function OptionsChainPage() {
                 </div>
               </div>
               {data.options_intelligence && (
-                <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: 10, padding: 10, marginBottom: 14, borderRadius: 6, background: 'var(--color-bg-secondary)', fontSize: 12 }}>
-                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>PoP Net Theta</div><strong>{data.options_intelligence.pop_net_theta_pct}%</strong></div>
-                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Call OI Wall</div><strong>{data.options_intelligence.chain_intelligence?.call_resistance_wall}</strong></div>
-                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Put OI Wall</div><strong>{data.options_intelligence.chain_intelligence?.put_support_wall}</strong></div>
-                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>IV Rank / Daily Theta</div><strong>{data.options_intelligence.chain_intelligence?.iv_rank}% · ₹{data.options_intelligence.greeks_atm?.theta_per_lot_inr}</strong></div>
+                <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 145px), 1fr))', gap: 10, padding: 10, marginBottom: 14, borderRadius: 6, background: 'var(--color-bg-secondary)', fontSize: 12 }}>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>PoP / Touch 50%</div><strong>{data.options_intelligence.pop_net_theta_pct}% · {data.options_intelligence.pop_touch_50pct ?? '—'}%</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>EV / CVaR 5%</div><strong>{formatINR(data.options_intelligence.expected_value_inr || 0)} · {formatINR(data.options_intelligence.cvar_5pct_inr || 0)}</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Net GEX / Gamma Flip</div><strong>{gexData?.gex?.gex_regime || data.options_intelligence.gex_summary?.gex_regime || 'NEUTRAL'} · {gexData?.gex?.gamma_flip_level || data.options_intelligence.gex_summary?.gamma_flip_level || '—'}</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Vol-Edge / Straddle Move</div><strong>{data.options_intelligence.vol_edge?.signal || 'FAIR'} · {Number(gexData?.volatility_surface?.implied_move_pct ?? data.options_intelligence.volatility_surface?.implied_move_pct ?? 0).toFixed(2)}%</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>Call / Put OI Walls</div><strong>{data.options_intelligence.chain_intelligence?.call_resistance_wall} / {data.options_intelligence.chain_intelligence?.put_support_wall}</strong></div>
+                  <div><div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>25D Skew / Term</div><strong>{Number(gexData?.volatility_surface?.skew_25d ?? 0).toFixed(2)}% · {gexData?.volatility_surface?.term_regime || 'FLAT'}</strong></div>
+                </div>
+              )}
+              {data.options_intelligence?.hero_zero_trap_warning && (
+                <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 6, background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', fontSize: 12, color: 'var(--color-bearish)' }}>
+                  {data.options_intelligence.hero_zero_trap_warning}
                 </div>
               )}
               <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', marginBottom: 14 }}>
@@ -283,6 +411,156 @@ export default function OptionsChainPage() {
                   </div>
                 ))}
               </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ fontSize: 12 }}
+                  onClick={() => {
+                    const nextLegs = data.ai_strategy.legs.map((l: any) => ({
+                      action: l.action === 'SELL' ? 'SELL' : 'BUY',
+                      type: l.type === 'PE' ? 'PE' : 'CE',
+                      strike: Number(l.strike || data.spot_price || 0),
+                      price: Number(l.price || 1),
+                      ratio: Number(l.ratio || 1),
+                    }))
+                    setBasketLegs(nextLegs)
+                    runPayoffPreview(nextLegs)
+                  }}
+                >
+                  Load into Payoff Builder
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ fontSize: 12, gap: 6 }}
+                  disabled={basketSubmitting || Boolean(data.fno_ban_active)}
+                  onClick={() => handlePlaceBasket(data.ai_strategy.name || 'AI_STRATEGY')}
+                >
+                  <Briefcase size={13} />
+                  {basketSubmitting ? 'Executing Basket…' : 'Paper Trade Strategy Basket'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeView === 'OPTIONS' && basketLegs.length > 0 && (
+            <div className="card" style={{ padding: 16 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 15 }}>Multi-Leg Strategy Payoff &amp; Basket Builder</h3>
+                  <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>Simulate Expiry, T+0 &amp; IV-Crush payoff curves before paper execution</div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>Lots:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    className="input"
+                    value={basketLots}
+                    onChange={(e) => setBasketLots(Math.max(1, Number(e.target.value) || 1))}
+                    style={{ width: 68, padding: '5px 8px', fontSize: 12 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ fontSize: 12 }}
+                    onClick={() => setBasketLegs([...basketLegs, { action: 'BUY', type: 'CE', strike: Number(data.spot_price || 0), price: 50, ratio: 1 }])}
+                  >
+                    <Plus size={13} /> Add Leg
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ fontSize: 12 }}
+                    disabled={payoffLoading}
+                    onClick={() => runPayoffPreview()}
+                  >
+                    {payoffLoading ? 'Computing…' : 'Simulate Payoff'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ fontSize: 12 }}
+                    onClick={() => navigate('/paper-trading')}
+                  >
+                    Orders
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+                {basketLegs.map((leg, idx) => (
+                  <div key={idx} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 95px), 1fr))', gap: 8, alignItems: 'center', background: 'var(--color-bg-secondary)', padding: 8, borderRadius: 6 }}>
+                    <select className="input" value={leg.action} onChange={(e) => {
+                      const next = [...basketLegs]; next[idx] = { ...leg, action: e.target.value as 'BUY' | 'SELL' }; setBasketLegs(next)
+                    }} style={{ fontSize: 12, padding: '5px 8px' }}>
+                      <option value="BUY">BUY</option>
+                      <option value="SELL">SELL</option>
+                    </select>
+                    <select className="input" value={leg.type} onChange={(e) => {
+                      const next = [...basketLegs]; next[idx] = { ...leg, type: e.target.value as 'CE' | 'PE' }; setBasketLegs(next)
+                    }} style={{ fontSize: 12, padding: '5px 8px' }}>
+                      <option value="CE">CE</option>
+                      <option value="PE">PE</option>
+                    </select>
+                    <input type="number" className="input" value={leg.strike} onChange={(e) => {
+                      const next = [...basketLegs]; next[idx] = { ...leg, strike: Number(e.target.value) || 0 }; setBasketLegs(next)
+                    }} style={{ fontSize: 12, padding: '5px 8px' }} aria-label={`Leg ${idx + 1} Strike`} />
+                    <input type="number" step="0.05" className="input" value={leg.price} onChange={(e) => {
+                      const next = [...basketLegs]; next[idx] = { ...leg, price: Number(e.target.value) || 0 }; setBasketLegs(next)
+                    }} style={{ fontSize: 12, padding: '5px 8px' }} aria-label={`Leg ${idx + 1} Price`} />
+                    <button type="button" className="btn btn-ghost" onClick={() => setBasketLegs(basketLegs.filter((_, i) => i !== idx))} style={{ color: 'var(--color-bearish)', padding: 6 }}>
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {basketFeedback && (
+                <div style={{ marginBottom: 10, fontSize: 12.5, color: 'var(--color-accent-blue)', fontWeight: 600 }}>
+                  {basketFeedback}
+                </div>
+              )}
+
+              {payoffData?.points?.length > 0 && (() => {
+                const pts = payoffData.points as Array<{ spot: number; expiry_pnl: number; t0_pnl: number; iv_crush_pnl: number }>
+                const allVals = pts.flatMap((p) => [p.expiry_pnl, p.t0_pnl, p.iv_crush_pnl])
+                const minV = Math.min(...allVals, -1)
+                const maxV = Math.max(...allVals, 1)
+                const spanV = Math.max(1, maxV - minV)
+                const w = 600
+                const h = 160
+                const toPath = (key: 'expiry_pnl' | 't0_pnl' | 'iv_crush_pnl') =>
+                  pts.map((p, i) => {
+                    const x = (i / Math.max(1, pts.length - 1)) * w
+                    const y = h - ((p[key] - minV) / spanV) * (h - 20) - 10
+                    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+                  }).join(' ')
+                const zeroY = h - ((0 - minV) / spanV) * (h - 20) - 10
+                return (
+                  <div style={{ background: 'var(--color-bg-secondary)', padding: 12, borderRadius: 8 }}>
+                    <div className="mono" style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, marginBottom: 8 }}>
+                      <span style={{ color: 'var(--color-bullish)' }}>Max Profit: {payoffData.max_profit_inr != null ? formatINR(payoffData.max_profit_inr) : 'Unlimited'}</span>
+                      <span style={{ color: 'var(--color-bearish)' }}>Max Loss: {payoffData.max_loss_inr != null ? formatINR(payoffData.max_loss_inr) : 'Unlimited'}</span>
+                      <span>Breakevens: {(payoffData.breakevens || []).join(', ') || '—'}</span>
+                      <span>Est. Charges: {formatINR(payoffData.charges?.total_charges || 0)}</span>
+                    </div>
+                    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 160, display: 'block' }}>
+                      <line x1="0" y1={zeroY} x2={w} y2={zeroY} stroke="var(--color-border)" strokeDasharray="4 4" />
+                      <path d={toPath('expiry_pnl')} fill="none" stroke="var(--color-bullish)" strokeWidth="2.2" />
+                      <path d={toPath('t0_pnl')} fill="none" stroke="var(--color-accent-blue)" strokeWidth="1.8" strokeDasharray="5 3" />
+                      <path d={toPath('iv_crush_pnl')} fill="none" stroke="var(--color-neutral)" strokeWidth="1.5" strokeDasharray="2 3" />
+                    </svg>
+                    <div style={{ display: 'flex', gap: 16, fontSize: 11, color: 'var(--color-text-muted)', marginTop: 4 }}>
+                      <span style={{ color: 'var(--color-bullish)' }}>Expiry PnL</span>
+                      <span style={{ color: 'var(--color-accent-blue)' }}>T+0 PnL</span>
+                      <span style={{ color: 'var(--color-neutral)' }}>IV Crush (-20% IV)</span>
+                    </div>
+                  </div>
+                )
+              })()}
             </div>
           )}
 

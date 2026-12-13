@@ -174,6 +174,13 @@ class MarketDataService:
         }
         if symbol in index_map:
             return index_map[symbol]
+
+        # Derivatives contract passthrough (never append `-EQ` to FUT/CE/PE tickers)
+        from backend.services.expiry_calendar import is_fno_contract_token
+        if is_fno_contract_token(symbol):
+            clean_fo = symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
+            exchange = "BSE" if (clean_fo.startswith(("SENSEX", "BANKEX")) or symbol.endswith(".BO")) else "NSE"
+            return f"{exchange}:{clean_fo}"
             
         # Standard Equity translation
         # .BO suffix means the stock is BSE-listed; route to BSE exchange
@@ -328,6 +335,10 @@ class MarketDataService:
         clean_norm = clean.replace("_", "").replace(" ", "").replace("-", "")
         if clean_norm in index_map:
             return index_map[clean_norm]
+
+        from backend.services.expiry_calendar import is_fno_contract_token
+        if is_fno_contract_token(clean) or is_fno_contract_token(s):
+            return clean
 
         # Standard Equities
         if s.startswith("BSE:") or s.endswith(".BO"):
@@ -1130,6 +1141,11 @@ class MarketDataService:
                     elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
                         calc_change_pct = (calc_change / prev_close) * 100.0
                     
+                    oi_val = int(quote_data.get("oi", quote_data.get("open_interest", 0)) or 0)
+                    bid_val = float(quote_data.get("bid", quote_data.get("bid_price", 0.0)) or 0.0) or None
+                    ask_val = float(quote_data.get("ask", quote_data.get("ask_price", 0.0)) or 0.0) or None
+                    atp_val = float(quote_data.get("atp", 0.0) or 0.0) or None
+
                     quote = {
                         "symbol": original_symbol,
                         "price": round(last_price, 2),
@@ -1137,6 +1153,10 @@ class MarketDataService:
                         "change": round(calc_change, 2),
                         "change_pct": round(calc_change_pct, 2),
                         "volume": int(quote_data.get("volume", 0)),
+                        "oi": oi_val if oi_val > 0 else None,
+                        "bid_price": bid_val,
+                        "ask_price": ask_val,
+                        "atp": atp_val,
                         "market_cap": 0,
                         "52w_high": 0.0,
                         "52w_low": 0.0,
@@ -1298,6 +1318,9 @@ class MarketDataService:
             elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
                 calc_change_pct = (calc_change / prev_close) * 100.0
 
+            oi_val = int(quote_data.get("oi", quote_data.get("open_interest", 0)) or 0)
+            bid_val = float(quote_data.get("bid", quote_data.get("bid_price", 0.0)) or 0.0) or None
+            ask_val = float(quote_data.get("ask", quote_data.get("ask_price", 0.0)) or 0.0) or None
             orig_symbols = fyers_to_orig.get(fyers_sym, [fyers_sym])
             for orig_sym in orig_symbols:
                 q_obj = {
@@ -1307,6 +1330,9 @@ class MarketDataService:
                     "change": round(calc_change, 2),
                     "change_pct": round(calc_change_pct, 2),
                     "volume": int(quote_data.get("volume", 0)),
+                    "oi": oi_val if oi_val > 0 else None,
+                    "bid_price": bid_val,
+                    "ask_price": ask_val,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "data_status": "realtime",
                     "source": "Fyers API",
@@ -1621,6 +1647,7 @@ class MarketDataService:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         prefetched_quote: Optional[dict] = None,
+        priority: int = 1,
     ) -> list[dict]:
         """
         Fetch OHLCV candles from Fyers API.
@@ -1714,7 +1741,7 @@ class MarketDataService:
                     fyers_symbol not in MarketDataService._invalid_fyers_symbols
                     and MarketDataService._fyers_token_valid
                     and now >= MarketDataService._fyers_cooldown_until
-                    and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=slot_wait, priority=2)
+                    and await MarketDataService.acquire_fyers_rate_budget_slot(max_wait_seconds=slot_wait, priority=priority)
                 ):
                     fyers = await MarketDataService._get_fyers_client()
                     all_candles = []

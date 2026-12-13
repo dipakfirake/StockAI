@@ -158,6 +158,25 @@ def count_trading_days_between(start: date, end: date) -> int:
     return cnt * sign
 
 
+def is_fno_contract_token(symbol: str) -> bool:
+    """
+    Detect derivatives contract tickers cleanly (e.g. `NIFTY26DECFUT`, `NSE:BANKNIFTY26DEC52000CE`,
+    `NIFTY26D1024500PE`, `RELIANCE26DEC1300CE`) without falsely matching equities like `RELIANCE`.
+    """
+    import re
+    s = (symbol or "").strip().upper()
+    if not s:
+        return False
+    core = s.split(":", 1)[-1].replace(".NS", "").replace(".BO", "").strip()
+    if core.endswith("-FUT") or re.search(r"\d{2}(?:[A-Z]{3}|\d{2})FUT$", core):
+        return True
+    if re.search(r"\d{2}(?:[A-Z]{3}|[1-9OND]\d{2})\d+(?:\.\d+)?(?:CE|PE)$", core):
+        return True
+    if re.search(r"\d{4,}(?:\.\d+)?(?:CE|PE)$", core):
+        return True
+    return False
+
+
 def normalize_fno_key(symbol: str) -> str:
     """Normalize index/stock tickers into canonical uppercase F&O underlying lookup key."""
     s = (symbol or "").strip().upper()

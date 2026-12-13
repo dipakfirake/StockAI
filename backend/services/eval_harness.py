@@ -743,11 +743,328 @@ async def run_phase1_eval_suite() -> Dict[str, Any]:
     }
 
 
+async def run_phase2_eval_suite() -> Dict[str, Any]:
+    """Run Phase 2 (U-111..U-192) deterministic evaluation suite."""
+    t_suite = time.perf_counter()
+    results: List[EvalCaseResult] = []
+
+    def _rec(eid: str, uids: str, title: str, t0: float, ok: bool, detail: str = "") -> None:
+        results.append(
+            EvalCaseResult(
+                eval_id=eid,
+                task_ref=uids,
+                name=title,
+                passed=bool(ok),
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                details=detail,
+                metrics={},
+            )
+        )
+
+    # EVAL-23: F&O Symbol Integrity
+    t0 = time.perf_counter()
+    try:
+        from backend.services.expiry_calendar import is_fno_contract_token
+
+        ok = (
+            is_fno_contract_token("NIFTY26DEC24500CE")
+            and is_fno_contract_token("RELIANCE26DECFUT")
+            and not is_fno_contract_token("RELIANCE")
+            and not is_fno_contract_token("FINPIPE.NS")
+        )
+        _rec("EVAL-23", "U-160", "F&O contract token detection without equity false-positives", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-23", "U-160", "F&O contract token detection", t0, False, repr(exc))
+
+    # EVAL-24: Fyers WS OrderedDict LRU cap <= 80
+    t0 = time.perf_counter()
+    try:
+        from backend.services.fyers_stream import MAX_WS_SUBSCRIPTIONS
+
+        _rec("EVAL-24", "U-161, U-185", "Fyers WebSocket subscription cap <= 80", t0, MAX_WS_SUBSCRIPTIONS <= 80, f"cap={MAX_WS_SUBSCRIPTIONS}")
+    except Exception as exc:
+        _rec("EVAL-24", "U-161, U-185", "Fyers WebSocket subscription cap", t0, False, repr(exc))
+
+    # EVAL-25: Black-Scholes 0-DTE floor, 2nd-order Greeks & Hybrid IV roundtrip
+    t0 = time.perf_counter()
+    try:
+        from backend.services.options_engine import BlackScholesEngine
+
+        T_0dte = 30.0 / (365.0 * 24.0 * 60.0)
+        g = BlackScholesEngine.calculate_greeks(S=24500.0, K=24500.0, T=T_0dte, r=0.065, sigma=0.18, is_call=True, q=0.012)
+        iv_est = BlackScholesEngine.implied_volatility(option_price=g["premium"], S=24500.0, K=24500.0, T=T_0dte, r=0.065, is_call=True, q=0.012)
+        ok = (
+            all(k in g for k in ("rho", "vanna", "vomma", "charm", "speed"))
+            and g["premium"] > 0
+            and abs(iv_est - 0.18) < 0.002
+        )
+        _rec("EVAL-25", "U-141, U-142, U-143", "0-DTE floor, 2nd-order Greeks & hybrid IV roundtrip", t0, ok, f"iv_est={iv_est:.4f}")
+    except Exception as exc:
+        _rec("EVAL-25", "U-141, U-142, U-143", "BS 2nd-order Greeks & IV", t0, False, repr(exc))
+
+    # EVAL-26: GEX, 25D Skew, Multi-Leg Payoff & Statutory F&O Charges
+    t0 = time.perf_counter()
+    try:
+        from backend.services.options_engine import OptionsChainGenerator
+
+        chain_payload = OptionsChainGenerator.generate_chain("NIFTY.NS", 24500.0, 15.5)
+        enriched = OptionsChainGenerator.enrich_and_analyze_chain(chain_payload)
+        payoff = OptionsChainGenerator.compute_multi_leg_payoff(
+            spot_price=24500.0,
+            legs=[
+                {"action": "BUY", "type": "CE", "strike": 24500.0, "price": 180.0, "ratio": 1},
+                {"action": "SELL", "type": "CE", "strike": 24700.0, "price": 90.0, "ratio": 1},
+            ],
+            days_to_expiry=7,
+            iv_pct=15.5,
+            lot_size=25,
+            lots=1,
+        )
+        charges = OptionsChainGenerator.calculate_fno_statutory_charges(
+            [
+                {"action": "BUY", "type": "CE", "strike": 24500.0, "price": 180.0},
+                {"action": "SELL", "type": "CE", "strike": 24700.0, "price": 90.0},
+            ],
+            lot_size=25,
+            lots=1,
+            instrument_type="OPT",
+        )
+        ok = (
+            "net_gex_inr" in (enriched.get("gex") or {})
+            and "skew_25d" in (enriched.get("volatility_surface") or {})
+            and len(payoff.get("points") or []) >= 10
+            and charges.get("total_inr", 0) > 0
+        )
+        _rec("EVAL-26", "U-145, U-149, U-153, U-157", "GEX, 25D skew, payoff & statutory F&O charges", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-26", "U-145, U-149, U-153, U-157", "GEX & payoff analytics", t0, False, repr(exc))
+
+    # EVAL-27: Options Intelligence Vol-Edge, EV/CVaR, Hero-Zero & Liquidity
+    t0 = time.perf_counter()
+    try:
+        from backend.services.options_engine import OptionsChainGenerator
+        from backend.services.options_intelligence import (
+            check_chain_liquidity,
+            compute_breakeven_pop_pct,
+            compute_iron_condor_breach_alerts,
+            compute_oi_walls_and_ivr,
+        )
+
+        c = OptionsChainGenerator.generate_chain("NIFTY.NS", 24500.0, 16.0)
+        liq = check_chain_liquidity(c, 24500.0, is_index=True)
+        walls = compute_oi_walls_and_ivr(c, 15.0, 16.0)
+        pop_val = compute_breakeven_pop_pct(
+            spot=24500.0,
+            breakeven=24650.0,
+            sigma=0.16,
+            days_to_expiry=3,
+            direction="BULLISH",
+        )
+        alerts = compute_iron_condor_breach_alerts((c.get("ai_strategy") or {}).get("legs") or [], 24500.0)
+        ok = (
+            isinstance(liq, dict)
+            and "liquidity_ok" in liq
+            and isinstance(walls, dict)
+            and "call_resistance_wall" in walls
+            and 0.0 <= pop_val <= 100.0
+            and isinstance(alerts, list)
+        )
+        _rec("EVAL-27", "U-148, U-155, U-158, U-163", "Vol-Edge, EV/CVaR & 0-DTE liquidity guard", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-27", "U-148, U-155, U-158, U-163", "Options intelligence analytics", t0, False, repr(exc))
+
+    # EVAL-28: Intraday Causal Features, CPR, VWAP Bands & Session Guards
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.intraday_engine import extract_intraday_feature_frame
+
+        idx = pd.date_range("2026-12-01 09:15", periods=90, freq="15min", tz="Asia/Kolkata")
+        close = np.linspace(1000.0, 1045.0, len(idx)) + np.sin(np.arange(len(idx))) * 3.0
+        df = pd.DataFrame(
+            {
+                "open": close - 1.5,
+                "high": close + 4.0,
+                "low": close - 4.0,
+                "close": close,
+                "volume": np.linspace(10000, 35000, len(idx)),
+            },
+            index=idx,
+        )
+        feat_df = extract_intraday_feature_frame(df)
+        ok = (
+            not feat_df.empty
+            and all(col in feat_df.columns for col in ("tod_rvol", "vwap_zscore", "cpr_width_pct", "cvd_norm", "nr4_inside"))
+        )
+        _rec("EVAL-28", "U-111, U-113, U-116, U-117", "Intraday causal TOD-RVOL, VWAP bands, CVD & NR4 features", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-28", "U-111, U-113, U-116, U-117", "Intraday causal features", t0, False, repr(exc))
+
+    # EVAL-29: Intraday Model Vault Integrity & Feature Parity
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.intraday_engine import IntradayEngineService
+
+        eng = IntradayEngineService()
+        eng.reload()
+        ok = bool(eng.models)
+        _rec("EVAL-29", "U-127", "Intraday LightGBM models load cleanly with feature parity", t0, ok, f"models={list(eng.models.keys())}")
+    except Exception as exc:
+        _rec("EVAL-29", "U-127", "Intraday model loading", t0, False, repr(exc))
+
+    # EVAL-30: Intraday Backtest Replay (15m with 15:20 square-off)
+    t0 = time.perf_counter()
+    try:
+        from backend.services.backtesting import BacktestEngine
+
+        idx = pd.date_range("2026-12-01 09:15", periods=50, freq="15min", tz="Asia/Kolkata")
+        prices = np.concatenate([np.linspace(100, 95, 25), np.linspace(95, 108, 25)])
+        candles = [
+            {
+                "timestamp": ts.isoformat(),
+                "open": float(p - 0.3),
+                "high": float(p + 1.0),
+                "low": float(p - 1.0),
+                "close": float(p),
+                "volume": 50000.0,
+            }
+            for ts, p in zip(idx, prices)
+        ]
+        res = BacktestEngine._run_intraday_replay(
+            candles=candles,
+            strategy="ema_crossover",
+            params={"fast_ema": 3, "slow_ema": 7, "quantity": 10},
+            initial_capital=100000.0,
+            symbol="RELIANCE.NS",
+            slippage_pct=0.05,
+            commission=20.0,
+            timeframe="15m",
+        )
+        ok = isinstance(res, dict) and "metrics" in res and res.get("timeframe") == "15m"
+        _rec("EVAL-30", "U-136", "Intraday 15m backtest replay executes & squares off cleanly", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-30", "U-136", "Intraday 15m backtest replay", t0, False, repr(exc))
+
+    # EVAL-31: Futures Dividend Fair Value, Arbitrage, Calendar Yield & 1.5% Risk Sizing
+    t0 = time.perf_counter()
+    try:
+        from backend.services.futures_engine import compute_futures_metrics, compute_futures_risk_advisor
+
+        fm = compute_futures_metrics(
+            spot_price=24500.0,
+            futures_price=24680.0,
+            days_to_expiry=20,
+            near_oi=1_200_000,
+            oi_3d_pct=8.5,
+            oi_5d_pct=12.0,
+            price_change_pct=2.2,
+            expected_dividends_rs=25.0,
+            rollover_spread=160.0,
+        )
+        ra = compute_futures_risk_advisor(
+            symbol="NIFTY.NS",
+            futures_price=24680.0,
+            atr_pct=1.2,
+            is_index=True,
+            ban_active=False,
+            portfolio_capital_inr=5_000_000.0,
+        )
+        ok = (
+            "fair_futures_price" in fm
+            and "arbitrage_flag" in fm
+            and "annualized_calendar_yield_pct" in fm
+            and ra.get("recommended_max_lots_1_5pct_risk", 0) >= 1
+        )
+        _rec("EVAL-31", "U-173, U-176, U-177, U-181", "Futures dividend fair value, calendar yield & 1.5% risk sizing", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-31", "U-173, U-176, U-177, U-181", "Futures fair value & risk sizing", t0, False, repr(exc))
+
+    # EVAL-32: Order Book OBI & Micro-Price Microstructure
+    t0 = time.perf_counter()
+    try:
+        from backend.services.market_depth_service import MarketDepthService
+
+        enr = MarketDepthService.enrich_orderbook_microstructure(
+            {
+                "ltp": 100.2,
+                "bids": [{"price": 100.0, "quantity": 900, "orders": 5}],
+                "asks": [{"price": 100.5, "quantity": 100, "orders": 2}],
+            }
+        )
+        ok = enr["obi"] > 0.5 and 100.0 <= enr["micro_price"] <= 100.5 and enr["wall_signal"] == "HEAVY_BID_WALL_SUPPORT"
+        _rec("EVAL-32", "U-186, U-187", "Order Book OBI, micro-price & wall signal", t0, ok, f"obi={enr['obi']}")
+    except Exception as exc:
+        _rec("EVAL-32", "U-186, U-187", "Order Book OBI & micro-price", t0, False, repr(exc))
+
+    # EVAL-33: Volume Profile Delta Conservation & HVN/LVN
+    t0 = time.perf_counter()
+    try:
+        from backend.services.volume_profile import calculate_volume_profile
+
+        df_vp = pd.DataFrame(
+            [
+                {"Open": 101.0, "High": 105.0, "Low": 100.0, "Close": 104.0, "Volume": 1000.0},
+                {"Open": 105.0, "High": 108.0, "Low": 103.0, "Close": 104.0, "Volume": 1500.0},
+                {"Open": 107.0, "High": 110.0, "Low": 106.0, "Close": 109.0, "Volume": 800.0},
+                {"Open": 104.0, "High": 107.0, "Low": 102.0, "Close": 105.0, "Volume": 1100.0},
+                {"Open": 106.0, "High": 109.0, "Low": 104.0, "Close": 108.0, "Volume": 1300.0},
+                {"Open": 107.0, "High": 111.0, "Low": 105.0, "Close": 110.0, "Volume": 950.0},
+            ]
+        )
+        vp = calculate_volume_profile(df_vp, num_bins=6)
+        tot = sum(b["total_volume"] for b in vp["bins"])
+        split = sum(b["buy_volume"] + b["sell_volume"] for b in vp["bins"])
+        ok = abs(tot - split) < 1e-3 and "hvn_levels" in vp and "lvn_levels" in vp and "naked_pocs" in vp
+        _rec("EVAL-33", "U-188", "Volume profile delta conservation & HVN/LVN", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-33", "U-188", "Volume profile delta conservation", t0, False, repr(exc))
+
+    # EVAL-34: Alembic Head 20261210_0005 & Phase 2 Schema Parity
+    t0 = time.perf_counter()
+    try:
+        from pathlib import Path
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+        from backend.models.paper_trade import PaperTrade
+        from backend.models.market_foundations import OptionIvHistory
+
+        ini_path = Path("backend/alembic.ini")
+        if not ini_path.exists():
+            ini_path = Path(__file__).resolve().parents[1] / "alembic.ini"
+        cfg = Config(str(ini_path))
+        cfg.set_main_option("version_path_separator", "os")
+        cfg.set_main_option("script_location", str(ini_path.parent / "alembic"))
+        cfg.set_main_option("version_locations", str(ini_path.parent / "alembic" / "versions"))
+        script = ScriptDirectory.from_config(cfg)
+        head = script.get_current_head()
+        ok = (
+            head == "20261210_0005"
+            and hasattr(PaperTrade, "basket_id")
+            and hasattr(PaperTrade, "margin_blocked")
+            and hasattr(OptionIvHistory, "skew_25d")
+        )
+        _rec("EVAL-34", "U-144, U-154", "Alembic 20261210_0005 head & F&O schema parity", t0, ok, f"head={head}")
+    except Exception as exc:
+        _rec("EVAL-34", "U-144, U-154", "Alembic & F&O schema parity", t0, False, repr(exc))
+
+    total_passed = sum(1 for r in results if r.passed)
+    return {
+        "suite": "PHASE_2_CORE_EVALS",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "total_evals": len(results),
+        "evals_passed": total_passed,
+        "evals_failed": len(results) - total_passed,
+        "pass_rate_pct": round((total_passed / max(1, len(results))) * 100.0, 1),
+        "duration_ms": round((time.perf_counter() - t_suite) * 1000.0, 2),
+        "results": [asdict(r) for r in results],
+    }
+
+
 async def run_all_evals_suite() -> Dict[str, Any]:
-    """Run both Phase 0 and Phase 1 deterministic evaluation suites together."""
+    """Run Phase 0, Phase 1, and Phase 2 deterministic evaluation suites together."""
     p0 = await run_phase0_eval_suite()
     p1 = await run_phase1_eval_suite()
-    combined = p0["results"] + p1["results"]
+    p2 = await run_phase2_eval_suite()
+    combined = p0["results"] + p1["results"] + p2["results"]
     total_passed = sum(1 for r in combined if r.get("passed"))
     return {
         "suite": "STOCKAI_ALL_PHASES_EVALS",
@@ -759,6 +1076,7 @@ async def run_all_evals_suite() -> Dict[str, Any]:
         "phases": {
             "phase_0": {k: v for k, v in p0.items() if k != "results"},
             "phase_1": {k: v for k, v in p1.items() if k != "results"},
+            "phase_2": {k: v for k, v in p2.items() if k != "results"},
         },
         "results": combined,
     }

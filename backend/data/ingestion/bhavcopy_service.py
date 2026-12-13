@@ -253,7 +253,7 @@ def parse_nse_fo_bhavcopy_full_csv(
                 continue
             bucket = opt_agg.setdefault(underlying, {
                 "ce_oi": 0, "pe_oi": 0, "ce_vol": 0, "pe_vol": 0,
-                "strikes": {},
+                "strikes": {}, "near_exp": None, "near_prices": {},
             })
             if opt_typ == "CE":
                 bucket["ce_oi"] += oi
@@ -266,6 +266,14 @@ def parse_nse_fo_bhavcopy_full_csv(
                 st_row["ce_oi"] += oi
             else:
                 st_row["pe_oi"] += oi
+            if close_p > 0 or settle_p > 0:
+                px_opt = close_p if close_p > 0 else settle_p
+                cur_near = bucket["near_exp"]
+                if cur_near is None or exp_dt < cur_near:
+                    bucket["near_exp"] = exp_dt
+                    bucket["near_prices"] = {strike: {opt_typ: px_opt}}
+                elif exp_dt == cur_near:
+                    bucket["near_prices"].setdefault(strike, {})[opt_typ] = px_opt
 
     futures_bars: List[dict] = []
     for underlying, rows in fut_grouped.items():
@@ -306,9 +314,29 @@ def parse_nse_fo_bhavcopy_full_csv(
                 if best_pain is None or pain < best_pain:
                     best_pain = pain
                     max_pain = float(test_k)
+        # Estimate daily ATM IV (%) from near-expiry ATM Straddle using Brenner-Subrahmanyam identity (`U-148`)
+        atm_iv_pct = None
+        near_bars = sorted(fut_grouped.get(underlying) or [], key=lambda x: x["expiry_date"])
+        ref_spot = float(near_bars[0]["close"]) if near_bars else None
+        near_exp_dt = bucket.get("near_exp")
+        near_px_map = bucket.get("near_prices") or {}
+        if ref_spot and ref_spot > 0 and near_px_map and near_exp_dt is not None:
+            atm_k = min(near_px_map.keys(), key=lambda s: abs(s - ref_spot))
+            atm_pair = near_px_map.get(atm_k) or {}
+            ce_p = float(atm_pair.get("CE") or 0.0)
+            pe_p = float(atm_pair.get("PE") or 0.0)
+            if ce_p > 0 and pe_p > 0:
+                dte_opt = max(1, (near_exp_dt - trade_date).days)
+                T_opt = dte_opt / 365.0
+                straddle = ce_p + pe_p
+                sigma_est = (straddle / max(ref_spot, 1.0)) * math.sqrt(math.pi / (2.0 * T_opt)) * 100.0
+                if 5.0 <= sigma_est <= 120.0:
+                    atm_iv_pct = round(sigma_est, 2)
+
         options_summary.append({
             "symbol": underlying,
             "trade_date": trade_date,
+            "atm_iv": atm_iv_pct,
             "pcr_oi": pcr_oi,
             "pcr_vol": pcr_vol,
             "call_wall": float(call_wall) if call_wall is not None else None,
@@ -328,6 +356,76 @@ def parse_nse_fo_bhavcopy_full_csv(
         "options_summary": options_summary,
         "lot_sizes": lot_sizes,
     }
+
+
+def parse_nse_fno_ban_payload(raw_text: str) -> Dict[str, Dict[str, Any]]:
+    """
+    Parse NSE `fo_secban.csv` text OR NSE MWPL / combine-OI CSV/JSON into canonical symbol map (`U-156`):
+    returns `{ "SAIL.NS": {"in_ban": True, "mwpl_used_pct": 97.5, "mwpl": 125000000}, ... }`.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    if not raw_text:
+        return out
+    stripped = raw_text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            import json as _json
+            obj = _json.loads(stripped)
+            rows = obj if isinstance(obj, list) else (obj.get("data") or [])
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                tckr = str(r.get("symbol") or r.get("SYMBOL") or "").strip().upper()
+                if not tckr:
+                    continue
+                sym = _canonical_fo_underlying(tckr, "FUTSTK")
+                mwpl_v = _safe_int(r.get("mwpl") or r.get("MWPL"), 0)
+                oi_v = _safe_int(r.get("oi") or r.get("openInterest") or r.get("NSE Open Interest"), 0)
+                pct = _safe_float(r.get("mwpl_used_pct") or r.get("limit_used_pct") or r.get("Limit"), 0.0)
+                if pct <= 0 and mwpl_v > 0 and oi_v > 0:
+                    pct = round((oi_v / mwpl_v) * 100.0, 2)
+                in_ban = bool(r.get("in_ban")) or pct >= 95.0
+                out[sym] = {"in_ban": in_ban, "mwpl_used_pct": round(pct, 2), "mwpl": mwpl_v}
+            return out
+        except Exception:
+            pass
+
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return out
+
+    # Detect MWPL CSV header vs simple secban list
+    if any(tok in lines[0].upper() for tok in ("MWPL", "OPEN_INT", "NSE OPEN INTEREST")):
+        reader = csv.DictReader(io.StringIO(stripped))
+        for raw_row in reader:
+            row = {str(k).strip().upper(): str(v).strip() for k, v in raw_row.items() if k is not None}
+            tckr = str(row.get("SYMBOL") or row.get("TCKRSYMB") or row.get("NSE SYMBOL") or "").upper()
+            if not tckr:
+                continue
+            sym = _canonical_fo_underlying(tckr, "FUTSTK")
+            mwpl_v = _safe_int(row.get("MWPL"), 0)
+            oi_v = _safe_int(row.get("NSE OPEN INTEREST") or row.get("OPEN INTEREST") or row.get("OI"), 0)
+            pct = _safe_float(row.get("MWPL %") or row.get("LIMIT FOR NEXT DAY") or row.get("USED_PCT"), 0.0)
+            if pct <= 0 and mwpl_v > 0 and oi_v > 0:
+                pct = (oi_v / mwpl_v) * 100.0
+            in_ban = pct >= 95.0 or ("BAN" in str(row.get("STATUS") or "").upper())
+            out[sym] = {"in_ban": in_ban, "mwpl_used_pct": round(pct, 2), "mwpl": mwpl_v}
+        return out
+
+    for ln in lines:
+        low = ln.lower()
+        if "securities in ban" in low or "trade date" in low:
+            continue
+        # Formats seen in fo_secban.csv: "1,SAIL" or "SAIL" or "Date,SAIL"
+        parts = [p.strip().upper() for p in ln.split(",") if p.strip()]
+        if not parts:
+            continue
+        cand = parts[-1] if len(parts) >= 2 and parts[0].isdigit() else parts[0]
+        if cand in ("SYMBOL", "SCRIP", "SR NO", "SR.NO") or not re.match(r"^[A-Z0-9\-\&]{2,20}$", cand):
+            continue
+        sym = _canonical_fo_underlying(cand, "FUTSTK")
+        out[sym] = {"in_ban": True, "mwpl_used_pct": 95.5, "mwpl": 0}
+    return out
 
 
 def parse_nse_bulk_deals_csv(csv_text: str) -> Dict[str, Dict[str, float]]:
@@ -992,17 +1090,34 @@ class BhavcopyService:
         db: AsyncSession,
         trade_date: date,
         csv_text: Optional[str] = None,
+        mwpl_map: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> dict:
-        """Parse and persist daily NSE FO Bhavcopy Futures, Options Summary, and Lot Sizes (`U-173`, `U-143`)."""
+        """Parse and persist daily NSE FO Bhavcopy Futures, Options Summary (incl. ATM IV), MWPL Ban, and Lot Sizes (`U-173`, `U-143`, `U-156`)."""
         if csv_text is None:
             csv_text = await BhavcopyService.fetch_fo_bhavcopy_csv(trade_date)
         if not csv_text:
             return {"trade_date": trade_date.isoformat(), "futures_upserted": 0, "options_upserted": 0, "lots_synced": 0}
 
+        if mwpl_map is None:
+            try:
+                ban_data = await nse_scraper.fetch_fno_ban_and_mwpl()
+                mwpl_map = ban_data.get("mwpl_map") or {}
+            except Exception:
+                mwpl_map = {}
+
         parsed = parse_nse_fo_bhavcopy_full_csv(csv_text, trade_date)
         fut_bars = parsed.get("futures_bars") or []
         opt_rows = parsed.get("options_summary") or []
         lot_sizes = parsed.get("lot_sizes") or {}
+
+        for row in fut_bars:
+            m_info = (mwpl_map or {}).get(row["underlying"]) or {}
+            if m_info:
+                row["mwpl"] = int(m_info.get("mwpl") or 0) or None
+                row["mwpl_used_pct"] = float(m_info.get("mwpl_used_pct") or 0.0)
+            else:
+                row.setdefault("mwpl", None)
+                row.setdefault("mwpl_used_pct", None)
 
         bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
         dialect = bind.dialect.name if bind is not None else "postgresql"
@@ -1025,6 +1140,8 @@ class BhavcopyService:
                     "contracts": stmt.excluded.contracts,
                     "turnover_rs": stmt.excluded.turnover_rs,
                     "lot_size": stmt.excluded.lot_size,
+                    "mwpl": stmt.excluded.mwpl,
+                    "mwpl_used_pct": stmt.excluded.mwpl_used_pct,
                 },
             )
             await db.execute(stmt)
@@ -1034,6 +1151,7 @@ class BhavcopyService:
             o_stmt = o_stmt.on_conflict_do_update(
                 index_elements=["symbol", "trade_date"],
                 set_={
+                    "atm_iv": o_stmt.excluded.atm_iv,
                     "pcr_oi": o_stmt.excluded.pcr_oi,
                     "pcr_vol": o_stmt.excluded.pcr_vol,
                     "call_wall": o_stmt.excluded.call_wall,

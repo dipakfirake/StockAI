@@ -233,19 +233,33 @@ from backend.services.institutional_hunter import smc_engine
 
 @router.get("/institutional")
 async def get_institutional_zones(
-    current_user=Depends(get_current_user)
+    timeframe: str = "1d",
+    current_user=Depends(get_current_user),
 ):
     """
-    Returns the daily pre-calculated Institutional Liquidity Zones (FVG / SMC).
-    If the watchlist is empty (e.g. system just booted), it calculates it on-the-fly.
+    Returns Institutional Liquidity Zones (FVG + Order Blocks) across daily or 15m (`U-134`),
+    reading shared Redis cache across workers when populated.
     """
+    tf = str(timeframe or "1d").lower().strip()
+    if tf == "15m":
+        from backend.services.ml.intraday_engine import INTRADAY_ELIGIBLE_UNIVERSE
+        zones_15m = await smc_engine.scan_intraday_15m_zones(INTRADAY_ELIGIBLE_UNIVERSE[:14], limit=12)
+        return {"status": "success", "timeframe": "15m", "zones": zones_15m}
+
     zones = smc_engine.get_watchlist()
     if not zones:
-        # Generate on the fly for the top liquid stocks
+        try:
+            from backend.core.cache import cache_get
+            cached_z = await cache_get("smc:watchlist:v2")
+            if isinstance(cached_z, dict) and cached_z:
+                zones = cached_z
+        except Exception:
+            pass
+    if not zones:
         liquid_universe = ["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS"]
         zones = await smc_engine.generate_daily_watchlist(liquid_universe)
-        
-    return {"status": "success", "zones": zones}
+
+    return {"status": "success", "timeframe": "1d", "zones": zones}
 
 
 @router.get("/intraday")
@@ -255,30 +269,75 @@ async def scan_intraday_category(
 ):
     """
     Category #2 Intraday Dual-Regime Scanner (`TREND_BURST` vs `STEADY_REVERSION`).
-    Uses 1 batched bulk quote call across top liquid equities, then fetches bounded
-    15m bars (<= 12 symbols) respecting Fyers/Yahoo free-tier rate limits cleanly.
+    Computes live Intraday Breadth & Trend-Day Detector across 40 eligible equities (`U-112`),
+    then evaluates bounded 15m bars with RS vs ^NSEI, TOD-RVOL, CPR & VWAP bands (`U-111`..`U-139`).
     """
     from backend.services.ml.intraday_engine import INTRADAY_ELIGIBLE_UNIVERSE, intraday_engine
+    from backend.services.institutional_hunter import smc_engine
     from backend.core.executors import run_in_ml_executor
 
     capped = max(1, min(int(limit or 12), 12))
-    universe = INTRADAY_ELIGIBLE_UNIVERSE[:35]
-    quotes = await market_data_service.fetch_quotes_bulk(universe)
+    universe = list(INTRADAY_ELIGIBLE_UNIVERSE)
+    # Check Redis cached ^NSEI 15m first; reserve 1 candle slot when uncached so total fetch_candles <= 12
+    from backend.core.cache import cache_get, cache_set
+    nifty_bars = await cache_get("scanner:nsei_15m:v1")
+    need_nsei_fetch = not isinstance(nifty_bars, list) or len(nifty_bars) < 5
+    stock_cap = min(capped, 11) if need_nsei_fetch else capped
+
+    if need_nsei_fetch:
+        quotes, fetched_nsei = await asyncio.gather(
+            market_data_service.fetch_quotes_bulk([*universe, "^NSEI"]),
+            asyncio.wait_for(market_data_service.fetch_candles("^NSEI", "15m", limit=70, priority=1), timeout=8.0),
+            return_exceptions=True,
+        )
+        nifty_bars = fetched_nsei if isinstance(fetched_nsei, list) else []
+        if nifty_bars:
+            await cache_set("scanner:nsei_15m:v1", nifty_bars, ttl=120)
+    else:
+        quotes = await market_data_service.fetch_quotes_bulk([*universe, "^NSEI"])
+    if not isinstance(quotes, dict):
+        quotes = {}
+
+    # Live Intraday Advance/Decline Breadth & Trend-Day Detector (`U-112`)
+    adv = sum(1 for sym in universe if float((quotes.get(sym) or {}).get("change_pct") or 0.0) > 0.15)
+    dec = sum(1 for sym in universe if float((quotes.get(sym) or {}).get("change_pct") or 0.0) < -0.15)
+    ad_ratio = round(adv / max(1, dec), 2)
+    market_day_type = (
+        "TREND_DAY_BULLISH"
+        if ad_ratio >= 2.0
+        else ("TREND_DAY_BEARISH" if ad_ratio <= 0.5 and dec >= 12 else "RANGE_CHOP_DAY")
+    )
 
     # Prioritize liquid movers with meaningful intraday range / momentum before fetching 15m bars
     ranked = sorted(
         universe,
         key=lambda s: abs(float((quotes.get(s) or {}).get("change_pct") or 0.0)),
         reverse=True,
-    )[:capped]
+    )[:stock_cap]
 
+    daily_ctx_map = smc_engine.get_daily_context() or {}
     sem = asyncio.Semaphore(4)
 
     async def _eval_one(sym: str):
         async with sem:
             try:
-                bars = await asyncio.wait_for(market_data_service.fetch_candles(sym, "15m", limit=70), timeout=12.0)
-                return await run_in_ml_executor(intraday_engine.analyze_intraday_symbol, sym, bars or [])
+                bars = await asyncio.wait_for(
+                    market_data_service.fetch_candles(sym, "15m", limit=70, priority=1),
+                    timeout=12.0,
+                )
+                q = quotes.get(sym) or {}
+                bid_p = float(q.get("bid_price") or 0.0)
+                ask_p = float(q.get("ask_price") or 0.0)
+                sp_pct = ((ask_p - bid_p) / ask_p * 100.0) if (bid_p > 0 and ask_p >= bid_p) else None
+                return await run_in_ml_executor(
+                    lambda: intraday_engine.analyze_intraday_symbol(
+                        sym,
+                        bars or [],
+                        daily_context=daily_ctx_map.get(sym),
+                        nifty_15m=nifty_bars,
+                        spread_pct=sp_pct,
+                    )
+                )
             except Exception:
                 return None
 
@@ -290,6 +349,12 @@ async def scan_intraday_category(
     return {
         "category": "INTRADAY",
         "session_mode": session_mode,
+        "market_day_type": market_day_type,
+        "intraday_breadth": {
+            "advances": adv,
+            "declines": dec,
+            "ad_ratio": ad_ratio,
+        },
         "universe_checked": len(universe),
         "scanned": len(ranked),
         "items": items,
@@ -404,16 +469,23 @@ async def scan_options_category(
 ):
     """
     Category #4 Dedicated Options Scanner (`CALL_CE` / `PUT_PE` / `VOLATILITY_REGIME`).
-    Runs 1 batched quote fetch across ~F&O universe, then bounded daily volatility + Black-Scholes PoP analysis.
+    Runs 1 batched quote fetch across ~F&O universe, enforces NSE F&O ban checks (`U-156`),
+    and enriches top liquid underlyings with live option chain + Volatility-Edge analysis (`U-152`, `U-172`).
     """
     from backend.services.options_intelligence import OPTION_ELIGIBLE_UNIVERSE, options_intelligence
+    from backend.data.ingestion.nse_scraper import nse_scraper
+    from backend.services.expiry_calendar import normalize_fno_key
     from backend.core.executors import run_in_ml_executor
 
     capped = max(1, min(int(limit or 10), 12))
     universe = OPTION_ELIGIBLE_UNIVERSE[:26]
-    quotes = await market_data_service.fetch_quotes_bulk(list(dict.fromkeys([*universe, "^INDIAVIX"])))
+    quotes, ban_info = await asyncio.gather(
+        market_data_service.fetch_quotes_bulk(list(dict.fromkeys([*universe, "^INDIAVIX"]))),
+        nse_scraper.fetch_fno_ban_and_mwpl(),
+    )
     vix_q = quotes.get("^INDIAVIX") if isinstance(quotes, dict) else None
     vix_val = float((vix_q or {}).get("price") or 14.5)
+    ban_set = set(ban_info.get("ban_symbols") or []) if isinstance(ban_info, dict) else set()
 
     picked = sorted(
         universe,
@@ -433,7 +505,7 @@ async def scan_options_category(
 
     sem = asyncio.Semaphore(4)
 
-    async def _eval_opt(sym: str):
+    async def _eval_opt(idx: int, sym: str):
         async with sem:
             try:
                 bars = local_daily.get(sym)
@@ -443,18 +515,30 @@ async def scan_options_category(
                 spot = float(q.get("price") or (bars[-1].get("close") if bars else 0.0) or 0.0)
                 if spot <= 0:
                     return None
+                fn_k = normalize_fno_key(sym)
+                is_banned = (sym in ban_set) or (fn_k in ban_set)
+                live_chain = None
+                if idx < 3 and not is_banned:
+                    try:
+                        from backend.services.options_chain_feeder import fetch_option_chain
+                        eff_iv = options_intelligence.compute_effective_iv(sym, bars or [], vix_val)
+                        live_chain = await asyncio.wait_for(fetch_option_chain(sym, spot, eff_iv), timeout=4.0)
+                    except Exception:
+                        live_chain = None
                 return await run_in_ml_executor(
                     lambda: options_intelligence.analyze_option_setup(
                         symbol=sym,
                         spot_price=spot,
                         candles=bars or [],
                         vix_level=vix_val,
+                        chain_data=live_chain,
+                        fno_ban_active=is_banned,
                     )
                 )
             except Exception:
                 return None
 
-    raw = await asyncio.gather(*[_eval_opt(s) for s in picked], return_exceptions=True)
+    raw = await asyncio.gather(*[_eval_opt(i, s) for i, s in enumerate(picked)], return_exceptions=True)
     items = [r for r in raw if isinstance(r, dict)]
     items.sort(key=lambda x: (not x["verdict"].startswith("NO_TRADE"), x["verdict"] not in ("NEUTRAL",), x["pop_net_theta_pct"]), reverse=True)
     return {

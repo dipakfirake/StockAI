@@ -21,6 +21,7 @@ class BacktestRequest(BaseModel):
     start_date: str            # YYYY-MM-DD
     end_date: str              # YYYY-MM-DD
     initial_capital: float = 100000.0
+    timeframe: str = "1d"      # 1d | 15m | 5m (`U-140`)
 
 
 @router.post("/run")
@@ -57,6 +58,7 @@ async def run_backtest(
                 start_date=request.start_date,
                 end_date=request.end_date,
                 initial_capital=request.initial_capital,
+                timeframe=request.timeframe,
             )
             _backtest_results[backtest_id] = {"status": "COMPLETED", "user_id": owner_id, **result}
         except Exception as e:

@@ -24,12 +24,14 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".
 
 from backend.services.ml.intraday_engine import (
     INTRADAY_FEATURES,
+    INTRADAY_FEATURES_EXTENDED,
     INTRADAY_REVERSION_PATH,
     INTRADAY_TREND_PATH,
     MODEL_DIR,
     extract_intraday_feature_frame,
 )
 from backend.services.ml.ml_evaluator import evaluate_classification_and_calibration
+from backend.services.ml.model_registry import model_registry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("intraday_trainer")
@@ -105,7 +107,7 @@ def train_intraday_models() -> dict:
             if lbl is None:
                 continue
             row = fdf.iloc[i]
-            x_vec = row[INTRADAY_FEATURES].to_numpy(dtype=np.float32)
+            x_vec = row[INTRADAY_FEATURES_EXTENDED].to_numpy(dtype=np.float32)
             if np.isnan(x_vec).any() or np.isinf(x_vec).any():
                 continue
 
@@ -122,56 +124,92 @@ def train_intraday_models() -> dict:
                 bucket["te_X"].append(x_vec)
                 bucket["te_y"].append(lbl)
 
+    prev_report = {}
+    if os.path.exists(REPORT_PATH):
+        try:
+            with open(REPORT_PATH, "r", encoding="utf-8") as pf:
+                prev_report = json.load(pf) or {}
+        except Exception:
+            prev_report = {}
+
+    try:
+        model_registry.create_backup("v1.7_pre_phase2_intraday", description="Pre-Phase2 causal intraday retrain snapshot", overwrite=True, actor="phase2_trainer")
+    except Exception as b_err:
+        logger.warning("Vault pre-train snapshot skipped: %s", b_err)
+
     report = {
         "splits": f"Train<={tr_end} | Val={va_start}..{va_end} | BlindOOS>={te_start}",
+        "feature_count": len(INTRADAY_FEATURES_EXTENDED),
         "regimes": {},
     }
     out_paths = {"trend": INTRADAY_TREND_PATH, "reversion": INTRADAY_REVERSION_PATH}
 
     for rkey, bucket in rows_by_regime.items():
-        X_tr = pd.DataFrame(np.asarray(bucket["tr_X"], dtype=np.float32), columns=INTRADAY_FEATURES)
+        X_tr = pd.DataFrame(np.asarray(bucket["tr_X"], dtype=np.float32), columns=INTRADAY_FEATURES_EXTENDED)
         y_tr = np.asarray(bucket["tr_y"], dtype=np.int64)
-        X_va = pd.DataFrame(np.asarray(bucket["va_X"], dtype=np.float32), columns=INTRADAY_FEATURES)
+        X_va = pd.DataFrame(np.asarray(bucket["va_X"], dtype=np.float32), columns=INTRADAY_FEATURES_EXTENDED)
         y_va = np.asarray(bucket["va_y"], dtype=np.int64)
-        X_te = pd.DataFrame(np.asarray(bucket["te_X"], dtype=np.float32), columns=INTRADAY_FEATURES)
+        X_te = pd.DataFrame(np.asarray(bucket["te_X"], dtype=np.float32), columns=INTRADAY_FEATURES_EXTENDED)
         y_te = np.asarray(bucket["te_y"], dtype=np.int64)
 
         params = {
             "objective": "binary",
             "metric": "auc",
-            "learning_rate": 0.03,
-            "num_leaves": 12,
+            "learning_rate": 0.025,
+            "num_leaves": 9,
             "max_depth": 4,
-            "min_data_in_leaf": 50,
-            "feature_fraction": 0.75,
+            "min_data_in_leaf": 65,
+            "feature_fraction": 0.72,
             "bagging_fraction": 0.80,
             "bagging_freq": 1,
-            "lambda_l2": 8.0,
-            "num_threads": 4,
+            "lambda_l1": 1.0,
+            "lambda_l2": 10.0,
+            "num_threads": 2,
             "verbose": -1,
             "seed": 42,
         }
         dtrain = lgb.Dataset(X_tr, label=y_tr)
+        dval = lgb.Dataset(X_va, label=y_va, reference=dtrain)
         booster = lgb.train(
             params,
             dtrain,
-            num_boost_round=65,
+            num_boost_round=160,
+            valid_sets=[dval],
+            callbacks=[lgb.early_stopping(stopping_rounds=20, verbose=False)],
         )
-        booster.save_model(out_paths[rkey])
         p_te = booster.predict(X_te)
         metrics = evaluate_classification_and_calibration(y_te, p_te)
+
+        prev_reg = (prev_report.get("regimes") or {}).get(rkey) or {}
+        prev_auc = float(prev_reg.get("oos_auc") or 0.50)
+        prev_brier = float(prev_reg.get("oos_brier") or 0.255)
+        promoted = bool(metrics["auc_roc"] > prev_auc and metrics["brier_score"] <= prev_brier + 0.002)
+
+        if promoted:
+            booster.save_model(out_paths[rkey])
+            saved_trees = int(booster.num_trees())
+            saved_auc = metrics["auc_roc"]
+            saved_brier = metrics["brier_score"]
+        else:
+            saved_trees = int(prev_reg.get("trees") or 65)
+            saved_auc = prev_auc
+            saved_brier = prev_brier
+
         report["regimes"][rkey] = {
             "artifact": os.path.basename(out_paths[rkey]),
+            "promoted": promoted,
+            "candidate_oos_auc": metrics["auc_roc"],
+            "candidate_oos_brier": metrics["brier_score"],
             "train_samples": int(len(X_tr)),
             "val_samples": int(len(X_va)),
             "oos_samples": int(len(X_te)),
-            "trees": int(booster.num_trees()),
-            "oos_auc": metrics["auc_roc"],
-            "oos_brier": metrics["brier_score"],
+            "trees": saved_trees,
+            "oos_auc": saved_auc,
+            "oos_brier": saved_brier,
         }
         logger.info(
-            "Intraday %-9s -> %s (%d trees | train=%d | OOS=%d) OOS AUC=%.4f Brier=%.4f",
-            rkey, os.path.basename(out_paths[rkey]), booster.num_trees(), len(X_tr), len(X_te), metrics["auc_roc"], metrics["brier_score"],
+            "Intraday %-9s | Cand AUC=%.4f Brier=%.4f vs Prev AUC=%.4f -> promoted=%s",
+            rkey, metrics["auc_roc"], metrics["brier_score"], prev_auc, promoted,
         )
 
     with open(REPORT_PATH, "w", encoding="utf-8") as f:

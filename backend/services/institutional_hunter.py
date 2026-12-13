@@ -1,10 +1,11 @@
 import asyncio
+import os
 from typing import Dict, List, Optional
 from datetime import datetime
 
 from backend.core.logging_config import get_logger
 from backend.services.market_data import market_data_service
-from backend.services.indicators import indicator_service
+from backend.services.indicators import indicator_service, candles_to_df
 
 logger = get_logger(__name__)
 
@@ -315,6 +316,17 @@ class SMC_Engine:
                     "fvgs": top_zones,
                     "generated_at": datetime.now().isoformat(),
                 }
+                try:
+                    if len(candles) >= 25:
+                        ob_ser = indicator_service._detect_order_blocks(candles_to_df(candles))
+                        ob_recent = [
+                            {"type": str(ob_ser.iloc[k]), "low": float(candles[k].get("low") or 0), "high": float(candles[k].get("high") or 0), "time": candles[k].get("timestamp")}
+                            for k in range(max(0, len(ob_ser) - 10), len(ob_ser))
+                            if ob_ser.iloc[k] is not None
+                        ]
+                        ctx_entry["order_blocks"] = ob_recent[-3:]
+                except Exception:
+                    pass
                 new_context[symbol] = ctx_entry
 
                 if top_zones:
@@ -333,11 +345,50 @@ class SMC_Engine:
         self.daily_context = new_context
         self.market_regime = regime
         self.last_generated_date = get_current_ist_time().date()
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from backend.core.cache import cache_set
+                await cache_set("smc:watchlist:v2", today_zones, ttl=900)
+            except Exception:
+                pass
         logger.info(
             f"🏦 [SMC Engine v2] Scanned {len(new_context)} symbols "
             f"({len(today_zones)} with FVG POIs; Nifty bull20={regime.get('bull20')})."
         )
         return today_zones
+
+    async def scan_intraday_15m_zones(self, symbols: List[str], limit: int = 12) -> Dict[str, dict]:
+        """Scan 15m Intraday FVG & Order Block mitigation POIs (`U-134`)."""
+        targets = list(symbols or [])[:max(1, min(limit, 16))]
+        out: Dict[str, dict] = {}
+        sem = asyncio.Semaphore(4)
+
+        async def _eval_15m(sym: str):
+            async with sem:
+                try:
+                    bars = await market_data_service.fetch_candles(sym, "15m", limit=60)
+                    if not bars or len(bars) < 20:
+                        return None
+                    fvgs = self.calculate_fvg(bars, min_gap_pct=0.15)
+                    ob_ser = indicator_service._detect_order_blocks(candles_to_df(bars))
+                    obs = [
+                        {"type": str(ob_ser.iloc[k]), "low": float(bars[k].get("low") or 0), "high": float(bars[k].get("high") or 0)}
+                        for k in range(max(0, len(ob_ser) - 8), len(ob_ser))
+                        if ob_ser.iloc[k] is not None
+                    ]
+                    if fvgs or obs:
+                        px = float(bars[-1].get("close") or 0.0)
+                        out[sym] = {
+                            "timeframe": "15m",
+                            "last_price": round(px, 2),
+                            "fvgs": fvgs[-3:],
+                            "order_blocks": obs[-2:],
+                        }
+                except Exception:
+                    return None
+
+        await asyncio.gather(*[_eval_15m(s) for s in targets], return_exceptions=True)
+        return out
 
     def get_watchlist(self) -> Dict:
         return self.daily_watchlist

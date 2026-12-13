@@ -33,10 +33,40 @@ def quantize_tick(price: float, tick_size: float = 0.05) -> float:
     return round(round(price / tick_size) * tick_size, 2)
 
 
+def _normalize_ws_symbol(symbol: str) -> str:
+    """Normalize WS client ticker preserving indices (`^...`), broker keys (`NSE:...`), and F&O contracts (`FUT/CE/PE`)."""
+    raw = str(symbol or "").strip().upper()
+    if not raw:
+        return ""
+    if raw.startswith("^") or raw.startswith("NSE:") or raw.startswith("BSE:") or "." in raw:
+        return raw
+    from backend.services.expiry_calendar import is_fno_contract_token
+    if is_fno_contract_token(raw):
+        return raw
+    return f"{raw}.NS"
+
+
+def _strip_equity_suffix(symbol: str) -> str:
+    s = str(symbol or "").strip().upper()
+    return (
+        s.replace("NSE:", "")
+        .replace("BSE:", "")
+        .replace("-INDEX", "")
+        .replace("-EQ", "")
+        .replace(".NS", "")
+        .replace(".BO", "")
+        .replace("^", "")
+    )
+
+
 def _get_subscribers_for_symbol(symbol: str) -> set[str]:
-    """Retrieve connection IDs subscribed to symbol using the inverted index, with test fallback."""
-    clean_sym = symbol.replace(".NS", "").replace(".BO", "").replace("^", "")
-    aliases = {symbol, f"{clean_sym}.NS", f"{clean_sym}.BO", clean_sym, f"^{clean_sym}"}
+    """Retrieve connection IDs subscribed to symbol using the inverted index, preserving F&O tokens cleanly."""
+    clean_sym = _strip_equity_suffix(symbol)
+    from backend.services.expiry_calendar import is_fno_contract_token
+    is_fo = is_fno_contract_token(symbol)
+    aliases = {symbol.upper(), clean_sym, f"NSE:{clean_sym}", f"BSE:{clean_sym}"}
+    if not is_fo:
+        aliases.update({f"{clean_sym}.NS", f"{clean_sym}.BO", f"^{clean_sym}"})
 
     matched: set[str] = set()
     for alias in aliases:
@@ -46,7 +76,7 @@ def _get_subscribers_for_symbol(symbol: str) -> set[str]:
     # Ensure backwards compatibility for tests that directly modify _market_connections
     for cid, cdata in _market_connections.items():
         if cid not in matched:
-            conn_syms = cdata.get("symbols", set())
+            conn_syms = {str(x).upper() for x in cdata.get("symbols", set())}
             if any(a in conn_syms for a in aliases):
                 matched.add(cid)
                 for cs in conn_syms:
@@ -59,13 +89,13 @@ def _register_subscription(conn_id: str, symbol: str) -> None:
     """Registers symbol subscription in both the connection map and the inverted index."""
     if conn_id not in _market_connections:
         return
-    norm_symbol = symbol if "." in symbol or symbol.startswith("^") else symbol + ".NS"
-    clean_sym = norm_symbol.replace(".NS", "").replace(".BO", "").replace("^", "")
+    norm_symbol = _normalize_ws_symbol(symbol)
+    clean_sym = _strip_equity_suffix(norm_symbol)
 
     _market_connections[conn_id]["symbols"].add(norm_symbol)
     _symbol_subscribers.setdefault(norm_symbol, set()).add(conn_id)
     _symbol_subscribers.setdefault(clean_sym, set()).add(conn_id)
-    _symbol_subscribers.setdefault(symbol, set()).add(conn_id)
+    _symbol_subscribers.setdefault(str(symbol or "").upper(), set()).add(conn_id)
 
 
 def _unregister_connection(conn_id: str) -> None:
@@ -74,7 +104,7 @@ def _unregister_connection(conn_id: str) -> None:
     if conn_data:
         syms = conn_data.get("symbols", set())
         for s in syms:
-            clean = s.replace(".NS", "").replace(".BO", "").replace("^", "")
+            clean = _strip_equity_suffix(s)
             if s in _symbol_subscribers:
                 _symbol_subscribers[s].discard(conn_id)
             if clean in _symbol_subscribers:
@@ -260,7 +290,7 @@ async def general_websocket(websocket: WebSocket, token: str = "", ticket: str =
                 if msg.get("type") == "subscribe" and msg.get("channel") == "market_data":
                     symbol = msg.get("symbol")
                     if symbol:
-                        norm_symbol = symbol if "." in symbol or symbol.startswith("^") else symbol + ".NS"
+                        norm_symbol = _normalize_ws_symbol(symbol)
                         subscriptions = _market_connections[conn_id]["symbols"]
                         if len(subscriptions) >= MAX_SUBSCRIPTIONS_PER_CONNECTION and norm_symbol not in subscriptions:
                             await websocket.send_text(json.dumps({"type": "error", "message": "Subscription limit reached"}))
@@ -473,6 +503,10 @@ async def broadcast_market_update(
     source: str | None = None,
     data_status: str | None = None,
     auto_interpolate: bool = False,
+    oi: int | None = None,
+    bid_price: float | None = None,
+    ask_price: float | None = None,
+    obi: float | None = None,
 ):
     """
     Broadcast market updates to subscribed clients with O(1) inverted index lookup,
@@ -493,8 +527,16 @@ async def broadcast_market_update(
         "high": high_price,
         "low": low_price,
         "source": source or "Live Market Feed",
-        "data_status": data_status or "realtime"
+        "data_status": data_status or "realtime",
     }
+    if oi is not None and oi > 0:
+        payload["oi"] = oi
+    if bid_price is not None and bid_price > 0:
+        payload["bid_price"] = bid_price
+    if ask_price is not None and ask_price > 0:
+        payload["ask_price"] = ask_price
+    if obi is not None:
+        payload["obi"] = obi
     payload_str = json.dumps(payload)
 
     target_conn_ids = _get_subscribers_for_symbol(symbol)

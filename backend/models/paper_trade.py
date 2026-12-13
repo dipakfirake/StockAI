@@ -1,10 +1,10 @@
 """Paper Trade model — virtual order simulation. No real money, no broker."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING
-from sqlalchemy import String, Integer, Boolean, DateTime, Numeric, ForeignKey
+from sqlalchemy import String, Integer, Boolean, Date, DateTime, Numeric, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -23,11 +23,23 @@ class PaperTrade(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    symbol: Mapped[str] = mapped_column(String(30), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
     direction: Mapped[str] = mapped_column(String(5), nullable=False)       # BUY, SELL
     order_type: Mapped[str] = mapped_column(String(10), default="MARKET")   # MARKET, LIMIT, SL, SL_LIMIT
-    product_type: Mapped[str] = mapped_column(String(10), default="INTRADAY") # INTRADAY, DELIVERY
+    product_type: Mapped[str] = mapped_column(String(16), default="INTRADAY") # INTRADAY, DELIVERY, NRML, MIS
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Multi-leg & F&O metadata (Phase 2 U-169)
+    instrument_type: Mapped[str] = mapped_column(String(16), default="EQUITY")  # EQUITY, OPT_CE, OPT_PE, FUT
+    underlying: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
+    expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    strike_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    option_type: Mapped[str | None] = mapped_column(String(4), nullable=True)   # CE, PE, XX
+    lot_size: Mapped[int] = mapped_column(Integer, default=1)
+    lots: Mapped[int] = mapped_column(Integer, default=1)
+    margin_blocked: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    basket_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    strategy_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
     
     # Order prices
     limit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)

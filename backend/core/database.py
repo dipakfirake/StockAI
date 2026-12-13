@@ -158,6 +158,8 @@ async def create_db_tables():
                     END IF;
 
                     IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'paper_trades') THEN
+                        ALTER TABLE paper_trades ALTER COLUMN symbol TYPE VARCHAR(64);
+                        ALTER TABLE paper_trades ALTER COLUMN product_type TYPE VARCHAR(16);
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS target_1 NUMERIC(12, 4);
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS target_2 NUMERIC(12, 4);
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS target_3 NUMERIC(12, 4);
@@ -169,6 +171,23 @@ async def create_db_tables():
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS closed_by VARCHAR(30);
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(60);
                         ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS macro_regime VARCHAR(32);
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS instrument_type VARCHAR(16) DEFAULT 'EQUITY';
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS underlying VARCHAR(30);
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS expiry_date DATE;
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS strike_price NUMERIC(12, 2);
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS option_type VARCHAR(4);
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lot_size INTEGER DEFAULT 1;
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS lots INTEGER DEFAULT 1;
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS margin_blocked NUMERIC(14, 2);
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS basket_id UUID;
+                        ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS strategy_name VARCHAR(80);
+                        CREATE INDEX IF NOT EXISTS ix_paper_trades_underlying ON paper_trades (underlying);
+                        CREATE INDEX IF NOT EXISTS ix_paper_trades_basket_id ON paper_trades (basket_id);
+                    END IF;
+
+                    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'option_iv_history') THEN
+                        ALTER TABLE option_iv_history ADD COLUMN IF NOT EXISTS skew_25d DOUBLE PRECISION;
+                        ALTER TABLE option_iv_history ADD COLUMN IF NOT EXISTS term_spread DOUBLE PRECISION;
                     END IF;
 
                     IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'notifications') THEN

@@ -102,20 +102,27 @@ def compute_futures_metrics(
     price_change_pct: float = 0.0,
     mwpl_used_pct: float = 0.0,
     tbill_yield_pct: float = 6.75,
+    expected_dividends_rs: float = 0.0,
+    futures_change_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Compute Futures Basis, Annualized Cost-of-Carry vs RBI T-Bill Spread (`U-175`),
-    Expiry-Week Rollover % & Spread (`U-177`), Multi-Day OI Quadrant & Intensity (`U-176`),
+    Dividend-Adjusted Fair Value & Arb Flag (`U-180`), Spot-Futures Lead-Lag (`U-178`),
+    Calendar Spread Yield (`U-183`), Expiry-Week Rollover % (`U-177`), OI Quadrant (`U-176`),
     and MWPL ban status.
     """
     s = max(0.01, float(spot_price or 0.0))
     dte = max(1, int(days_to_expiry or 15))
-    # Risk-free 7% annual benchmark proxy if explicit futures quote omitted
-    fut = float(futures_price) if (futures_price and futures_price > 0) else round(s * (1.0 + 0.07 * (dte / 365.0)), 2)
+    div_pv = max(0.0, min(float(expected_dividends_rs or 0.0), s * 0.25))
+    rate_dec = float(tbill_yield_pct or 6.75) / 100.0
+    fair_fut = round(max(0.05, (s - div_pv) * (1.0 + rate_dec * (dte / 365.0))), 2)
+
+    # Risk-free benchmark fallback if live/DB futures price omitted
+    fut = float(futures_price) if (futures_price and futures_price > 0) else fair_fut
 
     basis = fut - s
     basis_pct = (basis / s) * 100.0
-    coc_annual_pct = ((fut - s) / s) * (365.0 / dte) * 100.0
+    coc_annual_pct = ((fut - s + div_pv) / s) * (365.0 / dte) * 100.0
     spread_vs_tbill = round(coc_annual_pct - float(tbill_yield_pct or 6.75), 2)
     if spread_vs_tbill >= 4.25:
         basis_regime = "FROTHY_PREMIUM"
@@ -123,6 +130,34 @@ def compute_futures_metrics(
         basis_regime = "DISCOUNT_HEDGE"
     else:
         basis_regime = "CARRY_PARITY"
+
+    basis_vs_fair_pts = round(fut - fair_fut, 2)
+    basis_vs_fair_pct = round((basis_vs_fair_pts / s) * 100.0, 3)
+    if basis_vs_fair_pct >= 0.45:
+        arbitrage_flag = "CASH_FUTURES_PREMIUM_ARB"
+    elif basis_vs_fair_pct <= -0.45:
+        arbitrage_flag = "REVERSE_ARB_DISCOUNT"
+    else:
+        arbitrage_flag = "FAIR_VALUE"
+
+    # Spot-Futures Lead-Lag divergence (`U-178`)
+    fut_chg = float(futures_change_pct) if futures_change_pct is not None else float(price_change_pct)
+    lead_lag_score = round((fut_chg - float(price_change_pct)) + (basis_vs_fair_pct * 0.5), 2)
+    lead_lag_signal = (
+        "FUTURES_LEADING_BREAKOUT"
+        if (lead_lag_score >= 0.35 and oi_change_pct > 1.0)
+        else ("FUTURES_LEADING_BREAKDOWN" if (lead_lag_score <= -0.35 and oi_change_pct > 1.0) else "IN_SYNC")
+    )
+
+    # Near-vs-Next Calendar Spread Analyzer (`U-183`)
+    ann_calendar_yield_pct = None
+    calendar_spread_signal = "NEUTRAL"
+    if rollover_spread is not None and fut > 0:
+        ann_calendar_yield_pct = round((float(rollover_spread) / fut) * (365.0 / 30.0) * 100.0, 2)
+        if ann_calendar_yield_pct >= 10.5:
+            calendar_spread_signal = "RICH_CARRY_SELL_NEAR_BUY_FAR_REVIEW"
+        elif ann_calendar_yield_pct <= 2.5 and rollover_spread != 0.0:
+            calendar_spread_signal = "COMPRESSED_CALENDAR_BUY_SPREAD"
 
     quadrant = classify_oi_quadrant(price_change_pct, oi_change_pct)
 
@@ -143,6 +178,11 @@ def compute_futures_metrics(
     return {
         "spot_price": round(s, 2),
         "futures_price": round(fut, 2),
+        "fair_futures_price": fair_fut,
+        "expected_dividends_rs": round(div_pv, 2),
+        "basis_vs_fair_pts": basis_vs_fair_pts,
+        "basis_vs_fair_pct": basis_vs_fair_pct,
+        "arbitrage_flag": arbitrage_flag,
         "days_to_expiry": dte,
         "basis_points": round(basis, 2),
         "basis_pct": round(basis_pct, 3),
@@ -154,8 +194,12 @@ def compute_futures_metrics(
         "oi_3d_pct": round(float(oi_3d_pct), 2) if oi_3d_pct is not None else round(float(oi_change_pct), 2),
         "oi_5d_pct": round(float(oi_5d_pct), 2) if oi_5d_pct is not None else round(float(oi_change_pct), 2),
         "oi_intensity_ratio": round(float(oi_intensity_ratio), 2) if oi_intensity_ratio is not None else 1.0,
+        "lead_lag_score": lead_lag_score,
+        "lead_lag_signal": lead_lag_signal,
         "rollover_pct": rollover_pct,
         "rollover_spread": round(float(rollover_spread), 2) if rollover_spread is not None else None,
+        "annualized_calendar_yield_pct": ann_calendar_yield_pct,
+        "calendar_spread_signal": calendar_spread_signal,
         "rollover_signal": rollover_signal,
         "is_expiry_week": dte <= 5,
         "mwpl_used_pct": round(float(mwpl_used_pct or 0.0), 1),
@@ -171,8 +215,9 @@ def compute_futures_risk_advisor(
     atr_pct: float,
     is_index: bool,
     ban_active: bool,
+    portfolio_capital_inr: float = 500_000.0,
 ) -> Dict[str, Any]:
-    """SPAN/Exposure margin estimate + Tail Overnight MTM Crash Reserve Advisory."""
+    """SPAN/Exposure margin estimate + 1.5%-risk volatility lot sizing + Tail MTM Reserve (`U-181`)."""
     from backend.services.expiry_calendar import get_lot_size
     lot_size = get_lot_size(symbol, spot_price=futures_price)
     contract_notional = futures_price * lot_size
@@ -181,6 +226,11 @@ def compute_futures_risk_advisor(
     stress_shock_pct = 6.0 if is_index else 12.0  # Tail overnight gap move under macro/COVID shock
     mtm_crash_reserve_inr = round(contract_notional * (stress_shock_pct / 100.0), 0)
 
+    # Volatility-scaled max lots under 1.5% capital risk cap (`U-181`)
+    risk_budget_inr = max(2500.0, float(portfolio_capital_inr or 500_000.0) * 0.015)
+    est_sl_rupees_per_lot = max(1.0, contract_notional * max(0.01, min(0.035, atr_pct * 1.35)))
+    recommended_max_lots = max(0, int(risk_budget_inr // est_sl_rupees_per_lot))
+
     return {
         "lot_size": lot_size,
         "contract_notional_inr": round(contract_notional, 0),
@@ -188,6 +238,8 @@ def compute_futures_risk_advisor(
         "estimated_margin_inr": est_margin_inr,
         "tail_gap_stress_pct": stress_shock_pct,
         "recommended_mtm_buffer_inr": mtm_crash_reserve_inr,
+        "recommended_max_lots_1_5pct_risk": recommended_max_lots,
+        "far_month_liquidity_warning": "Avoid illiquid Month+2 far contracts for active execution.",
         "verdict": "BLOCKED_FNO_BAN" if ban_active else ("HIGH_MARGIN_CAUTION" if atr_pct >= 0.032 else "CLEAR"),
     }
 
@@ -324,6 +376,8 @@ class FuturesEngineService:
         rollover_spread: Optional[float] = None,
         mwpl_used_pct: float = 0.0,
         vix_level: float = 15.0,
+        expected_dividends_rs: float = 0.0,
+        portfolio_capital_inr: float = 500_000.0,
     ) -> Optional[Dict[str, Any]]:
         is_index = symbol.upper() in {s.upper() for s in INDEX_FUTURES_UNIVERSE} or symbol.startswith("^")
         sub_cat = "INDEX_FUTURES" if is_index else "STOCK_FUTURES"
@@ -349,7 +403,17 @@ class FuturesEngineService:
             rollover_spread=rollover_spread,
             price_change_pct=price_chg_pct,
             mwpl_used_pct=mwpl_used_pct,
+            expected_dividends_rs=expected_dividends_rs,
         )
+
+        # Cumulative OI-weighted VWAP (`VWAP-OI`, `U-179`) across last 20 sessions
+        tail_20 = candles[-20:]
+        c_20 = np.array([float(x.get("close") or s_price) for x in tail_20], dtype=np.float64)
+        v_20 = np.array([max(1.0, float(x.get("volume") or 1.0)) for x in tail_20], dtype=np.float64)
+        vwap_oi = round(float(np.sum(c_20 * v_20) / max(1.0, float(np.sum(v_20)))), 2)
+        trapped_shorts = bool(s_price > vwap_oi * 1.005 and oi_change_pct > 2.0 and metrics["oi_quadrant"] in ("LONG_BUILDUP", "SHORT_COVERING"))
+        metrics["vwap_oi"] = vwap_oi
+        metrics["vwap_oi_signal"] = "TRAPPED_SHORTS_SQUEEZE_ZONE" if trapped_shorts else ("ABOVE_VWAP_OI" if s_price >= vwap_oi else "BELOW_VWAP_OI")
         fdf = extract_futures_features(
             candles,
             basis_pct=metrics["basis_pct"],
@@ -401,6 +465,7 @@ class FuturesEngineService:
             atr_pct=float(latest["atr_pct"]),
             is_index=is_index,
             ban_active=metrics["fno_ban_active"],
+            portfolio_capital_inr=portfolio_capital_inr,
         )
 
         action = "HOLD"

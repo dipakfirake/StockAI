@@ -60,6 +60,9 @@ async def get_portfolio(
             "auto_sold_count": 0,
             "user_sold_count": 0,
             "win_rate": 0.0,
+            "total_margin_blocked": 0.0,
+            "fno_positions_count": 0,
+            "portfolio_greeks": {"delta": 0.0, "gamma": 0.0, "theta_per_day": 0.0, "vega": 0.0},
             "allocation": [],
             "pending_orders_list": [],
         }
@@ -79,16 +82,33 @@ async def get_portfolio(
     total_invested = 0.0
     total_day_pnl = 0.0
     total_prev_value = 0.0
+    total_margin_blocked = 0.0
+    fno_positions_count = 0
+    net_delta = net_gamma = net_theta = net_vega = 0.0
     allocation = []
     open_symbols = list({t.symbol for t in open_trades})
     quotes_map = await market_data_service.fetch_quotes_bulk(open_symbols) if open_symbols else {}
     now_utc = datetime.now(timezone.utc)
 
     for t in open_trades:
+        inst_type = str(getattr(t, "instrument_type", "EQUITY") or "EQUITY").upper()
+        is_fno = inst_type != "EQUITY"
+        if is_fno:
+            fno_positions_count += 1
+            total_margin_blocked += float(getattr(t, "margin_blocked", 0) or 0.0)
         quote = quotes_map.get(t.symbol)
-        if not quote or quote.get("price", 0) <= 0:
+        if (not quote or quote.get("price", 0) <= 0) and not is_fno:
             clean = t.symbol.replace(".BO", "").replace(".NS", "")
             quote = quotes_map.get(f"{clean}.NS") or quotes_map.get(f"{clean}.BO") or quotes_map.get(clean)
+        if (not quote or quote.get("price", 0) <= 0) and inst_type in ("OPT_CE", "OPT_PE") and getattr(t, "underlying", None) and getattr(t, "strike_price", None):
+            opt_q = await paper_trading_service._fetch_option_contract_quote(
+                underlying=t.underlying,
+                strike_price=float(t.strike_price),
+                option_type=getattr(t, "option_type", None) or ("CE" if inst_type == "OPT_CE" else "PE"),
+                expiry_date=getattr(t, "expiry_date", None),
+            )
+            if opt_q:
+                quote = opt_q
 
         current_price = float(quote.get("price", 0.0) or 0.0) if quote else 0.0
         entry_p = float(t.entry_price) if t.entry_price is not None else current_price
@@ -96,6 +116,11 @@ async def get_portfolio(
             current_price = entry_p
 
         multiplier = 1 if t.direction == "BUY" else -1
+        if inst_type in ("OPT_CE", "OPT_PE") and quote:
+            net_delta += multiplier * float(quote.get("delta") or 0.0) * t.quantity
+            net_gamma += multiplier * float(quote.get("gamma") or 0.0) * t.quantity
+            net_theta += multiplier * float(quote.get("theta") or 0.0) * t.quantity
+            net_vega += multiplier * float(quote.get("vega") or 0.0) * t.quantity
         comm = float(t.commission) if t.commission is not None else 0.0
 
         stt = 0.0
@@ -187,6 +212,16 @@ async def get_portfolio(
             "highest_price_recorded": float(t.highest_price_recorded) if getattr(t, "highest_price_recorded", None) is not None else None,
             "ratchet_stage": getattr(t, "ratchet_stage", "INITIAL") or "INITIAL",
             "trailing_enabled": bool(getattr(t, "trailing_enabled", True)),
+            "instrument_type": inst_type,
+            "underlying": getattr(t, "underlying", None),
+            "expiry_date": t.expiry_date.isoformat() if getattr(t, "expiry_date", None) else None,
+            "strike_price": float(t.strike_price) if getattr(t, "strike_price", None) is not None else None,
+            "option_type": getattr(t, "option_type", None),
+            "lot_size": int(getattr(t, "lot_size", 1) or 1),
+            "lots": int(getattr(t, "lots", 1) or 1),
+            "margin_blocked": float(t.margin_blocked) if getattr(t, "margin_blocked", None) is not None else None,
+            "basket_id": str(t.basket_id) if getattr(t, "basket_id", None) else None,
+            "strategy_name": getattr(t, "strategy_name", None),
         })
 
     total_pnl = total_realized + total_unrealized
@@ -301,6 +336,14 @@ async def get_portfolio(
         "auto_sold_count": auto_sold_count,
         "user_sold_count": user_sold_count,
         "win_rate": round(win_rate, 4),
+        "total_margin_blocked": round(total_margin_blocked, 2),
+        "fno_positions_count": fno_positions_count,
+        "portfolio_greeks": {
+            "delta": round(net_delta, 2),
+            "gamma": round(net_gamma, 4),
+            "theta_per_day": round(net_theta, 2),
+            "vega": round(net_vega, 2),
+        },
         "allocation": allocation,
         "pending_orders_list": pending_orders_list,
     }

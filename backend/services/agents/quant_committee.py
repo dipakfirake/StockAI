@@ -35,34 +35,21 @@ class AgentOpinion:
 
 
 def _compute_volume_profile_poc_val(candles: List[dict], bins: int = 16) -> tuple[float, float, float]:
-    """Compute lightweight 30-bar Volume Profile Point-of-Control (POC), VAL, and VAH."""
+    """Compute lightweight 30-bar Volume Profile Point-of-Control (POC), VAL, and VAH via canonical VP engine."""
     tail = candles[-30:] if candles else []
     if len(tail) < 5:
         return 0.0, 0.0, 0.0
+    try:
+        from backend.services.indicators import candles_to_df
+        from backend.services.volume_profile import calculate_volume_profile
+        vp = calculate_volume_profile(candles_to_df(tail), num_bins=bins)
+        if vp and vp.get("poc"):
+            return round(float(vp["poc"]), 2), round(float(vp["val"]), 2), round(float(vp["vah"]), 2)
+    except Exception:
+        pass
     closes = np.array([float(c.get("close") or 0.0) for c in tail], dtype=np.float64)
-    vols = np.array([max(1.0, float(c.get("volume") or 1.0)) for c in tail], dtype=np.float64)
     lo, hi = float(np.min(closes)), float(np.max(closes))
-    if hi <= lo:
-        return round(lo, 2), round(lo, 2), round(hi, 2)
-    hist, edges = np.histogram(closes, bins=bins, range=(lo, hi), weights=vols)
-    poc_idx = int(np.argmax(hist))
-    poc = float((edges[poc_idx] + edges[poc_idx + 1]) * 0.5)
-    # 70% value area bounds around POC
-    total_v = float(np.sum(hist))
-    acc_v = float(hist[poc_idx])
-    left_idx, right_idx = poc_idx, poc_idx
-    while acc_v < total_v * 0.70 and (left_idx > 0 or right_idx < bins - 1):
-        lv = float(hist[left_idx - 1]) if left_idx > 0 else -1.0
-        rv = float(hist[right_idx + 1]) if right_idx < bins - 1 else -1.0
-        if lv >= rv and left_idx > 0:
-            left_idx -= 1
-            acc_v += lv
-        elif right_idx < bins - 1:
-            right_idx += 1
-            acc_v += rv
-        else:
-            break
-    return round(poc, 2), round(float(edges[left_idx]), 2), round(float(edges[right_idx + 1]), 2)
+    return round((lo + hi) * 0.5, 2), round(lo, 2), round(hi, 2)
 
 
 def _compute_anchored_vwap_20d(candles: List[dict]) -> float:

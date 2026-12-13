@@ -132,10 +132,10 @@ celery_app.conf.beat_schedule = {
         "task": "backend.tasks.maintenance_tasks.run_nightly_backup_and_dr_check",
         "schedule": crontab(hour=21, minute=0),
     },
-    # Daily NSE + BSE EOD Bhavcopy Archive Sync: 18:15 IST (12:45 UTC) Mon-Fri
+    # Daily NSE + BSE EOD Bhavcopy Archive Sync: 18:30 IST (13:00 UTC) Mon-Fri (after UDiFF FO zip publishes)
     "daily-bhavcopy-sync": {
         "task": "backend.tasks.market_tasks.sync_daily_bhavcopy_task",
-        "schedule": crontab(hour=12, minute=45, day_of_week="1-5"),
+        "schedule": crontab(hour=13, minute=0, day_of_week="1-5"),
         "options": {"expires": 3600, "priority": 9},
     },
 }

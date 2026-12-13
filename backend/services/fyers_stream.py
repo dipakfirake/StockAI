@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import types
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Optional, Set, Dict, List, Any
 
@@ -57,12 +58,28 @@ except Exception as e:
 # In-memory fast cache for resolved HSM tokens: {fyers_symbol: {"fyToken": ..., "symbol": ...}}
 _HSM_TOKEN_MEMORY_CACHE: Dict[str, dict] = {}
 
-# In-memory quote cache populated on every tick (zero Redis overhead)
+# In-memory quote & live 5-level depth caches populated on every WS tick (zero Redis overhead)
 _MEMORY_QUOTES: Dict[str, dict] = {}
 _MEMORY_QUOTE_TIMES: Dict[str, float] = {}
+_MEMORY_DEPTH: Dict[str, dict] = {}
+_MEMORY_DEPTH_TIMES: Dict[str, float] = {}
 _LAST_REDIS_QUOTE_SYNC: Dict[str, float] = {}
 _REFERENCE_PRICES: Dict[str, float] = {}
 MAX_WS_SUBSCRIPTIONS = 80
+
+
+def get_fresh_memory_depth(symbol: str, max_age_seconds: float = 5.0) -> Optional[dict]:
+    """Return in-memory live WebSocket 5-level DepthUpdate snapshot if still fresh (`U-185`)."""
+    raw = str(symbol or "").strip()
+    upper = raw.upper()
+    candidates = [raw, upper, upper.replace(".NS", "").replace(".BO", "").replace("^", "")]
+    for key in candidates:
+        snap = _MEMORY_DEPTH.get(key)
+        if snap and (snap.get("bids") or snap.get("asks")):
+            ts_mono = _MEMORY_DEPTH_TIMES.get(key)
+            if ts_mono is None or (time.monotonic() - ts_mono) <= max_age_seconds:
+                return snap
+    return None
 
 
 def seed_reference_price(symbol: str, price: float) -> None:
@@ -288,6 +305,8 @@ class FyersStreamService:
         self._is_running: bool = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._subscribed_symbols: Set[str] = set()
+        self._sub_lru: "OrderedDict[str, float]" = OrderedDict()
+        self._active_depth_symbol: Optional[str] = None
         self._symbol_map: Dict[str, str] = {}  # Fyers symbol -> Target symbol (e.g. NSE:RELIANCE-EQ -> RELIANCE.NS)
         self.__lock: Optional[asyncio.Lock] = None
         self.__lock_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -323,6 +342,7 @@ class FyersStreamService:
         ]
         for fyers_sym in self._default_indices:
             self._subscribed_symbols.add(fyers_sym)
+            self._sub_lru[fyers_sym] = time.monotonic()
 
     @property
     def _lifecycle_lock(self) -> asyncio.Lock:
@@ -711,14 +731,74 @@ class FyersStreamService:
             if not fyers_sym:
                 return
 
+            from backend.services.market_data import MarketDataService
+            from backend.services.expiry_calendar import is_fno_contract_token
+
+            now_mono = time.monotonic()
+            if fyers_sym in getattr(self, "_sub_lru", {}):
+                self._sub_lru[fyers_sym] = now_mono
+                self._sub_lru.move_to_end(fyers_sym)
+
+            # Resolve mapped symbol cleanly (preserving F&O contract suffixes instead of mangling to .NS)
+            fyers_upper = str(fyers_sym).strip().upper()
+            is_fo_contract = is_fno_contract_token(fyers_upper)
+            target_symbol = (
+                self._symbol_map.get(fyers_sym)
+                or (fyers_upper if is_fo_contract else MarketDataService._normalise_yf_symbol(fyers_sym))
+            )
+            clean_symbol = target_symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
+
+            # Parse DepthUpdate ladder when present (may arrive independently of SymbolUpdate ltp)
+            raw_bids = message.get("bids")
+            raw_asks = message.get("asks") if isinstance(message.get("asks"), list) else message.get("ask")
+            packet_obi: Optional[float] = None
+            if isinstance(raw_bids, list) and isinstance(raw_asks, list) and (raw_bids or raw_asks):
+                parsed_bids = [
+                    {
+                        "price": round(float(b.get("price", 0.0) or 0.0), 2),
+                        "quantity": int(b.get("volume", b.get("qty", 0)) or 0),
+                        "orders": int(b.get("ord", b.get("order", 1)) or 1),
+                    }
+                    for b in raw_bids[:5]
+                    if isinstance(b, dict) and float(b.get("price", 0.0) or 0.0) > 0
+                ]
+                parsed_asks = [
+                    {
+                        "price": round(float(a.get("price", 0.0) or 0.0), 2),
+                        "quantity": int(a.get("volume", a.get("qty", 0)) or 0),
+                        "orders": int(a.get("ord", a.get("order", 1)) or 1),
+                    }
+                    for a in raw_asks[:5]
+                    if isinstance(a, dict) and float(a.get("price", 0.0) or 0.0) > 0
+                ]
+                if parsed_bids or parsed_asks:
+                    tot_b = sum(x["quantity"] for x in parsed_bids)
+                    tot_a = sum(x["quantity"] for x in parsed_asks)
+                    tot_q = max(1, tot_b + tot_a)
+                    packet_obi = round((tot_b - tot_a) / tot_q, 4)
+                    b0_p = parsed_bids[0]["price"] if parsed_bids else 0.0
+                    b0_q = parsed_bids[0]["quantity"] if parsed_bids else 0
+                    a0_p = parsed_asks[0]["price"] if parsed_asks else 0.0
+                    a0_q = parsed_asks[0]["quantity"] if parsed_asks else 0
+                    micro_p = round(((b0_p * a0_q + a0_p * b0_q) / max(1, b0_q + a0_q)), 2) if (b0_p > 0 and a0_p > 0) else (b0_p or a0_p)
+                    depth_snap = {
+                        "bids": parsed_bids,
+                        "asks": parsed_asks,
+                        "total_buy_qty": tot_b,
+                        "total_sell_qty": tot_a,
+                        "obi": packet_obi,
+                        "micro_price": micro_p,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                    for dk in (target_symbol, fyers_sym, clean_symbol):
+                        _MEMORY_DEPTH[dk] = depth_snap
+                        _MEMORY_DEPTH_TIMES[dk] = now_mono
+
             ltp = message.get("ltp")
             if ltp is None or float(ltp) <= 0:
                 return
 
-            from backend.services.market_data import MarketDataService
-
             now_ts = time.time()
-            now_mono = time.monotonic()
             self._last_tick_at = now_mono
             MarketDataService._last_fyers_tick_time = now_ts
             MarketDataService._fyers_token_valid = True
@@ -745,14 +825,6 @@ class FyersStreamService:
             elif calc_change_pct == 0.0 and calc_change != 0.0 and prev_close > 0.0:
                 calc_change_pct = round((calc_change / prev_close) * 100.0, 2)
 
-            # Resolve mapped symbol cleanly (preserving F&O contract suffixes instead of mangling to .NS)
-            fyers_upper = str(fyers_sym).strip().upper()
-            is_fo_contract = fyers_upper.endswith(("FUT", "CE", "PE"))
-            target_symbol = (
-                self._symbol_map.get(fyers_sym)
-                or (fyers_upper if is_fo_contract else MarketDataService._normalise_yf_symbol(fyers_sym))
-            )
-            clean_symbol = target_symbol.replace(".NS", "").replace(".BO", "").replace("^", "").strip().upper()
             msg_type = str(message.get("type") or "").strip().lower()
 
             # Packet contract-type guard: reject index-packet <-> scrip-symbol cross-contamination
@@ -788,6 +860,9 @@ class FyersStreamService:
             _REFERENCE_PRICES[target_symbol.upper()] = price
 
             # Update in-memory Redis cache asynchronously
+            oi_val = int(message.get("oi", message.get("open_interest", 0)) or 0)
+            bid_val = float(message.get("bid_price", 0.0) or 0.0) or None
+            ask_val = float(message.get("ask_price", 0.0) or 0.0) or None
             if self._loop and self._loop.is_running():
                 from backend.api.websocket import broadcast_market_update
 
@@ -804,15 +879,16 @@ class FyersStreamService:
                         high_price=high_price,
                         low_price=low_price,
                         source="Fyers WebSocket Stream",
-                        data_status="realtime"
+                        data_status="realtime",
+                        oi=oi_val if oi_val > 0 else None,
+                        bid_price=bid_val,
+                        ask_price=ask_val,
+                        obi=packet_obi,
                     ),
                     self._loop
                 )
 
                 # 2. Update cache key under both target_symbol and original format so REST requests get instant cache hit
-                oi_val = int(message.get("oi", message.get("open_interest", 0)) or 0)
-                bid_val = float(message.get("bid_price", 0.0) or 0.0) or None
-                ask_val = float(message.get("ask_price", 0.0) or 0.0) or None
                 cached_quote = {
                     "symbol": target_symbol,
                     "price": price,
@@ -964,8 +1040,9 @@ class FyersStreamService:
     @staticmethod
     def _to_cache_symbol(f_sym: str) -> str:
         """Preserve F&O contract cache keys while mapping equities/indices to Yahoo keys."""
+        from backend.services.expiry_calendar import is_fno_contract_token
         upper = str(f_sym or "").upper()
-        if upper.endswith(("FUT", "CE", "PE")):
+        if is_fno_contract_token(upper):
             return upper
         from backend.services.market_data import MarketDataService
         return MarketDataService._normalise_yf_symbol(f_sym)
@@ -993,16 +1070,25 @@ class FyersStreamService:
 
     async def subscribe_symbols(self, symbols: List[str]) -> None:
         """
-        Dynamically subscribe to a list of symbols (e.g. when a user navigates to a chart or watchlist).
-        Serialized symbol tracking, HSM token caching, non-blocking chunked subscriptions.
+        Dynamically subscribe to symbols using strict LRU eviction (`MAX_WS_SUBSCRIPTIONS=80`)
+        with explicit socket `.unsubscribe()` cleanup (`U-231`).
         """
         if not symbols:
             return
 
         from backend.services.market_data import MarketDataService
 
-        new_fyers_symbols = []
+        new_fyers_symbols: List[str] = []
+        evicted_symbols: List[str] = []
+        now_m = time.monotonic()
+
         async with self._lock:
+            default_set = set(self._default_indices)
+            # Ensure _sub_lru stays synced if external tests mutate _subscribed_symbols directly
+            for existing in list(self._subscribed_symbols):
+                if existing not in self._sub_lru:
+                    self._sub_lru[existing] = now_m
+
             for s in symbols:
                 if not s:
                     continue
@@ -1012,19 +1098,84 @@ class FyersStreamService:
                 yf_sym = self._to_cache_symbol(f_sym)
                 self._symbol_map[f_sym] = yf_sym
 
-                if f_sym not in self._subscribed_symbols:
-                    if len(self._subscribed_symbols) >= MAX_WS_SUBSCRIPTIONS:
-                        default_set = set(self._default_indices)
-                        evictable = [x for x in self._subscribed_symbols if x not in default_set]
-                        if evictable:
-                            self._subscribed_symbols.discard(evictable[0])
-                    if len(self._subscribed_symbols) < MAX_WS_SUBSCRIPTIONS:
-                        self._subscribed_symbols.add(f_sym)
-                        new_fyers_symbols.append(f_sym)
+                if f_sym in self._subscribed_symbols:
+                    self._sub_lru[f_sym] = now_m
+                    self._sub_lru.move_to_end(f_sym)
+                    continue
 
-        # If currently connected to Fyers, send subscription packets non-blockingly
-        if new_fyers_symbols and self._socket and self.is_connected:
-            await self._subscribe_chunks(new_fyers_symbols)
+                while len(self._subscribed_symbols) >= MAX_WS_SUBSCRIPTIONS:
+                    victim = next(
+                        (
+                            k for k in self._sub_lru.keys()
+                            if k not in default_set and k != self._active_depth_symbol
+                        ),
+                        None,
+                    )
+                    if victim is None:
+                        break
+                    self._sub_lru.pop(victim, None)
+                    self._subscribed_symbols.discard(victim)
+                    self._symbol_map.pop(victim, None)
+                    evicted_symbols.append(victim)
+
+                if len(self._subscribed_symbols) < MAX_WS_SUBSCRIPTIONS:
+                    self._subscribed_symbols.add(f_sym)
+                    self._sub_lru[f_sym] = now_m
+                    self._sub_lru.move_to_end(f_sym)
+                    new_fyers_symbols.append(f_sym)
+
+        if self._socket and self.is_connected:
+            if evicted_symbols and hasattr(self._socket, "unsubscribe"):
+                try:
+                    from backend.core.executors import run_in_fast_executor
+                    await asyncio.wait_for(
+                        run_in_fast_executor(self._socket.unsubscribe, symbols=evicted_symbols, data_type="SymbolUpdate"),
+                        timeout=3.0,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Fyers WS LRU unsubscribe skipped: {exc}")
+            if new_fyers_symbols:
+                await self._subscribe_chunks(new_fyers_symbols)
+
+    async def subscribe_active_depth(self, symbol: str) -> None:
+        """
+        Subscribe `DepthUpdate` strictly for `<= 1` active chart scrip at a time (`U-185`),
+        auto-unsubscribing the prior chart scrip to satisfy Fyers' single-depth/TBT discipline.
+        """
+        if not symbol:
+            return
+        from backend.services.market_data import MarketDataService
+
+        f_sym = MarketDataService._normalise_symbol(symbol)
+        if not f_sym or f_sym.endswith("-INDEX") or f_sym in self._invalid_symbols:
+            return
+
+        await self.subscribe_symbols([symbol])
+        prev_sym: Optional[str] = None
+        async with self._lock:
+            if self._active_depth_symbol == f_sym:
+                return
+            prev_sym = self._active_depth_symbol
+            self._active_depth_symbol = f_sym
+
+        if self._socket and self.is_connected:
+            from backend.core.executors import run_in_fast_executor
+            if prev_sym and hasattr(self._socket, "unsubscribe"):
+                try:
+                    await asyncio.wait_for(
+                        run_in_fast_executor(self._socket.unsubscribe, symbols=[prev_sym], data_type="DepthUpdate"),
+                        timeout=2.5,
+                    )
+                except Exception:
+                    pass
+            if hasattr(self._socket, "subscribe"):
+                try:
+                    await asyncio.wait_for(
+                        run_in_fast_executor(self._socket.subscribe, symbols=[f_sym], data_type="DepthUpdate"),
+                        timeout=3.0,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Fyers DepthUpdate subscribe skipped for {f_sym}: {exc}")
 
     async def stop(self) -> None:
         """

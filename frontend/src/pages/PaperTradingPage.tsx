@@ -253,6 +253,23 @@ export default function PaperTradingPage() {
                         <td><span className="badge" style={{ fontSize: 10.5, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>{t.product_type}</span></td>
                         <td>
                           <div className="mono" style={{ fontWeight: 600 }}>{t.symbol}</div>
+                          {(t.strategy_name || t.instrument_type || t.margin_blocked) && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 2, fontSize: 10 }}>
+                              {t.instrument_type && t.instrument_type !== 'EQUITY' && (
+                                <span style={{ padding: '1px 5px', borderRadius: 4, background: 'rgba(59, 130, 246, 0.14)', color: 'var(--color-accent-blue)', fontWeight: 700 }}>
+                                  {t.instrument_type}{t.lots ? ` · ${t.lots}L` : ''}
+                                </span>
+                              )}
+                              {t.strategy_name && (
+                                <span style={{ padding: '1px 5px', borderRadius: 4, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)', color: 'var(--color-text-secondary)' }}>
+                                  {t.strategy_name}
+                                </span>
+                              )}
+                              {t.margin_blocked > 0 && (
+                                <span className="mono" style={{ color: 'var(--color-text-muted)' }}>Margin {formatINR(t.margin_blocked)}</span>
+                              )}
+                            </div>
+                          )}
                           {(t.stop_loss || t.target_1 || t.target_price || t.ratchet_stage) && (
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2, fontSize: 10.5 }}>
                               {t.ratchet_stage && t.ratchet_stage !== 'INITIAL' && (

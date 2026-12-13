@@ -34,6 +34,9 @@ export interface MarketDepthData {
   simulated_buy_ratio?: number;
   simulated_sell_ratio?: number;
   simulated_spread?: number;
+  obi?: number;
+  micro_price?: number;
+  wall_signal?: string;
 }
 
 interface MarketDepthWidgetProps {
@@ -562,6 +565,8 @@ export default function MarketDepthWidget({
             fontSize: 11,
             fontWeight: 700,
             marginBottom: 4,
+            flexWrap: 'wrap',
+            gap: 6,
           }}
         >
           {isMarketClosed && !previewPracticeDepth ? (
@@ -573,6 +578,9 @@ export default function MarketDepthWidget({
               <span style={{ color: '#387ed1' }}>Buyers: {buyRatio}%</span>
               <span style={{ color: 'var(--color-text-muted, #787b86)' }}>
                 Spread: ₹{spreadVal} ({spreadPctVal}%)
+                {typeof depth?.obi === 'number' ? ` · OBI ${depth.obi >= 0 ? '+' : ''}${depth.obi.toFixed(2)}` : ''}
+                {typeof depth?.micro_price === 'number' && depth.micro_price > 0 ? ` · μ₹${depth.micro_price.toFixed(2)}` : ''}
+                {depth?.wall_signal && depth.wall_signal !== 'BALANCED' ? ` · ${depth.wall_signal}` : ''}
               </span>
               <span style={{ color: '#df514c' }}>Sellers: {sellRatio}%</span>
             </>

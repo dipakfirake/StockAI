@@ -23,6 +23,7 @@ export default function BacktestPage() {
   const [form, setForm] = useLocalStorage('backtest_form', {
     symbol: 'RELIANCE.NS',
     strategy: 'rsi_mean_reversion',
+    timeframe: '1d',
     start_date: '2022-01-01',
     end_date: '2024-12-31',
     initial_capital: '100000',
@@ -55,6 +56,7 @@ export default function BacktestPage() {
       const res = await backtestApi.run({
         symbol: form.symbol.toUpperCase(),
         strategy: form.strategy,
+        timeframe: form.timeframe || '1d',
         params,
         start_date: form.start_date,
         end_date: form.end_date,
@@ -132,6 +134,14 @@ export default function BacktestPage() {
                 value={form.symbol} 
                 onChange={(val) => setForm({ ...form, symbol: val })} 
               />
+            </div>
+            <div>
+              <label style={{ fontSize: 12, color: 'var(--color-text-muted)', marginBottom: 4, display: 'block' }}>Replay Timeframe</label>
+              <select className="input" value={form.timeframe || '1d'} onChange={e => setForm({ ...form, timeframe: e.target.value })}>
+                <option value="1d">1D Daily Swing</option>
+                <option value="15m">15m Intraday Replay (15:20 Square-Off)</option>
+                <option value="5m">5m Intraday Replay (15:20 Square-Off)</option>
+              </select>
             </div>
             <div>
               <label style={{ fontSize: 12, color: 'var(--color-text-muted)', marginBottom: 4, display: 'block' }}>Strategy</label>

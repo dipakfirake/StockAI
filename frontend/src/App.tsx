@@ -126,6 +126,8 @@ export default function App() {
                   <Route path="/heatmap" element={<ProtectedRoute><HeatmapPage /></ProtectedRoute>} />
                   <Route path="/options" element={<ProtectedRoute><OptionsChainPage /></ProtectedRoute>} />
                   <Route path="/options/:symbol" element={<ProtectedRoute><OptionsChainPage /></ProtectedRoute>} />
+                  <Route path="/futures" element={<ProtectedRoute><OptionsChainPage initialView="FUTURES" /></ProtectedRoute>} />
+                  <Route path="/futures/:symbol" element={<ProtectedRoute><OptionsChainPage initialView="FUTURES" /></ProtectedRoute>} />
                   <Route path="/smc-watchlist" element={<ProtectedRoute><SMCWatchlist /></ProtectedRoute>} />
                   <Route path="/alerts" element={<ProtectedRoute><AlertsPage /></ProtectedRoute>} />
                   <Route path="/paper-trading" element={<ProtectedRoute><PaperTradingPage /></ProtectedRoute>} />

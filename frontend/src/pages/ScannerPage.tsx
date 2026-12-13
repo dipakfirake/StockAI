@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { stocksApi } from '../services/api'
+import { stocksApi, scannerApi } from '../services/api'
 import api from '../services/api'
 import { Search, Filter, Activity, BarChart2, Plus, Trash2 } from 'lucide-react'
 import { useLocalStorage } from '../hooks/useLocalStorage'
@@ -33,13 +33,73 @@ export default function ScannerPage() {
   // Persisted filter state — restores on page revisit
   const [selectedRule, setSelectedRule] = useLocalStorage('scanner_rule', SCANNER_RULES[0].id)
   const [selectedSector, setSelectedSector] = useLocalStorage('scanner_sector', SECTORS[0].id)
-  const [scanMode, setScanMode] = useLocalStorage<'basic' | 'custom'>('scanner_mode', 'basic')
+  const [scanMode, setScanMode] = useLocalStorage<'basic' | 'custom' | 'intraday' | 'futures' | 'options' | 'smc15m'>('scanner_mode', 'basic')
   const [timeframe, setTimeframe] = useLocalStorage('scanner_timeframe', '1d')
   const [customConditions, setCustomConditions] = useState([{ indicator: 'rsi_14', operator: '<', value: '30' }])
 
   const [results, setResults] = useState<any[]>([])
   const [loading, setLoading] = useState(false)
   const [scannedCount, setScannedCount] = useState(0)
+  const [scanMeta, setScanMeta] = useState<any>(null)
+
+  async function handleModeScan(nextMode: 'intraday' | 'futures' | 'options' | 'smc15m') {
+    setScanMode(nextMode)
+    setLoading(true)
+    setResults([])
+    setScanMeta(null)
+    try {
+      let response: any
+      if (nextMode === 'intraday') {
+        response = await scannerApi.getIntraday(12)
+        const items = response.data?.items || response.data?.setups || []
+        setScanMeta({
+          market_day_type: response.data?.market_day_type,
+          intraday_breadth: response.data?.intraday_breadth,
+        })
+        setResults(items.map((x: any) => ({
+          symbol: x.symbol,
+          rule: `${x.signal || 'SETUP'} · ${x.gap_regime || 'NORMAL'}`,
+          detail: `RVOL ${x.tod_rvol ?? '—'}x · RS ${x.rs_vs_nifty_1h ?? '—'}% · VWAP ${x.vwap_bands?.vwap ?? '—'} · CPR ${x.cpr?.width_pct ?? '—'}%`,
+          actionRoute: '/chart',
+        })))
+        setScannedCount(items.length)
+      } else if (nextMode === 'futures') {
+        response = await scannerApi.getFutures(12)
+        const items = response.data?.items || []
+        setResults(items.map((x: any) => ({
+          symbol: x.symbol,
+          rule: x.oi_quadrant || x.rollover_signal || 'FUTURES',
+          detail: `Basis ${x.basis_pct ?? 0}% · CoC ${x.cost_of_carry_annual_pct ?? 0}% · 3D OI ${x.oi_3d_pct ?? 0}%`,
+          actionRoute: '/futures',
+        })))
+        setScannedCount(items.length)
+      } else if (nextMode === 'options') {
+        response = await scannerApi.getOptions(10)
+        const items = response.data?.items || []
+        setResults(items.map((x: any) => ({
+          symbol: x.symbol,
+          rule: `${x.verdict || x.vol_edge?.signal || 'OPTIONS'}${x.fno_ban_active ? ' · BAN' : ''}`,
+          detail: `PCR ${x.pcr ?? '—'} · IVR ${x.iv_rank ?? '—'}% · Max Pain ${x.max_pain ?? '—'}`,
+          actionRoute: '/options',
+        })))
+        setScannedCount(items.length)
+      } else {
+        response = await scannerApi.getInstitutional('15m', 20)
+        const items = response.data?.items || response.data?.zones || []
+        setResults(items.map((x: any) => ({
+          symbol: x.symbol,
+          rule: `15m ${x.zone_type || x.bias || 'SMC'}`,
+          detail: `Zone ${x.zone_low ?? '—'}–${x.zone_high ?? '—'} · Score ${x.score ?? '—'}`,
+          actionRoute: '/chart',
+        })))
+        setScannedCount(items.length)
+      }
+    } catch (err) {
+      console.error('Mode scan failed:', err)
+    } finally {
+      setLoading(false)
+    }
+  }
 
   async function handleScan(e: React.FormEvent) {
     e.preventDefault()
@@ -84,11 +144,22 @@ export default function ScannerPage() {
       </div>
 
       <div className="card" style={{ marginBottom: 20 }}>
-        <div style={{ display: 'flex', gap: 10, marginBottom: 16, borderBottom: '1px solid var(--color-border)', paddingBottom: 14, flexWrap: 'wrap' }}>
-          <button type="button" onClick={() => setScanMode('basic')} className={`btn ${scanMode === 'basic' ? 'btn-primary' : 'btn-ghost'}`}>Presets</button>
-          <button type="button" onClick={() => setScanMode('custom')} className={`btn ${scanMode === 'custom' ? 'btn-primary' : 'btn-ghost'}`}>Custom Rules</button>
+        <div className="mobile-scroll-tabs" style={{ display: 'flex', gap: 8, marginBottom: 16, borderBottom: '1px solid var(--color-border)', paddingBottom: 14, flexWrap: 'wrap' }}>
+          <button type="button" onClick={() => setScanMode('basic')} className={`btn ${scanMode === 'basic' ? 'btn-primary' : 'btn-ghost'} no-shrink`}>Presets</button>
+          <button type="button" onClick={() => setScanMode('custom')} className={`btn ${scanMode === 'custom' ? 'btn-primary' : 'btn-ghost'} no-shrink`}>Custom Rules</button>
+          <button type="button" onClick={() => handleModeScan('intraday')} className={`btn ${scanMode === 'intraday' ? 'btn-primary' : 'btn-ghost'} no-shrink`}>Intraday MTF</button>
+          <button type="button" onClick={() => handleModeScan('futures')} className={`btn ${scanMode === 'futures' ? 'btn-primary' : 'btn-ghost'} no-shrink`}>Futures OI</button>
+          <button type="button" onClick={() => handleModeScan('options')} className={`btn ${scanMode === 'options' ? 'btn-primary' : 'btn-ghost'} no-shrink`}>Options Vol-Edge</button>
+          <button type="button" onClick={() => handleModeScan('smc15m')} className={`btn ${scanMode === 'smc15m' ? 'btn-primary' : 'btn-ghost'} no-shrink`}>SMC 15m FVG</button>
         </div>
+
+        {scanMeta?.market_day_type && (
+          <div className="mono" style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginBottom: 12 }}>
+            Day Type: <strong>{scanMeta.market_day_type}</strong> · A/D Ratio: <strong>{scanMeta.intraday_breadth?.ad_ratio ?? '—'}</strong> ({scanMeta.intraday_breadth?.advances ?? 0}A / {scanMeta.intraday_breadth?.declines ?? 0}D)
+          </div>
+        )}
         
+        {(scanMode === 'basic' || scanMode === 'custom') && (
         <form onSubmit={handleScan} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {scanMode === 'basic' ? (
             <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
@@ -223,6 +294,7 @@ export default function ScannerPage() {
             </button>
           </div>
         </form>
+        )}
       </div>
 
       {loading && (
@@ -266,11 +338,11 @@ export default function ScannerPage() {
                         <td style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>{r.detail}</td>
                         <td style={{ textAlign: 'right' }}>
                           <button
-                            onClick={() => navigate('/chart', { state: { symbol: r.symbol } })}
+                            onClick={() => navigate(r.actionRoute || '/chart', { state: { symbol: r.symbol } })}
                             className="btn btn-secondary"
                             style={{ fontSize: 12, padding: '5px 12px' }}
                           >
-                            Chart
+                            {r.actionRoute === '/options' ? 'Chain' : r.actionRoute === '/futures' ? 'Futures' : 'Chart'}
                           </button>
                         </td>
                       </tr>

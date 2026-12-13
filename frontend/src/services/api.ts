@@ -301,6 +301,20 @@ export const paperTradingApi = {
       invalidateSwrCache('portfolio:')
       return res
     }),
+  placeBasketOrder: (data: {
+    underlying: string;
+    strategy_name: string;
+    legs: Array<{ action: 'BUY' | 'SELL'; type: 'CE' | 'PE' | 'FUT'; strike: number; price?: number; ratio?: number }>;
+    lots: number;
+    product_type?: string;
+    expiry_date?: string;
+    idempotency_key?: string;
+  }) =>
+    api.post('/paper-trades/basket', data).then((res) => {
+      invalidateSwrCache('paper-trades:')
+      invalidateSwrCache('portfolio:')
+      return res
+    }),
 }
 
 // ===== Portfolio endpoints =====
@@ -345,12 +359,30 @@ export const marketApi = {
   getBreadth: () => swrFetch('market:breadth', () => api.get('/market/breadth'), { ttlMs: 30000 }),
   getFiiDii: () => swrFetch('market:fii-dii', () => api.get('/market/fii-dii'), { ttlMs: 30000 }),
   getHeatmap: () => swrFetch('market:heatmap', () => api.get('/market/heatmap'), { ttlMs: 20000 }),
-  getOptions: (symbol: string) =>
+  getOptions: (symbol: string, expiry?: string) =>
     swrFetch(
-      `market:options:${encodeSymbol(symbol)}`,
-      () => api.get(`/market/options/${encodeSymbol(symbol)}`),
+      `market:options:${encodeSymbol(symbol)}:${expiry || 'NEAREST'}`,
+      () => api.get(`/market/options/${encodeSymbol(symbol)}`, { ...(expiry ? { params: { expiry } } : {}) }),
       { ttlMs: 15000 },
     ),
+  getOptionsGex: (symbol: string, expiry?: string) =>
+    swrFetch(
+      `market:options-gex:${encodeSymbol(symbol)}:${expiry || 'NEAREST'}`,
+      () => api.get(`/market/options/${encodeSymbol(symbol)}/gex`, { ...(expiry ? { params: { expiry } } : {}) }),
+      { ttlMs: 15000 },
+    ),
+  computeOptionsPayoff: (data: {
+    symbol: string;
+    spot_price: number;
+    legs: Array<{ action: 'BUY' | 'SELL'; type: 'CE' | 'PE'; strike: number; price: number; ratio?: number }>;
+    days_to_expiry: number;
+    iv_pct: number;
+    lot_size?: number;
+    lots?: number;
+    dividend_yield?: number;
+  }) => api.post('/market/options/payoff', data),
+  getFnoBanList: () =>
+    swrFetch('market:fno-ban', () => api.get('/market/options/ban-list'), { ttlMs: 60000 }),
   getFutures: (symbol: string, daysToExpiry = 15) =>
     api.get(`/market/futures/${encodeSymbol(symbol)}`, { params: { days_to_expiry: daysToExpiry } }),
   getScreener: (sector?: string, forceRefresh = false) =>
@@ -562,6 +594,8 @@ export const scannerApi = {
   getIntraday: (limit = 12) => api.get('/scanner/intraday', { params: { limit } }),
   getFutures: (limit = 12) => api.get('/scanner/futures', { params: { limit } }),
   getOptions: (limit = 10) => api.get('/scanner/options', { params: { limit } }),
+  getInstitutional: (timeframe = '1d', limit = 20) =>
+    api.get('/scanner/institutional', { params: { timeframe, limit } }),
 }
 
 /**

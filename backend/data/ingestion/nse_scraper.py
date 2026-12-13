@@ -581,5 +581,89 @@ class NSEScraper:
             logger.error(f"Failed to fetch corporate actions for {symbol}: {e}")
             return None
 
+    @staticmethod
+    async def fetch_fno_ban_and_mwpl() -> dict:
+        """
+        Fetch NSE F&O Security Ban (`fo_secban.csv`) & MWPL utilization (`U-156`),
+        caching aggressively (`6h` market hours / `18h` off-hours) with PostgreSQL fallback.
+        """
+        cache_key = "market:fno_ban:v1"
+        cached = await cache_get(cache_key)
+        if isinstance(cached, dict) and "ban_symbols" in cached:
+            return cached
+
+        from backend.data.ingestion.bhavcopy_service import parse_nse_fno_ban_payload
+        import os as _os
+
+        ban_map: dict[str, dict] = {}
+        source = "DB_MWPL_FALLBACK"
+
+        if not _os.getenv("PYTEST_CURRENT_TEST"):
+            urls = (
+                "https://nsearchives.nseindia.com/content/fo/fo_secban.csv",
+                f"{NSE_API_URL}/fo-combine-oi",
+            )
+            try:
+                session = await NSEScraper.get_session()
+                for u in urls:
+                    try:
+                        async with session.get(u, timeout=4.0) as resp:
+                            if resp.status == 200:
+                                txt = await resp.text()
+                                parsed = parse_nse_fno_ban_payload(txt)
+                                for k, v in parsed.items():
+                                    cur = ban_map.get(k, {})
+                                    ban_map[k] = {
+                                        "symbol": k,
+                                        "in_ban": bool(cur.get("in_ban") or v.get("in_ban")),
+                                        "mwpl_used_pct": max(float(cur.get("mwpl_used_pct") or 0.0), float(v.get("mwpl_used_pct") or 0.0)),
+                                        "mwpl": max(int(cur.get("mwpl") or 0), int(v.get("mwpl") or 0)),
+                                    }
+                                if parsed:
+                                    source = "NSE_FO_SECBAN"
+                    except Exception:
+                        continue
+            except Exception as exc:
+                logger.debug(f"[NSE Ban] Fetch skipped: {exc}")
+
+        if not ban_map and not _os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from backend.core.database import AsyncSessionLocal
+                from backend.models.market_foundations import FuturesDailyBar
+                from sqlalchemy import select
+                async with AsyncSessionLocal() as db:
+                    rows = (
+                        await db.execute(
+                            select(FuturesDailyBar.underlying, FuturesDailyBar.mwpl_used_pct, FuturesDailyBar.mwpl)
+                            .where(FuturesDailyBar.mwpl_used_pct >= 80.0)
+                            .order_by(FuturesDailyBar.trade_date.desc())
+                            .limit(80)
+                        )
+                    ).all()
+                    for sym, pct, mwpl_v in rows:
+                        if sym not in ban_map:
+                            p_val = float(pct or 0.0)
+                            ban_map[sym] = {
+                                "symbol": sym,
+                                "in_ban": p_val >= 95.0,
+                                "mwpl_used_pct": round(p_val, 2),
+                                "mwpl": int(mwpl_v or 0),
+                            }
+            except Exception:
+                pass
+
+        ban_symbols = sorted([k for k, v in ban_map.items() if v.get("in_ban")])
+        near_ban_symbols = sorted([k for k, v in ban_map.items() if not v.get("in_ban") and float(v.get("mwpl_used_pct") or 0.0) >= 80.0])
+        payload = {
+            "ban_symbols": ban_symbols,
+            "near_ban_symbols": near_ban_symbols,
+            "mwpl_map": ban_map,
+            "source": source,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        ttl = 21600 if NSEScraper.is_market_open() else 64800
+        await cache_set(cache_key, payload, ttl=ttl)
+        return payload
+
 
 nse_scraper = NSEScraper()
