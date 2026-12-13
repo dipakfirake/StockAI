@@ -1740,19 +1740,28 @@ class SwingAuditService:
             }
 
     @staticmethod
-    async def recalculate_active_cycle(db: AsyncSession, reset_exited: bool = True) -> Dict[str, Any]:
+    async def recalculate_active_cycle(
+        db: AsyncSession,
+        reset_exited: bool = True,
+        cycle_number: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """
-        Recalculates the active audit cycle from scratch.
+        Recalculates the active audit cycle (or a specific historical cycle_number) from scratch.
         Resets prematurely exited / lookahead-corrupted records back to IN_PROGRESS so the
         clean chronological state-isolated engine evaluates every day accurately.
         """
         await ensure_swing_audit_schema(db)
-        cycle = await SwingAuditService.get_or_create_active_cycle(db)
+        if cycle_number is not None:
+            stmt = select(SwingTradeAuditCycle).where(SwingTradeAuditCycle.cycle_number == int(cycle_number))
+            cycle = (await db.execute(stmt)).scalars().first()
+        else:
+            cycle = await SwingAuditService.get_or_create_active_cycle(db)
         if not cycle:
             return {"status": "no_cycle", "updated_count": 0}
 
         cycle_id = cycle.id
         cycle_number = cycle.cycle_number
+        was_completed = str(getattr(cycle, "status", "") or "").upper() == "COMPLETED"
 
         if reset_exited:
             try:
@@ -1787,7 +1796,19 @@ class SwingAuditService:
                 logger.warning(f"Error resetting active cycle audits: {reset_err}")
                 await db.rollback()
 
-        return await SwingAuditService.update_daily_prices(db, cycle_id=cycle_id)
+        res = await SwingAuditService.update_daily_prices(db, cycle_id=cycle_id)
+        if was_completed and res.get("excel_file_path") and not _is_mock_session(db):
+            try:
+                src_xl = Path(res["excel_file_path"])
+                archive_xl = get_audit_dir() / f"Swing_Trade_Audit_Cycle_{cycle_number}_(Final).xlsx"
+                if src_xl.exists() and src_xl.resolve() != archive_xl.resolve():
+                    shutil.copyfile(src_xl, archive_xl)
+                    cycle.excel_file_path = str(archive_xl)
+                    await db.commit()
+                    res["excel_file_path"] = str(archive_xl)
+            except Exception as arch_err:
+                logger.debug(f"Completed cycle archive sync skipped: {arch_err}")
+        return res
 
     @staticmethod
     async def rollover_to_next_cycle(

@@ -6827,3 +6827,5 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_audit_cycle_rollover_and_dedup.py backend/tests/test_swing_audit.py backend/tests/test_phase4_evals.py -q`: **`38 passed, 2 warnings in 100.83s` (`0` failed; `54 / 54` evals passed)**.
 - **Next Safe Step:**
   - User commits & pushes changes (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `54 54 0` evals & `/api/health`.
+
+- **Historical Cycle Recalculation Update (15:43 IST):** Added `cycle_number: Optional[int] = None` to `SwingAuditService.recalculate_active_cycle()` in `swing_audit_service.py` so Cycle #1 and Cycle #2 can be recalculated cleanly and have their `Swing_Trade_Audit_Cycle_{N}_(Final).xlsx` archives regenerated; `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_audit_cycle_rollover_and_dedup.py -q` → **`13 passed in 25.25s` (`0` failed)**.
