@@ -268,6 +268,10 @@ export default function BacktestPage() {
                   { label: 'Profit Factor', value: metrics.profit_factor === Infinity ? '∞' : metrics.profit_factor, color: metrics.profit_factor > 1.5 ? 'var(--color-bullish)' : metrics.profit_factor > 1 ? 'var(--color-neutral)' : 'var(--color-bearish)' },
                   { label: 'Expectancy / Trade', value: metrics.expectancy_per_trade ? `₹${metrics.expectancy_per_trade.toLocaleString('en-IN')}` : '₹0', color: (metrics.expectancy_per_trade || 0) > 0 ? 'var(--color-bullish)' : 'var(--color-bearish)' },
                   { label: 'Payoff Ratio', value: metrics.win_loss_ratio ? `${metrics.win_loss_ratio}x` : '—', color: (metrics.win_loss_ratio || 0) >= 1.5 ? 'var(--color-bullish)' : 'var(--color-neutral)' },
+                  ...(typeof metrics.mc_p95_max_dd_pct === 'number' ? [
+                    { label: 'MC P95 Max DD', value: `-${metrics.mc_p95_max_dd_pct}%`, color: 'var(--color-bearish)' },
+                    { label: 'Ulcer Index', value: metrics.ulcer_index ?? 0, color: 'var(--color-text-primary)' },
+                  ] : []),
                 ].map((m, i) => (
                   <div key={i} className="card" style={{ padding: '12px 16px', opacity: metrics.total_trades === 0 ? 0.5 : 1 }}>
                     <div style={{ fontSize: 11, color: 'var(--color-text-muted)', marginBottom: 4 }}>{m.label}</div>

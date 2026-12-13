@@ -814,6 +814,13 @@ class FinancialRAGService:
             temperature=0.2
         )
 
+        from datetime import datetime, timezone
+        citation_meta = {
+            "data_source": context.get("source") or "Market Cache / Quantitative Engine",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "disclaimer": "Educational market analysis only — not financial advice.",
+        }
+
         if groq_res and groq_res.get("content"):
             safe_content = sanitize_ai_output(groq_res["content"])
             resp = {
@@ -828,6 +835,7 @@ class FinancialRAGService:
                 "groq_active": True,
                 "cached": False,
                 "quota": quota,
+                "citation": citation_meta,
             }
             if is_cacheable:
                 await cache_manager.set(cache_key, resp, ttl=300)
@@ -844,6 +852,7 @@ class FinancialRAGService:
             "groq_active": False,
             "cached": False,
             "quota": quota,
+            "citation": citation_meta,
         }
         if cache_key and context.get("cmp", 0) > 0:
             await cache_manager.set(cache_key, resp, ttl=300)

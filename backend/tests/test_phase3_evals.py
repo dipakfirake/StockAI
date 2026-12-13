@@ -13,5 +13,5 @@ async def test_phase3_eval_suite_all_pass():
     assert res["evals_passed"] == 8, f"Failed Phase 3 evals: {failed}"
 
     combined = await run_all_evals_suite()
-    assert combined["total_evals"] == 42
-    assert combined["evals_passed"] == 42
+    assert combined["total_evals"] >= 42
+    assert combined["evals_passed"] == combined["total_evals"]

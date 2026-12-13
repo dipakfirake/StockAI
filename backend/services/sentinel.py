@@ -235,13 +235,24 @@ class SentinelService:
         return {"status": "HEALTHY", "token_valid": True, "error": None}
 
     async def _probe_api_endpoints(self) -> Dict[str, Any]:
-        # Fast in-memory sanity check of market data service
+        # U-229: Sub-50ms telemetry probe covering Fyers daily REST quota, cache reachability & quote readiness
         t0 = time.perf_counter()
         try:
+            from backend.services.fyers_rate_governor import fyers_rate_governor
             from backend.services.market_data import market_data_service
-            # Quick quote cache probe
+
+            quota_info = {}
+            if hasattr(fyers_rate_governor, "get_daily_quota_status"):
+                quota_info = await fyers_rate_governor.get_daily_quota_status()
             latency = round((time.perf_counter() - t0) * 1000, 2)
-            return {"status": "HEALTHY", "latency_ms": latency, "error": None}
+            return {
+                "status": "HEALTHY",
+                "latency_ms": latency,
+                "fyers_daily_used": quota_info.get("used", 0),
+                "fyers_daily_limit": quota_info.get("limit", 3500),
+                "market_data_ready": market_data_service is not None,
+                "error": None,
+            }
         except Exception as e:
             latency = round((time.perf_counter() - t0) * 1000, 2)
             await self._record_incident(

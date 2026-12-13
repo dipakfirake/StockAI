@@ -333,7 +333,36 @@ class BacktestEngine:
         else:
             profit_factor = 0.0
 
-        # Institutional metrics: Expectancy, Payoff Ratio, Streak Tracking
+        # Institutional metrics: Expectancy, Payoff Ratio, Streak Tracking, Ulcer Index & Monte Carlo Bootstrap (U-218)
+        ulcer_index = 0.0
+        if equity_curve:
+            eq_s = pd.Series([e["equity"] for e in equity_curve], dtype=float)
+            dd_s = ((eq_s - eq_s.cummax()) / eq_s.cummax().replace(0, np.nan) * 100.0).fillna(0.0)
+            ulcer_index = float(np.sqrt(np.mean(np.square(dd_s))))
+
+        mc_p95_dd = abs(max_drawdown_pct)
+        mc_p_ruin = 0.0
+        mc_median_ret = total_return_pct
+        if len(pnls) >= 5 and initial_capital > 0:
+            rng = np.random.default_rng(42)
+            pnl_arr = np.asarray(pnls, dtype=float)
+            sim_dds = []
+            sim_rets = []
+            ruin_cnt = 0
+            n_sim = 500
+            for _ in range(n_sim):
+                sampled = rng.choice(pnl_arr, size=len(pnl_arr), replace=True)
+                eq_path = initial_capital + np.cumsum(sampled)
+                peaks = np.maximum.accumulate(np.insert(eq_path, 0, initial_capital))[1:]
+                dds = (peaks - eq_path) / np.maximum(peaks, 1.0) * 100.0
+                sim_dds.append(float(np.max(dds)))
+                sim_rets.append(float((eq_path[-1] - initial_capital) / initial_capital * 100.0))
+                if float(np.min(eq_path)) <= initial_capital * 0.5:
+                    ruin_cnt += 1
+            mc_p95_dd = float(np.percentile(sim_dds, 95))
+            mc_p_ruin = float(ruin_cnt / n_sim * 100.0)
+            mc_median_ret = float(np.median(sim_rets))
+
         max_consec_wins = 0
         max_consec_losses = 0
         cur_consec_wins = 0
@@ -372,6 +401,11 @@ class BacktestEngine:
             "win_loss_ratio": round(payoff_ratio, 2),
             "max_consecutive_wins": max_consec_wins,
             "max_consecutive_losses": max_consec_losses,
+            "ulcer_index": round(ulcer_index, 3),
+            "mc_p95_max_dd_pct": round(mc_p95_dd, 2),
+            "mc_p_ruin_pct": round(mc_p_ruin, 2),
+            "mc_median_return_pct": round(mc_median_ret, 2),
+            "survivorship_bias_note": "Point-in-time constituent changes prior to listing/delisting are not modeled; interpret >5y backtests conservatively.",
             "final_equity": round(final_equity, 2),
         }
 
@@ -768,8 +802,8 @@ class BacktestEngine:
         rr_multiplier = float(params.get("risk_reward", 2.5))
         min_gap_pct = float(params.get("gap_pct", 0.3))
 
-        df["ema_50"] = EMAIndicator(df["Close"], window=min(50, max(10, len(df) // 4))).ema_indicator()
-        df["ema_200"] = EMAIndicator(df["Close"], window=min(200, max(20, len(df) // 2))).ema_indicator()
+        df["ema_50"] = EMAIndicator(df["Close"], window=min(50, len(df))).ema_indicator()
+        df["ema_200"] = EMAIndicator(df["Close"], window=min(200, len(df))).ema_indicator()
         df["atr"] = AverageTrueRange(high=df["High"], low=df["Low"], close=df["Close"], window=14).average_true_range()
         df = df.dropna()
 
@@ -801,12 +835,25 @@ class BacktestEngine:
                         "created_idx": i,
                     })
 
-            # 2. Check position exits
+            # 2. Check position exits (Conservative SL-First Ordering U-215)
             if position is not None:
-                if high_price >= position["target"]:
+                if low_price <= position["sl"]:
+                    exit_p = position["sl"] * (1 - slippage_pct)
+                    pnl = (exit_p - position["entry"]) * position["qty"] - commission * 2
+                    equity = max(0.0, equity + pnl)
+                    trades.append({
+                        "entry": position["entry"],
+                        "exit": exit_p,
+                        "pnl": pnl,
+                        "entry_date": position["entry_date"],
+                        "exit_date": ts.isoformat(),
+                        "outcome": "SL_HIT",
+                    })
+                    position = None
+                elif high_price >= position["target"]:
                     exit_p = position["target"] * (1 - slippage_pct)
                     pnl = (exit_p - position["entry"]) * position["qty"] - commission * 2
-                    equity += pnl
+                    equity = max(0.0, equity + pnl)
                     trades.append({
                         "entry": position["entry"],
                         "exit": exit_p,
@@ -814,19 +861,6 @@ class BacktestEngine:
                         "entry_date": position["entry_date"],
                         "exit_date": ts.isoformat(),
                         "outcome": "TARGET_HIT",
-                    })
-                    position = None
-                elif low_price <= position["sl"]:
-                    exit_p = position["sl"] * (1 - slippage_pct)
-                    pnl = (exit_p - position["entry"]) * position["qty"] - commission * 2
-                    equity += pnl
-                    trades.append({
-                        "entry": position["entry"],
-                        "exit": exit_p,
-                        "pnl": pnl,
-                        "entry_date": position["entry_date"],
-                        "exit_date": ts.isoformat(),
-                        "outcome": "STOP_LOSS",
                     })
                     position = None
 

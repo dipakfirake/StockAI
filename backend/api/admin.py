@@ -786,3 +786,35 @@ async def run_dr_verification_drill(admin: User = Depends(require_admin_stepup))
     )
     return drill
 
+
+@router.get("/models/scorecard")
+async def get_models_scorecard(admin: User = Depends(require_admin)):
+    """U-238: Unified Model Ops & Strategy OOS Scorecard (AUC, Brier, PF, Queue B, Fyers REST quota)."""
+    import json as _json
+    from pathlib import Path as _Path
+    from backend.services.fyers_rate_governor import fyers_rate_governor
+    from backend.services.ml.queue_b_optimizer import load_queue_b_params
+
+    models_dir = _Path(__file__).resolve().parents[1] / "models"
+    reports: dict[str, Any] = {}
+    for fname in ("ensemble_oos_report.json", "intraday_report.json", "futures_report.json", "options_report.json"):
+        fp = models_dir / fname
+        if fp.exists():
+            try:
+                reports[fname.replace(".json", "")] = _json.loads(fp.read_text(encoding="utf-8"))
+            except Exception:
+                reports[fname.replace(".json", "")] = {}
+
+    quota_info = {}
+    try:
+        if hasattr(fyers_rate_governor, "get_daily_quota_status"):
+            quota_info = await fyers_rate_governor.get_daily_quota_status()
+    except Exception:
+        quota_info = {}
+
+    return {
+        "reports": reports,
+        "queue_b": load_queue_b_params(),
+        "fyers_daily_quota": quota_info,
+    }
+

@@ -425,13 +425,18 @@ export default function AdminPage() {
   const [drStatus, setDrStatus] = useState<any>(null);
   const [drBusy, setDrBusy] = useState<'backup' | 'verify' | null>(null);
   const [modelVault, setModelVault] = useState<any>(null);
+  const [modelScorecard, setModelScorecard] = useState<any>(null);
   const [vaultBusy, setVaultBusy] = useState<string | null>(null);
   const [newVaultTag, setNewVaultTag] = useState('v1.5_manual_snapshot');
 
   const fetchModelVault = async () => {
     try {
-      const res = await adminApi.getModelVaultStatus();
-      setModelVault(res.data || null);
+      const [res, scRes] = await Promise.allSettled([
+        adminApi.getModelVaultStatus(),
+        adminApi.getModelsScorecard(),
+      ]);
+      if (res.status === 'fulfilled') setModelVault(res.value.data || null);
+      if (scRes.status === 'fulfilled') setModelScorecard(scRes.value.data || null);
     } catch {
       // Optional vault panel
     }
@@ -3244,6 +3249,27 @@ export default function AdminPage() {
                 </button>
               </div>
             </div>
+
+            {modelScorecard?.reports && (
+              <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))', gap: 8, marginBottom: 12 }}>
+                <div style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(0,0,0,0.22)', fontSize: '0.75rem' }}>
+                  <div style={{ color: 'var(--color-text-muted)' }}>Equity OOS AUC / PF</div>
+                  <strong>{Number(modelScorecard.reports?.ensemble_oos_report?.oos_classification?.ensemble_calibrated?.auc_roc || 0).toFixed(4)} · PF {Number(modelScorecard.reports?.ensemble_oos_report?.oos_portfolio_net_of_cost?.profit_factor || 0).toFixed(2)}</strong>
+                </div>
+                <div style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(0,0,0,0.22)', fontSize: '0.75rem' }}>
+                  <div style={{ color: 'var(--color-text-muted)' }}>Intraday Trend OOS AUC</div>
+                  <strong>{Number(modelScorecard.reports?.intraday_report?.trend?.auc_roc || 0).toFixed(4)}</strong>
+                </div>
+                <div style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(0,0,0,0.22)', fontSize: '0.75rem' }}>
+                  <div style={{ color: 'var(--color-text-muted)' }}>Queue B Min EV / Prob</div>
+                  <strong>{modelScorecard.queue_b?.min_ev_pct_buy ?? 1.5}% · {modelScorecard.queue_b?.min_calibrated_win_prob ?? 0.54}</strong>
+                </div>
+                <div style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(0,0,0,0.22)', fontSize: '0.75rem' }}>
+                  <div style={{ color: 'var(--color-text-muted)' }}>Fyers Daily REST</div>
+                  <strong>{modelScorecard.fyers_daily_quota?.used ?? 0} / {modelScorecard.fyers_daily_quota?.limit ?? 3500}</strong>
+                </div>
+              </div>
+            )}
 
             {modelVault?.backups?.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

@@ -6769,3 +6769,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`NavBar.tsx`, `ChartPage.tsx`): `tsc --noEmit`, `eslint`, and `vite build` (`2005` modules in `16.98s`) passed.
 - **Next Safe Step:**
   - User commits and pushes Phase 2 gap closures + Phase 3 upgrades (`git push origin main`), pulls on Oracle Cloud VM, rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, verifies `42/42` evals, and authorizes **Phase 4 (`U-193`–`U-238`)** (Execution Confirmation, Partial T1/T2 + Chandelier Exits, T+1/Statutory Backtester, ONNX FinBERT NLP, and Admin Model Ops Dashboard).
+
+### Session Entry 146
+- **Timestamp:** 2026-12-13 13:26 IST
+- **User Prompt Summary:** Confirmed Phases 0–3 look good and authorized implementing **Phase 4 (`U-193`–`U-238`)**.
+- **Work Executed & Bugs Fixed:**
+  1. **Execution & Backtest Realism (`paper_trading.py`, `backtesting.py`, `BacktestPage.tsx`):** Added `BRACKET`, `TRAILING_SL`, `GTT_OCO` order types + pre-trade liquidity participation warning in `paper_trading.py`; fixed `_smc_liquidity_fvg` SL-before-Target tie-breaking & dynamic lookback mutation in `backtesting.py`; added 500x Monte Carlo bootstrap (`mc_p95_max_dd_pct`, `mc_p_ruin_pct`, `mc_median_return_pct`), `ulcer_index`, and `survivorship_bias_note` in `_compute_metrics()`, surfaced on `BacktestPage.tsx`.
+  2. **NLP, RAG, Sentinel & Admin Model Ops Scorecard (`nlp_engine.py`, `rag_service.py`, `sentinel.py`, `api/admin.py`, `api.ts`, `AdminPage.tsx`):** Added Jaccard (`>0.70`) headline deduplication + typed corporate event polarity classifier in `nlp_engine.py`; added source/timestamp/disclaimer citation metadata in `rag_service.py`; upgraded `SentinelService._probe_api_endpoints()` to check live Fyers daily REST quota; added `GET /api/admin/models/scorecard` and wired live OOS AUC/PF/Queue-B/Fyers quota cards into `AdminPage.tsx`.
+  3. **Programmatic Output Evals (`eval_harness.py`, `test_phase3_evals.py`, `test_phase4_evals.py`):** Added `EVAL-43`..`EVAL-50` (`run_phase4_eval_suite()` + `run_all_evals_suite()` `50/50`) and `/api/admin/models/scorecard` auth (`401/403`) + `200` contract tests.
+- **Verification Results (Post-Final-Edit Evidence):**
+  - `py_compile` across all modified/created Phase 4 `.py` files: exit `0`.
+  - 14-suite backend `pytest` (`test_phase0..4_evals.py` + 9 core suites): **`89 passed, 14 warnings in 141.23s` (`0` failed; `50 / 50` evals passed)**.
+  - Frontend (`api.ts`, `AdminPage.tsx`, `BacktestPage.tsx`, `NavBar.tsx`, `ChartPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 tests passed`), and `npm run build` (`2005 modules in 16.80s`) passed.
+- **Next Safe Step:**
+  - User commits all Phase 3 + Phase 4 changes (`git commit` / `git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `run_all_evals_suite()` returns `50 50 0` and `/api/health` returns `{"status":"healthy"}`.

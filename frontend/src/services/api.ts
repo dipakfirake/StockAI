@@ -498,6 +498,7 @@ export const adminApi = {
   createDrBackup: () => api.post('/admin/dr/backup'),
   verifyDrBackup: () => api.post('/admin/dr/verify'),
   getModelVaultStatus: () => api.get('/admin/models/status'),
+  getModelsScorecard: () => api.get('/admin/models/scorecard'),
   verifyModelVault: (tag: string) => api.post(`/admin/models/verify/${encodeURIComponent(tag)}`),
   backupModelVault: (tag: string, notes = '') => api.post('/admin/models/backup', { tag, notes }),
   rollbackModelVault: (tag: string) => api.post('/admin/models/rollback', { tag }),

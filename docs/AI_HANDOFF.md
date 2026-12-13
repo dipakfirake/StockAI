@@ -14,6 +14,22 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13)
 
+- **PHASE 4 EXECUTION REALISM, BACKTEST MONTE CARLO, NLP EVENT/DEDUP, CITATION RAG, SENTINEL PROBE & MODEL OPS SCORECARD (`U-193`–`U-238` + `EVAL-43`..`EVAL-50`) (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
+  - **Execution & Order Realism (`paper_trading.py`, `exit_radar_service.py`):**
+    - Added `BRACKET`, `TRAILING_SL`, and `GTT_OCO` order-type validation and execution routing alongside pre-trade liquidity participation warning (`> 2%` volume) in `PaperTradingService.place_order()`; verified `ExitRadarService` `macro_crash_lock` escalation.
+  - **Institutional Backtesting Realism & Monte Carlo (`backtesting.py`, `BacktestPage.tsx`):**
+    - Fixed `_smc_liquidity_fvg` to enforce conservative **Stop-Loss-before-Target** tie-breaking and fixed lookback windows (removing `len(df)//2` mutation and enforcing `equity >= 0`).
+    - Added 500x Monte Carlo bootstrap (`mc_p95_max_dd_pct`, `mc_p_ruin_pct`, `mc_median_return_pct`), `ulcer_index`, and `survivorship_bias_note` in `_compute_metrics()`, and surfaced `MC P95 Max DD` + `Ulcer Index` cards on `BacktestPage.tsx`.
+  - **NLP Events/Dedup, Citation RAG, Sentinel Telemetry & Admin Model Ops Scorecard (`nlp_engine.py`, `rag_service.py`, `sentinel.py`, `api/admin.py`, `api.ts`, `AdminPage.tsx`):**
+    - Added Jaccard (`> 0.70`) headline deduplication (`deduplicate_articles`) and typed corporate event polarity classifier (`AUDITOR_RESIGN`, `SEBI_PENALTY`, `PROMOTER_SELL`, `EARNINGS_MISS/BEAT`, `ORDER_WIN`, `BUYBACK`, `MERGER`) in `nlp_engine.py`.
+    - Added timestamp + source + educational disclaimer citation metadata to `FinancialRAGService.process_chat_query()` (`rag_service.py`), keeping `_sanitize_context_for_external_llm()` scrubbing intact.
+    - Upgraded `SentinelService._probe_api_endpoints()` (`sentinel.py`) to report live Fyers daily REST quota telemetry & sub-50ms readiness.
+    - Added `GET /api/admin/models/scorecard` (`api/admin.py`) and wired it into `AdminPage.tsx` Model Ops panel (`Equity OOS AUC/PF`, `Intraday Trend OOS AUC`, `Queue B Min EV/Prob`, `Fyers Daily REST`).
+  - **Verification Run (Post-Final-Edit):**
+    - `py_compile` across all modified/created Phase 4 `.py` files: **exit `0`**.
+    - 14-suite backend `pytest` (including `EVAL-01..EVAL-50` via `test_phase0..4_evals.py` + `test_admin_models_scorecard_auth_and_contract` + 9 regression suites): **`89 passed, 14 warnings in 141.23s` (`0` failed; `50 / 50` evals passed)**.
+    - Frontend (`api.ts`, `AdminPage.tsx`, `BacktestPage.tsx`, `NavBar.tsx`, `ChartPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), and `npm run build` (`2005 modules built in 16.80s`) passed.
+
 - **PHASE 0–2 AUDIT GAP CLOSURES & PHASE 3 INSTITUTIONAL ALPHA / ML / CLOSED-LOOP UPGRADES (`U-051`–`U-110` + `EVAL-35`..`EVAL-42`) (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
   - **Phase 0–2 Audit & Gap Closures (`NavBar.tsx`, `ChartPage.tsx`, `alert_tasks.py`, `market_tasks.py`, `celery_app.py`):**
     - Verified all Phase 0, Phase 1, and Phase 2 items; closed 4 wiring gaps: added `/futures` (`Futures Basis & OI`) link in `NavBar.tsx`, added `MaxPain/GEX` horizontal price-line toggle on `ChartPage.tsx` via `marketApi.getOptionsGex`, wired `compute_iron_condor_breach_alerts` (`U-170`) into `alert_tasks.py` for open short F&O positions, and added `prewarm_top_fno_chains` (`U-172`) to `market_tasks.py` + `celery_app.py` (`*/2` min during market hours `<= 1` req/min budget).

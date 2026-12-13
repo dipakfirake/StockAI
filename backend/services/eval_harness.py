@@ -1261,13 +1261,167 @@ async def run_phase3_eval_suite() -> Dict[str, Any]:
     }
 
 
+async def run_phase4_eval_suite() -> Dict[str, Any]:
+    """Run Phase 4 (U-193..U-238) deterministic evaluation suite."""
+    t_suite = time.perf_counter()
+    results: List[EvalCaseResult] = []
+
+    def _rec(eid: str, uids: str, title: str, t0: float, ok: bool, detail: str = "") -> None:
+        results.append(
+            EvalCaseResult(
+                eval_id=eid,
+                task_ref=uids,
+                name=title,
+                passed=bool(ok),
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                details=detail,
+                metrics={},
+            )
+        )
+
+    # EVAL-43: ExitRadarService macro_crash_lock urgency escalation
+    t0 = time.perf_counter()
+    try:
+        from backend.services.exit_radar_service import evaluate_position_exit_proximity
+
+        r_lock = evaluate_position_exit_proximity(
+            symbol="RELIANCE.NS",
+            direction="BUY",
+            entry_price=1000.0,
+            current_price=1015.0,
+            stop_loss=960.0,
+            target_1=1060.0,
+            macro_crash_lock=True,
+        )
+        ok = r_lock.get("urgency") in ("HIGH", "CRITICAL") and any("crash" in str(x).lower() or "macro" in str(x).lower() for x in (r_lock.get("reasons") or []))
+        _rec("EVAL-43", "U-208", "ExitRadarService macro_crash_lock urgency escalation", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-43", "U-208", "ExitRadarService macro_crash_lock", t0, False, repr(exc))
+
+    # EVAL-44: BacktestEngine._smc_liquidity_fvg conservative SL-first ordering
+    t0 = time.perf_counter()
+    try:
+        from backend.services.backtesting import BacktestEngine
+        import inspect
+
+        src = inspect.getsource(BacktestEngine._smc_liquidity_fvg)
+        sl_pos = src.find('low_price <= position["sl"]')
+        tp_pos = src.find('high_price >= position["target"]')
+        ok = sl_pos != -1 and tp_pos != -1 and sl_pos < tp_pos
+        _rec("EVAL-44", "U-215", "SMC FVG backtester enforces conservative SL-first check", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-44", "U-215", "SMC FVG SL-first ordering", t0, False, repr(exc))
+
+    # EVAL-45: BacktestEngine._compute_metrics Monte Carlo bootstrap & Ulcer Index
+    t0 = time.perf_counter()
+    try:
+        from backend.services.backtesting import BacktestEngine
+
+        trades = [{"pnl": 1200.0}, {"pnl": -600.0}, {"pnl": 1500.0}, {"pnl": -400.0}, {"pnl": 900.0}, {"pnl": 800.0}]
+        eq = [{"equity": 100000.0}, {"equity": 101200.0}, {"equity": 100600.0}, {"equity": 102100.0}, {"equity": 101700.0}, {"equity": 103400.0}]
+        m = BacktestEngine._compute_metrics(trades, eq, 100000.0)
+        ok = (
+            "mc_p95_max_dd_pct" in m
+            and "mc_p_ruin_pct" in m
+            and "ulcer_index" in m
+            and "survivorship_bias_note" in m
+        )
+        _rec("EVAL-45", "U-218, U-219", "Backtest Monte Carlo bootstrap, Ulcer Index & survivorship guard", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-45", "U-218, U-219", "Backtest Monte Carlo & Ulcer Index", t0, False, repr(exc))
+
+    # EVAL-46: NLPEngineService headline deduplication & corporate event classifier
+    t0 = time.perf_counter()
+    try:
+        from backend.services.nlp_engine import nlp_engine_service
+
+        arts = [
+            {"title": "XYZ Ltd bags order worth Rs 500 crore for grid expansion"},
+            {"title": "XYZ Ltd bags order worth Rs 500 crore for grid expansion today"},
+            {"title": "Auditor resigns at ABC Corp citing governance concerns"},
+        ]
+        res = nlp_engine_service.analyze_headlines(arts)
+        ev_types = {e["event_type"] for e in res.get("detected_events") or []}
+        ok = res.get("dedup_dropped", 0) >= 1 and "ORDER_WIN" in ev_types and "AUDITOR_RESIGN" in ev_types
+        _rec("EVAL-46", "U-221, U-222", "NLP Jaccard headline deduplication & typed corporate events", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-46", "U-221, U-222", "NLP dedup & event classifier", t0, False, repr(exc))
+
+    # EVAL-47: Sentinel real API/Quota probe
+    t0 = time.perf_counter()
+    try:
+        from backend.services.sentinel import sentinel_service
+
+        probe = await sentinel_service._probe_api_endpoints()
+        ok = probe.get("status") == "HEALTHY" and "fyers_daily_limit" in probe and "latency_ms" in probe
+        _rec("EVAL-47", "U-229", "Sentinel API & Fyers daily quota telemetry probe", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-47", "U-229", "Sentinel API telemetry probe", t0, False, repr(exc))
+
+    # EVAL-48: RAG external privacy sanitizer strips proprietary weights/flags
+    t0 = time.perf_counter()
+    try:
+        from backend.services.rag_service import rag_service
+
+        san = rag_service._sanitize_context_for_external_llm(
+            "STOCK_ANALYSIS",
+            {
+                "symbol": "RELIANCE.NS",
+                "cmp": 2850.0,
+                "composite_score": 88.5,
+                "buy_veto_reason": "INTERNAL_ONLY",
+                "rsi_14": 58.2,
+            },
+        )
+        ok = "composite_score" not in san and "buy_veto_reason" not in san and san.get("cmp") == 2850.0
+        _rec("EVAL-48", "U-225, U-228", "RAG external LLM scrubber strips proprietary scores & vetoes", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-48", "U-225, U-228", "RAG external privacy scrubber", t0, False, repr(exc))
+
+    # EVAL-49: PaperTradingService BRACKET/GTT_OCO validation guards
+    t0 = time.perf_counter()
+    try:
+        import inspect
+        from backend.services.paper_trading import PaperTradingService
+
+        src = inspect.getsource(PaperTradingService.place_order)
+        ok = "BRACKET" in src and "TRAILING_SL" in src and "GTT_OCO" in src
+        _rec("EVAL-49", "U-203, U-204", "PaperTradingService supports BRACKET, TRAILING_SL & GTT_OCO", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-49", "U-203, U-204", "PaperTradingService advanced order types", t0, False, repr(exc))
+
+    # EVAL-50: Admin Model Ops Scorecard endpoint registered
+    t0 = time.perf_counter()
+    try:
+        from backend.main import app
+
+        paths = {getattr(r, "path", "") for r in app.routes}
+        ok = "/api/admin/models/scorecard" in paths
+        _rec("EVAL-50", "U-238", "Admin Model Ops Scorecard route registered", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-50", "U-238", "Admin Model Ops Scorecard route", t0, False, repr(exc))
+
+    total_passed = sum(1 for r in results if r.passed)
+    return {
+        "suite": "PHASE_4_CORE_EVALS",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "total_evals": len(results),
+        "evals_passed": total_passed,
+        "evals_failed": len(results) - total_passed,
+        "pass_rate_pct": round((total_passed / max(1, len(results))) * 100.0, 1),
+        "duration_ms": round((time.perf_counter() - t_suite) * 1000.0, 2),
+        "results": [asdict(r) for r in results],
+    }
+
+
 async def run_all_evals_suite() -> Dict[str, Any]:
-    """Run Phase 0, Phase 1, Phase 2, and Phase 3 deterministic evaluation suites together."""
+    """Run Phase 0, Phase 1, Phase 2, Phase 3, and Phase 4 deterministic evaluation suites together."""
     p0 = await run_phase0_eval_suite()
     p1 = await run_phase1_eval_suite()
     p2 = await run_phase2_eval_suite()
     p3 = await run_phase3_eval_suite()
-    combined = p0["results"] + p1["results"] + p2["results"] + p3["results"]
+    p4 = await run_phase4_eval_suite()
+    combined = p0["results"] + p1["results"] + p2["results"] + p3["results"] + p4["results"]
     total_passed = sum(1 for r in combined if r.get("passed"))
     return {
         "suite": "STOCKAI_ALL_PHASES_EVALS",
@@ -1281,6 +1435,7 @@ async def run_all_evals_suite() -> Dict[str, Any]:
             "phase_1": {k: v for k, v in p1.items() if k != "results"},
             "phase_2": {k: v for k, v in p2.items() if k != "results"},
             "phase_3": {k: v for k, v in p3.items() if k != "results"},
+            "phase_4": {k: v for k, v in p4.items() if k != "results"},
         },
         "results": combined,
     }

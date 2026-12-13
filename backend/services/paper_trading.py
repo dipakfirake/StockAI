@@ -167,16 +167,29 @@ class PaperTradingService:
                 f"Order notional value (₹{notional_value:,.2f}) exceeds the maximum allowable limit of ₹{MAX_NOTIONAL_VALUE_PER_ORDER:,.2f}."
             )
 
+        if inst_type == "EQUITY" and quote and float(quote.get("volume") or 0) > 10000:
+            est_day_vol = float(quote.get("volume") or 0)
+            if quantity > est_day_vol * 0.02:
+                logger.warning(
+                    "Pre-trade liquidity participation warning: %s qty=%d exceeds 2%% of current volume (%.0f)",
+                    symbol, quantity, est_day_vol,
+                )
+
         # 4. Fat-Finger Price Deviation Bounds (validate before matching)
-        if order_type == "LIMIT":
+        if order_type in ("LIMIT", "GTT_OCO"):
             if limit_price is None:
-                raise ValueError("Limit price must be provided for LIMIT orders.")
+                raise ValueError(f"Limit price must be provided for {order_type} orders.")
             deviation = abs(limit_price - raw_price) / raw_price
             if deviation > MAX_PRICE_DEVIATION_PCT:
                 raise ValueError(
                     f"Limit price (₹{limit_price}) deviates by {deviation*100:.1f}% from market price (₹{raw_price}). "
                     f"Maximum allowed deviation is {int(MAX_PRICE_DEVIATION_PCT*100)}%. Fat-finger circuit breaker triggered."
                 )
+
+        if order_type == "BRACKET" and (stop_loss is None or (target_price is None and target_1 is None)):
+            raise ValueError("BRACKET orders require both stop_loss and target_price/target_1.")
+        if order_type == "TRAILING_SL":
+            trailing_enabled = True
 
         if order_type in ("SL", "SL_LIMIT"):
             if stop_price is None:
@@ -201,7 +214,7 @@ class PaperTradingService:
             except Exception:
                 depth = None
 
-        if order_type == "MARKET":
+        if order_type in ("MARKET", "BRACKET", "TRAILING_SL"):
             if depth:
                 exec_price, slip, exec_status, reason = MarketDepthService.calculate_order_book_execution(
                     depth=depth,
