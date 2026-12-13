@@ -789,10 +789,11 @@ async def run_dr_verification_drill(admin: User = Depends(require_admin_stepup))
 
 @router.get("/models/scorecard")
 async def get_models_scorecard(admin: User = Depends(require_admin)):
-    """U-238: Unified Model Ops & Strategy OOS Scorecard (AUC, Brier, PF, Queue B, Fyers REST quota)."""
+    """U-238: Unified Model Ops & Strategy OOS Scorecard (AUC, Brier, PF, Queue B, Auto-Learning, Fyers REST quota)."""
     import json as _json
     from pathlib import Path as _Path
     from backend.services.fyers_rate_governor import fyers_rate_governor
+    from backend.services.ml.auto_learning_service import load_auto_learning_state
     from backend.services.ml.queue_b_optimizer import load_queue_b_params
 
     models_dir = _Path(__file__).resolve().parents[1] / "models"
@@ -815,6 +816,52 @@ async def get_models_scorecard(admin: User = Depends(require_admin)):
     return {
         "reports": reports,
         "queue_b": load_queue_b_params(),
+        "auto_learning": load_auto_learning_state(),
         "fyers_daily_quota": quota_info,
     }
+
+
+class AutoLearningToggleRequest(BaseModel):
+    enabled: bool
+
+
+@router.post("/models/auto-learning/toggle")
+async def toggle_auto_learning(
+    body: AutoLearningToggleRequest,
+    admin: User = Depends(require_admin),
+):
+    """Enable or pause autonomous closed-loop Bayesian tuning, recovery, and weekend retraining."""
+    from backend.services.ml.auto_learning_service import set_auto_learning_enabled
+
+    state = set_auto_learning_enabled(body.enabled, actor=admin.email)
+    log_security_event(
+        event_type="ADMIN_AUTO_LEARNING_TOGGLE",
+        severity="INFO",
+        user_id=str(admin.id),
+        details={"admin_email": admin.email, "enabled": bool(body.enabled)},
+    )
+    return {"status": "ok", "auto_learning": state}
+
+
+@router.post("/models/auto-learning/run-now")
+async def run_auto_learning_cycle_now(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Run lightweight Bayesian Queue B autotuning & live health auto-recovery on demand."""
+    from backend.services.ml.auto_learning_service import (
+        evaluate_live_health_and_autorecover,
+        load_auto_learning_state,
+        run_bayesian_queue_b_autotune,
+    )
+
+    tune_res = await run_bayesian_queue_b_autotune(db)
+    rec_res = await evaluate_live_health_and_autorecover(db)
+    return {
+        "status": "ok",
+        "autotune": tune_res,
+        "recovery": rec_res,
+        "auto_learning": load_auto_learning_state(),
+    }
+
 

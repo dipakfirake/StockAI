@@ -6829,3 +6829,19 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - User commits & pushes changes (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `54 54 0` evals & `/api/health`.
 
 - **Historical Cycle Recalculation Update (15:43 IST):** Added `cycle_number: Optional[int] = None` to `SwingAuditService.recalculate_active_cycle()` in `swing_audit_service.py` so Cycle #1 and Cycle #2 can be recalculated cleanly and have their `Swing_Trade_Audit_Cycle_{N}_(Final).xlsx` archives regenerated; `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_audit_cycle_rollover_and_dedup.py -q` → **`13 passed in 25.25s` (`0` failed)**.
+
+
+### Session Entry 150
+- **Timestamp:** 2026-12-13 17:18 IST
+- **User Prompt Summary:** Requested and approved implementation of the Closed-Loop Self-Learning & Auto-Recovery Engine (`autonomous_self_learning_and_recovery_plan.md`) with `/plan` & `/goal`.
+- **Work Executed:**
+  1. **Cross-Container `mtime` Hot-Reload (`queue_b_optimizer.py`, `calibration.py`, `ai_engine.py`):** Added atomic `save_queue_b_params()` and `mtime` staleness detection across workers.
+  2. **Closed-Loop Auto-Learning & Recovery (`auto_learning_service.py`):** Implemented `run_bayesian_queue_b_autotune`, `evaluate_live_health_and_autorecover` (`DEFENSIVE_RECOVERY` + automatic Vault rollback on recent degraded auto-promotion), and `run_gated_weekend_retrain` (single-flight lock + `OMP_NUM_THREADS=1` + Vault backup + Blind OOS Gatekeeper + auto-restore on rejection).
+  3. **Off-Hours Schedules & Admin Ops UI (`auto_learning_tasks.py`, `celery_app.py`, `admin.py`, `api.ts`, `AdminPage.tsx`):** Added Mon–Fri `18:45 IST` autotune/recovery task and Sunday `02:00 IST` gated retrain task, `POST /api/admin/models/auto-learning/{toggle,run-now}`, `scorecard.auto_learning`, and Admin Model Ops controls.
+  4. **Evals & Tests (`eval_harness.py`, `test_phase4_evals.py`, `test_auto_learning_and_recovery.py`):** Added `EVAL-55..58` (`58 / 58` total evals) and 5 comprehensive unit/integration tests covering hot-reload, Bayesian floors/bounds/cooldowns, degradation recovery & Vault rollback, OOS Gatekeeper rejection restore, and Admin endpoint auth/kill-switch.
+- **Verification Results:**
+  - `py_compile` across all modified/created `.py` files: exit `0`.
+  - Backend `pytest` (`test_auto_learning_and_recovery.py`, `test_model_registry_and_rollback.py`, `test_swing_audit_forensic_integrity.py`, `test_audit_cycle_rollover_and_dedup.py`, `test_phase4_evals.py`): **`24 passed, 2 warnings in 61.30s` (`0` failed; `58 / 58` evals passed)**.
+  - Frontend (`AdminPage.tsx`, `api.ts`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), and `vite build` (`2005` modules in `25.80s`) exited `0`.
+- **Next Safe Step:**
+  - User commits & pushes changes (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `58 58 0` evals + `GET /api/admin/models/scorecard` / `/api/health`.

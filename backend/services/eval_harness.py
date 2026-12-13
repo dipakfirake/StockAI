@@ -1455,6 +1455,58 @@ async def run_phase4_eval_suite() -> Dict[str, Any]:
     except Exception as exc:
         _rec("EVAL-54", "U-167, U-182", "DB options/futures training loaders", t0, False, repr(exc))
 
+    # EVAL-55: Cross-process Queue B & Calibrator mtime hot-reload support
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.calibration import calibrator
+        from backend.services.ml.queue_b_optimizer import load_queue_b_params, save_queue_b_params
+
+        ok = hasattr(calibrator, "reload_if_stale") and callable(save_queue_b_params) and callable(load_queue_b_params)
+        _rec("EVAL-55", "AUTO-LEARN-1", "Cross-process mtime hot-reload ready for Queue B & calibrators", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-55", "AUTO-LEARN-1", "Cross-process hot-reload", t0, False, repr(exc))
+
+    # EVAL-56: Blind OOS Gatekeeper rejects regressed candidates and accepts improvements
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.auto_learning_service import passes_blind_oos_gatekeeper
+
+        base = {"auc_roc": 0.60, "brier_score": 0.16, "profit_factor": 1.20}
+        ok_good, _ = passes_blind_oos_gatekeeper({"auc_roc": 0.62, "brier_score": 0.155, "profit_factor": 1.25}, baseline=base)
+        ok_bad, _ = passes_blind_oos_gatekeeper({"auc_roc": 0.55, "brier_score": 0.18, "profit_factor": 0.90}, baseline=base)
+        ok = ok_good is True and ok_bad is False
+        _rec("EVAL-56", "AUTO-LEARN-2", "Blind OOS Gatekeeper blocks regressed candidates", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-56", "AUTO-LEARN-2", "Blind OOS Gatekeeper", t0, False, repr(exc))
+
+    # EVAL-57: Celery Beat includes daily Bayesian autotune (18:45 IST) & Sunday retrain (02:00 IST)
+    t0 = time.perf_counter()
+    try:
+        from backend.celery_app import celery_app
+
+        sched = celery_app.conf.beat_schedule or {}
+        ok = (
+            "daily-bayesian-queue-b-and-recovery" in sched
+            and "weekly-gated-ensemble-retrain" in sched
+        )
+        _rec("EVAL-57", "AUTO-LEARN-3", "Celery Beat off-hours autotune & weekend retrain registered", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-57", "AUTO-LEARN-3", "Celery Beat auto-learning schedules", t0, False, repr(exc))
+
+    # EVAL-58: Admin Auto-Learning toggle & run-now routes registered
+    t0 = time.perf_counter()
+    try:
+        from backend.main import app
+
+        paths = {getattr(r, "path", "") for r in app.routes}
+        ok = (
+            "/api/admin/models/auto-learning/toggle" in paths
+            and "/api/admin/models/auto-learning/run-now" in paths
+        )
+        _rec("EVAL-58", "AUTO-LEARN-4", "Admin Auto-Learning toggle & run-now endpoints registered", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-58", "AUTO-LEARN-4", "Admin Auto-Learning routes", t0, False, repr(exc))
+
     total_passed = sum(1 for r in results if r.passed)
     return {
         "suite": "PHASE_4_CORE_EVALS",

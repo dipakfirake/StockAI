@@ -499,6 +499,8 @@ export const adminApi = {
   verifyDrBackup: () => api.post('/admin/dr/verify'),
   getModelVaultStatus: () => api.get('/admin/models/status'),
   getModelsScorecard: () => api.get('/admin/models/scorecard'),
+  toggleAutoLearning: (enabled: boolean) => api.post('/admin/models/auto-learning/toggle', { enabled }),
+  runAutoLearningNow: () => api.post('/admin/models/auto-learning/run-now'),
   verifyModelVault: (tag: string) => api.post(`/admin/models/verify/${encodeURIComponent(tag)}`),
   backupModelVault: (tag: string, notes = '') => api.post('/admin/models/backup', { tag, notes }),
   rollbackModelVault: (tag: string) => api.post('/admin/models/rollback', { tag }),

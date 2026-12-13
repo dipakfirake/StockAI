@@ -35,12 +35,41 @@ DEFAULT_QUEUE_B_PARAMS: Dict[str, Any] = {
 }
 
 _cached_params: Optional[Dict[str, Any]] = None
+_cached_mtime: Optional[float] = None
+
+
+def _current_queue_b_mtime() -> Optional[float]:
+    try:
+        return os.path.getmtime(QUEUE_B_PARAMS_PATH) if os.path.exists(QUEUE_B_PARAMS_PATH) else None
+    except OSError:
+        return None
+
+
+def save_queue_b_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Atomically persist Queue B parameters to disk and refresh in-process cache."""
+    global _cached_params, _cached_mtime
+    merged = dict(DEFAULT_QUEUE_B_PARAMS)
+    if isinstance(params, dict):
+        merged.update(params)
+    os.makedirs(os.path.dirname(QUEUE_B_PARAMS_PATH), exist_ok=True)
+    tmp_path = f"{QUEUE_B_PARAMS_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(merged, f, indent=2)
+    os.replace(tmp_path, QUEUE_B_PARAMS_PATH)
+    _cached_params = merged
+    _cached_mtime = _current_queue_b_mtime()
+    return _cached_params
 
 
 def load_queue_b_params(force_reload: bool = False) -> Dict[str, Any]:
-    """Load tuned Queue B strategy parameters with thread-safe in-memory caching."""
-    global _cached_params
-    if _cached_params is not None and not force_reload:
+    """Load tuned Queue B strategy parameters with mtime-aware cross-process hot-reload."""
+    global _cached_params, _cached_mtime
+    disk_mtime = _current_queue_b_mtime()
+    if (
+        not force_reload
+        and _cached_params is not None
+        and disk_mtime == _cached_mtime
+    ):
         return _cached_params
 
     params = dict(DEFAULT_QUEUE_B_PARAMS)
@@ -54,6 +83,7 @@ def load_queue_b_params(force_reload: bool = False) -> Dict[str, Any]:
             logger.warning("Failed to load Queue B params from %s: %s", QUEUE_B_PARAMS_PATH, e)
 
     _cached_params = params
+    _cached_mtime = disk_mtime
     return params
 
 
@@ -107,11 +137,7 @@ def optimize_queue_b_parameters(
                     }
 
     if save:
-        os.makedirs(os.path.dirname(QUEUE_B_PARAMS_PATH), exist_ok=True)
-        with open(QUEUE_B_PARAMS_PATH, "w", encoding="utf-8") as f:
-            json.dump(best_cfg, f, indent=2)
-        global _cached_params
-        _cached_params = best_cfg
+        return save_queue_b_params(best_cfg)
 
     return best_cfg
 

@@ -32,6 +32,7 @@ celery_app = Celery(
         "backend.tasks.swing_audit_tasks",
         "backend.tasks.maintenance_tasks",
         "backend.tasks.false_signal_analysis",
+        "backend.tasks.auto_learning_tasks",
     ],
 )
 
@@ -150,6 +151,18 @@ celery_app.conf.beat_schedule = {
         "task": "backend.tasks.false_signal_analysis.analyze_predictions",
         "schedule": crontab(hour=11, minute=0, day_of_week="1-5"),
         "options": {"expires": 3600, "priority": 9},
+    },
+    # Closed-loop Bayesian Queue B autotune & live health auto-recovery: 18:45 IST (13:15 UTC) Mon-Fri
+    "daily-bayesian-queue-b-and-recovery": {
+        "task": "backend.tasks.auto_learning_tasks.daily_bayesian_autotune_and_recovery",
+        "schedule": crontab(hour=13, minute=15, day_of_week="1-5"),
+        "options": {"expires": 3600, "priority": 9},
+    },
+    # Weekend off-hours Gated LightGBM/Calibrator Retrain: Sunday 02:00 IST (Saturday 20:30 UTC)
+    "weekly-gated-ensemble-retrain": {
+        "task": "backend.tasks.auto_learning_tasks.weekly_gated_ensemble_retrain",
+        "schedule": crontab(hour=20, minute=30, day_of_week="6"),
+        "options": {"expires": 7200, "priority": 9},
     },
 }
 

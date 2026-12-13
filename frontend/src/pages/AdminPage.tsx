@@ -479,6 +479,36 @@ export default function AdminPage() {
     }
   };
 
+  const handleToggleAutoLearning = async () => {
+    const nextEnabled = !(modelScorecard?.auto_learning?.enabled ?? true);
+    setVaultBusy('auto_toggle');
+    try {
+      const res = await adminApi.toggleAutoLearning(nextEnabled);
+      setModelScorecard((prev: any) => (prev ? { ...prev, auto_learning: res.data?.auto_learning } : prev));
+      toast.success('Auto-Learning Updated', nextEnabled ? 'Closed-loop tuning & recovery enabled.' : 'Closed-loop tuning paused.');
+    } catch (err: any) {
+      toast.error('Toggle Failed', err?.response?.data?.detail || err.message);
+    } finally {
+      setVaultBusy(null);
+    }
+  };
+
+  const handleRunAutoLearningNow = async () => {
+    setVaultBusy('auto_run');
+    try {
+      const res = await adminApi.runAutoLearningNow();
+      toast.success(
+        'Auto-Tune & Health Check Complete',
+        `Recovery mode: ${res.data?.recovery?.recovery_mode || 'NORMAL'} · Autotune: ${res.data?.autotune?.status || 'ok'}`
+      );
+      await fetchModelVault();
+    } catch (err: any) {
+      toast.error('Auto-Learning Run Failed', err?.response?.data?.detail || err.message);
+    } finally {
+      setVaultBusy(null);
+    }
+  };
+
   const fetchDrStatus = async () => {
     try {
       const res = await adminApi.getDrStatus();
@@ -3268,6 +3298,51 @@ export default function AdminPage() {
                   <div style={{ color: 'var(--color-text-muted)' }}>Fyers Daily REST</div>
                   <strong>{modelScorecard.fyers_daily_quota?.used ?? 0} / {modelScorecard.fyers_daily_quota?.limit ?? 3500}</strong>
                 </div>
+              </div>
+            )}
+
+            {modelScorecard?.auto_learning && (
+              <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(0,0,0,0.22)', border: '1px solid rgba(255,255,255,0.06)', marginBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <div className="mono" style={{ fontSize: '0.78rem' }}>
+                    <strong>Auto-Learning & Recovery:</strong>{' '}
+                    <span style={{ color: modelScorecard.auto_learning.enabled ? '#34d399' : '#fbbf24' }}>
+                      {modelScorecard.auto_learning.enabled ? 'ENABLED' : 'PAUSED'}
+                    </span>
+                    {' · '}Mode:{' '}
+                    <span style={{ color: modelScorecard.auto_learning.recovery_mode === 'DEFENSIVE_RECOVERY' ? '#f87171' : '#34d399' }}>
+                      {modelScorecard.auto_learning.recovery_mode || 'NORMAL'}
+                    </span>
+                    {modelScorecard.auto_learning.rolling_metrics?.count ? (
+                      <> · Rolling WR {modelScorecard.auto_learning.rolling_metrics.win_rate_pct}% (PF {modelScorecard.auto_learning.rolling_metrics.profit_factor})</>
+                    ) : null}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={handleRunAutoLearningNow}
+                      disabled={vaultBusy !== null}
+                      className="btn btn-secondary"
+                      style={{ fontSize: '0.74rem', padding: '5px 10px' }}
+                    >
+                      {vaultBusy === 'auto_run' ? 'Running...' : 'Run Tune & Health Check'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleAutoLearning}
+                      disabled={vaultBusy !== null}
+                      className="btn btn-secondary"
+                      style={{ fontSize: '0.74rem', padding: '5px 10px' }}
+                    >
+                      {modelScorecard.auto_learning.enabled ? 'Pause Auto-Learning' : 'Enable Auto-Learning'}
+                    </button>
+                  </div>
+                </div>
+                {modelScorecard.auto_learning.last_retrain_verdict && (
+                  <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)', marginTop: 6 }}>
+                    Last OOS Gatekeeper: {modelScorecard.auto_learning.last_retrain_verdict}
+                  </div>
+                )}
               </div>
             )}
 

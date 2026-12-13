@@ -180,18 +180,46 @@ class AIEngineService:
         self.models: dict = {}
         self.explainers: dict = {}
         self._model_features: dict = {}   # tracks which feature set each model uses
+        self._model_mtimes: dict[str, Optional[float]] = {}
         self._load_models()
+
+    @staticmethod
+    def _cap_paths():
+        return (
+            ("large", MODEL_LARGE_PATH),
+            ("mid", MODEL_MID_PATH),
+            ("small", MODEL_SMALL_PATH),
+            ("micro", MODEL_MICRO_PATH),
+        )
+
+    def _snapshot_model_mtimes(self) -> dict[str, Optional[float]]:
+        mtimes: dict[str, Optional[float]] = {}
+        for cap_key, model_path in self._cap_paths():
+            try:
+                mtimes[cap_key] = os.path.getmtime(model_path) if os.path.exists(model_path) else None
+            except OSError:
+                mtimes[cap_key] = None
+        return mtimes
+
+    def _maybe_hot_reload(self) -> bool:
+        """Automatically hot-reload LightGBM/calibrator weights when updated on disk by Celery workers."""
+        cur_mtimes = self._snapshot_model_mtimes()
+        reloaded = False
+        if cur_mtimes != self._model_mtimes:
+            self.models = {}
+            self.explainers = {}
+            self._model_features = {}
+            self._load_models()
+            reloaded = True
+        if hasattr(calibrator, "reload_if_stale") and calibrator.reload_if_stale():
+            reloaded = True
+        return reloaded
 
     def _load_models(self):
         """Load 4-cap LightGBM models (large, mid, small, micro); DL models load via singletons."""
         try:
-            cap_paths = (
-                ("large", MODEL_LARGE_PATH),
-                ("mid", MODEL_MID_PATH),
-                ("small", MODEL_SMALL_PATH),
-                ("micro", MODEL_MICRO_PATH),
-            )
-            for cap_key, model_path in cap_paths:
+            self._model_mtimes = self._snapshot_model_mtimes()
+            for cap_key, model_path in self._cap_paths():
                 if os.path.exists(model_path):
                     m = lgb.Booster(model_file=model_path)
                     self.models[cap_key] = m
@@ -255,11 +283,8 @@ class AIEngineService:
         Returns:
             Standardised AI score dict with probabilities, direction, confidence, and specialized strategy.
         """
-        # Auto-reload if models appeared on disk after startup
-        if not self.models and any(
-            os.path.exists(p) for p in (MODEL_LARGE_PATH, MODEL_MID_PATH, MODEL_SMALL_PATH, MODEL_MICRO_PATH)
-        ):
-            self._load_models()
+        # Auto-reload if models or calibrators were updated on disk across containers
+        self._maybe_hot_reload()
 
         mode_upper = trading_mode.upper() if trading_mode else "SWING"
         funds = fundamentals or {}

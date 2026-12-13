@@ -38,10 +38,29 @@ class ProbabilityCalibrator:
         self.prebuy_fill_model: Any = None
         self.t2_cond_model: Any = None
         self.feature_names: list[str] = []
+        self._loaded_mtimes: Dict[str, Optional[float]] = {}
         self.load()
+
+    def _snapshot_mtimes(self) -> Dict[str, Optional[float]]:
+        out: Dict[str, Optional[float]] = {}
+        for p in (self.artifact_path, PREBUY_FILL_PATH, T2_COND_PATH):
+            try:
+                out[p] = os.path.getmtime(p) if os.path.exists(p) else None
+            except OSError:
+                out[p] = None
+        return out
+
+    def reload_if_stale(self) -> bool:
+        """Reload calibrators when another worker updates artifacts on the shared volume."""
+        cur = self._snapshot_mtimes()
+        if cur != self._loaded_mtimes:
+            self.load()
+            return True
+        return False
 
     def load(self) -> None:
         """Load persisted calibrator suite and specialized HistGB models if present on disk."""
+        self._loaded_mtimes = self._snapshot_mtimes()
         if os.path.exists(self.artifact_path):
             try:
                 with open(self.artifact_path, "rb") as f:
