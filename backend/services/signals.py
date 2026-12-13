@@ -58,15 +58,34 @@ class SignalEngine:
         volume = _get("volume")
         vol_sma_20 = _get("vol_sma_20")
         supertrend_raw = _get("supertrend")
+        cmf_20 = _get("cmf_20")
+        room_ratio = _get("room_to_resistance_ratio")
+
+        is_uptrend = bool(
+            (ema9 is not None and ema21 is not None and ema9 > ema21)
+            and (close is not None and sma200 is not None and close > sma200)
+        )
+        is_downtrend = bool(
+            (ema9 is not None and ema21 is not None and ema9 < ema21)
+            and (close is not None and sma200 is not None and close < sma200)
+        )
 
         reasons = []
         
-        # --- 1. Oscillators Score (0-100) ---
+        # --- 1. Conditional Oscillators Score (U-068: regime-aware momentum vs falling knives) ---
         osc_scores = []
         if rsi is not None:
-            if rsi < 30: osc_scores.append(100); reasons.append(f"RSI({rsi:.1f}) is Oversold")
-            elif rsi > 70: osc_scores.append(0); reasons.append(f"RSI({rsi:.1f}) is Overbought")
-            else: osc_scores.append(50)
+            if is_uptrend and 52 <= rsi <= 68:
+                osc_scores.append(78)
+                reasons.append(f"RSI({rsi:.1f}) in healthy bull momentum zone")
+            elif rsi < 30:
+                osc_scores.append(55 if is_downtrend else 90)
+                reasons.append(f"RSI({rsi:.1f}) is Oversold")
+            elif rsi > 75:
+                osc_scores.append(25 if is_downtrend else 45)
+                reasons.append(f"RSI({rsi:.1f}) is Overbought")
+            else:
+                osc_scores.append(50)
             
         if stoch_k is not None:
             if stoch_k < 20: osc_scores.append(100); reasons.append(f"Stochastic({stoch_k:.1f}) is Oversold")
@@ -159,10 +178,19 @@ class SignalEngine:
                 composite_score = max(0.0, composite_score - 8.0)
                 reasons.append("SuperTrend confirms Bearish trend")
 
-        # --- 7. Institutional Volume Expansion Confirmation ---
+        # --- 7. Institutional Volume & CMF / Room-to-Resistance Confluence (U-079, U-080) ---
         if volume is not None and vol_sma_20 is not None and vol_sma_20 > 0:
             if volume >= (vol_sma_20 * 1.5):
                 reasons.append("High volume expansion confirms institutional activity")
+        if cmf_20 is not None:
+            if cmf_20 >= 0.12 and composite_score >= 50:
+                composite_score = min(100.0, composite_score + 4.0)
+                reasons.append(f"Positive Chaikin Money Flow ({cmf_20:.2f})")
+            elif cmf_20 <= -0.12 and composite_score <= 50:
+                composite_score = max(0.0, composite_score - 4.0)
+        if room_ratio is not None and composite_score >= 60 and room_ratio < 1.2:
+            composite_score = max(50.0, composite_score - 8.0)
+            reasons.append("Limited upside room before overhead 52W resistance")
 
         # --- Build Signal ---
         if composite_score >= 80:

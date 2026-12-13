@@ -6754,3 +6754,18 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`tsc`, `eslint`, `vitest`, `vite build`): verified post-final-edit.
 - **Next Safe Step:**
   - User commits all Phase 2 changes, pushes `git push origin main`, pulls on Oracle Cloud VM (`cd ~/StockAI`), runs `docker compose exec backend alembic upgrade head` (`20261210_0005`), selectively clears volatile `quote:*`/`candles*`/`market:*`/`screener*` Redis keys (preserving `fyers_creds` & auth sessions), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, verifies `EVAL-01..EVAL-34` & `/api/health`, then authorizes **Phase 3** (`U-193`–`U-238`).
+
+### Session Entry 145
+- **Timestamp:** 2026-12-13 10:35 IST
+- **User Prompt Summary:** Requested a full completeness audit of Phases 0, 1, and 2 before proceeding, closure of any remaining items, and continuation into **Phase 3 (`U-051`–`U-110`)**.
+- **Work Executed & Audit Findings:**
+  1. **Phase 0–2 Audit & Gap Closures (`NavBar.tsx`, `ChartPage.tsx`, `alert_tasks.py`, `market_tasks.py`, `celery_app.py`):** Confirmed `34/34` Phase 0–2 evals passing; closed 4 remaining wiring gaps: added `/futures` link in `NavBar.tsx`, added `MaxPain/GEX` chart overlay toggle in `ChartPage.tsx`, wired `compute_iron_condor_breach_alerts` (`U-170`) into `alert_tasks.py`, and added `prewarm_top_fno_chains` (`U-172`) to `market_tasks.py` + `celery_app.py`.
+  2. **Phase 3 Alpha Features (`feature_engineering.py`, `signals.py`, `screener.py`):** Expanded causal feature pipeline (`48 -> 72` features via `ALPHA_EXTRA_FEATURES`), added `compute_cross_sectional_ranks` (`U-051`) & `compute_excess_return_triple_barrier_labels` + MFE/MAE (`U-081`, `U-082`), upgraded `SignalEngine.evaluate()` (`U-068`, `U-079`, `U-080`) for trend-conditional RSI & CMF/resistance clearance, and added Piotroski F-Score/PEG/Promoter Pledge/Interest Coverage scoring in `screener.py`.
+  3. **Phase 3 ML Evaluation, Closed-Loop Learning & Conformal/Drift Guards (`ml_evaluator.py`, `queue_b_optimizer.py`, `false_signal_analysis.py`, `ai_engine.py`, `retrain_institutional_ensemble.py`, `celery_app.py`):** Replaced `max(p_win, p_t2)` with joint probability + `0.30%` cost + Calmar/Sortino/Ulcer KPIs, added Bayesian sector shrinkage + 2-loss symbol cooldowns, wired Bhavcopy-backed `false_signal_analysis.py` into Celery Beat (`16:30 IST`), added `compute_conformal_abstain` + `compute_feature_psi`, and added sample weights + Blind OOS Gatekeeper checks to `retrain_institutional_ensemble.py`.
+  4. **Programmatic Output Evals (`eval_harness.py`, `test_phase3_evals.py`):** Added `EVAL-35`..`EVAL-42` (`run_phase3_eval_suite()` + `run_all_evals_suite()` `42/42`).
+- **Verification Results (Post-Final-Edit Evidence):**
+  - `py_compile` across all 13 Phase 3 `.py` files: exit `0`.
+  - 13-suite backend `pytest` (`test_phase0..3_evals.py` + 9 core suites): **`87 passed, 12 warnings in 137.85s` (`0` failed; `42 / 42` evals passed)**.
+  - Frontend (`NavBar.tsx`, `ChartPage.tsx`): `tsc --noEmit`, `eslint`, and `vite build` (`2005` modules in `16.98s`) passed.
+- **Next Safe Step:**
+  - User commits and pushes Phase 2 gap closures + Phase 3 upgrades (`git push origin main`), pulls on Oracle Cloud VM, rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, verifies `42/42` evals, and authorizes **Phase 4 (`U-193`–`U-238`)** (Execution Confirmation, Partial T1/T2 + Chandelier Exits, T+1/Statutory Backtester, ONNX FinBERT NLP, and Admin Model Ops Dashboard).

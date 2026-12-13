@@ -1482,6 +1482,37 @@ class ScreenerService:
 
             if events.get("dividends"):
                 fund_score += 4  # Bonus for returning capital to shareholders
+
+            # U-070..U-073: Piotroski F-Score proxy, PEG sanity, Promoter Pledge & FCF/IC safety
+            piotroski_pts = sum([
+                1 if roe > 0 else 0,
+                1 if roce > 0.10 else 0,
+                1 if ebitda > 0 else 0,
+                1 if _safe_float(info.get("free_cash_flow", info.get("fcf", 0))) > 0 else 0,
+                1 if debt_eq < 0.8 else 0,
+                1 if cur_ratio >= 1.2 else 0,
+                1 if rev_growth > 0.05 else 0,
+            ])
+            if piotroski_pts >= 6:
+                fund_score += 6
+            elif piotroski_pts <= 2:
+                fund_score -= 6
+
+            eps_g = _safe_float(info.get("earnings_growth", rev_growth))
+            if pe > 0 and eps_g > 0.05:
+                peg = pe / (eps_g * 100.0)
+                if peg <= 1.2:
+                    fund_score += 5
+                elif peg > 3.5:
+                    fund_score -= 6
+
+            pledge_pct = _safe_float(info.get("promoter_pledge_pct", 0))
+            if pledge_pct > 15.0:
+                fund_score -= 18
+
+            int_cov = _safe_float(info.get("interest_coverage", 0))
+            if 0 < int_cov < 2.0:
+                fund_score -= 10
                 
             if events.get("earnings_date"):
                 try:

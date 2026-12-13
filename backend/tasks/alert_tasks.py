@@ -512,6 +512,51 @@ async def _evaluate_alerts_async():
             except Exception as e:
                 logger.error(f"Error evaluating alert {alert.id}: {e}")
 
+        # U-170: Iron Condor / Short Option Strike Breach & Delta-Doubling Alerts
+        try:
+            short_opt_rows = (
+                await db.execute(
+                    select(PaperTrade).where(
+                        PaperTrade.status == "OPEN",
+                        PaperTrade.direction == "SELL",
+                        PaperTrade.instrument_type.in_(["OPT_CE", "OPT_PE"]),
+                    )
+                )
+            ).scalars().all()
+            if short_opt_rows:
+                from backend.services.options_intelligence import compute_iron_condor_breach_alerts
+                from backend.services.notification_service import create_notification
+
+                underlyings = list({str(r.underlying or r.symbol) for r in short_opt_rows if (r.underlying or r.symbol)})
+                opt_quotes = await market_data_service.fetch_quotes_bulk(underlyings, use_fallback=True) if underlyings else {}
+                by_user_und: dict[tuple[str, str], list[dict]] = {}
+                for r in short_opt_rows:
+                    und = str(r.underlying or r.symbol)
+                    by_user_und.setdefault((str(r.user_id), und), []).append({
+                        "symbol": r.symbol,
+                        "direction": r.direction,
+                        "option_type": r.option_type or ("CE" if "CE" in str(r.instrument_type) else "PE"),
+                        "strike_price": float(r.strike_price or 0.0),
+                        "entry_price": float(r.entry_price or 0.0),
+                    })
+                for (uid, und), pos_list in by_user_und.items():
+                    q_row = opt_quotes.get(und) or opt_quotes.get(f"{_canonical_symbol(und)}.NS") or {}
+                    spot_px = float(q_row.get("price") or 0.0)
+                    if spot_px <= 0:
+                        continue
+                    for b_alert in compute_iron_condor_breach_alerts(pos_list, spot_px):
+                        await create_notification(
+                            db,
+                            user_id=uid,
+                            title=f"F&O Breach Alert: {und}",
+                            message=b_alert.get("message", "Short option strike threshold breached."),
+                            category="OPTIONS",
+                            priority="HIGH",
+                            dedupe_key=f"fno_breach:{uid}:{und}:{b_alert.get('strike', '')}:{datetime.now(timezone.utc).strftime('%Y-%m-%d-%H')}",
+                        )
+        except Exception as fno_exc:
+            logger.debug(f"F&O breach check skipped: {fno_exc}")
+
         await db.commit()
 
     return {"evaluated": len(alerts), "triggered": triggered_count}

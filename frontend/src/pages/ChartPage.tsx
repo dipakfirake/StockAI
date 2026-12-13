@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useNavigate, useLocation, useParams, Link } from 'react-router-dom'
 import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, HistogramData, LineData } from 'lightweight-charts'
-import { stocksApi, aiApi, swingAuditApi } from '../services/api'
+import { stocksApi, aiApi, swingAuditApi, marketApi } from '../services/api'
 import { isWebSocketSupportedOnHost, fetchWsTicketUrl } from '../services/websocket'
 import { Search, TrendingUp, BarChart2, Activity, ListFilter, Lock, Play, Pencil, Zap, ShoppingCart, Scale, FastForward, Clock, Download, Info, FileSpreadsheet, CheckCircle2, AlignJustify, ChevronDown } from 'lucide-react'
 import { useAuth } from '../AuthContext'
@@ -134,6 +134,8 @@ export default function ChartPage() {
   const [showPatterns, setShowPatterns] = useLocalStorage('chart_show_patterns', false)
   const [showEvents, setShowEvents] = useLocalStorage('chart_show_events', false)
   const [showVolumeProfile, setShowVolumeProfile] = useLocalStorage('chart_show_vp', false)
+  const [showFnoLevels, setShowFnoLevels] = useLocalStorage('chart_show_fno_levels', false)
+  const [fnoLevels, setFnoLevels] = useState<{ max_pain?: number; gamma_flip?: number } | null>(null)
   const [showDepthModal, setShowDepthModal] = useState<boolean>(false)
   const [volumeProfile, setVolumeProfile] = useState<any>(null)
 
@@ -1115,6 +1117,44 @@ export default function ChartPage() {
     applyThemeToChart(rsiChartRef.current);
     applyThemeToChart(macdChartRef.current);
   }, [theme]);
+
+  // Load F&O Max Pain & Gamma Flip price lines (`U-237`)
+  useEffect(() => {
+    const reqSym = symbol
+    if (!showFnoLevels) {
+      setFnoLevels(null)
+      return
+    }
+    marketApi.getOptionsGex(symbol)
+      .then((res) => {
+        if (activeSymbolRef.current !== reqSym) return
+        const g = res.data || {}
+        const mp = Number(g?.max_pain_pin_band?.max_pain ?? 0)
+        const gf = Number(g?.gex?.gamma_flip_level ?? 0)
+        setFnoLevels({
+          max_pain: mp > 0 ? mp : undefined,
+          gamma_flip: gf > 0 ? gf : undefined,
+        })
+      })
+      .catch(() => setFnoLevels(null))
+  }, [symbol, showFnoLevels])
+
+  useEffect(() => {
+    const series = candleSeriesRef.current
+    if (!series || !showFnoLevels || !fnoLevels) return
+    const lines: any[] = []
+    if (fnoLevels.max_pain && fnoLevels.max_pain > 0) {
+      lines.push(series.createPriceLine({ price: fnoLevels.max_pain, color: '#f59e0b', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'Max Pain' }))
+    }
+    if (fnoLevels.gamma_flip && fnoLevels.gamma_flip > 0) {
+      lines.push(series.createPriceLine({ price: fnoLevels.gamma_flip, color: '#3b82f6', lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: 'Gamma Flip' }))
+    }
+    return () => {
+      lines.forEach((l) => {
+        try { series.removePriceLine(l) } catch {}
+      })
+    }
+  }, [fnoLevels, showFnoLevels])
 
   // Load Volume Profile
   useEffect(() => {
@@ -2108,6 +2148,14 @@ export default function ChartPage() {
               title="Toggle Volume Profile (VPVR)"
             >
               <BarChart2 size={14} style={{ marginRight: 4 }} /> VP
+            </button>
+            <button
+              onClick={() => setShowFnoLevels(!showFnoLevels)}
+              className="btn btn-ghost no-shrink"
+              style={{ fontSize: 13, padding: '4px 10px', height: '28px', color: showFnoLevels ? 'var(--color-accent-blue)' : 'var(--color-text-muted)', fontWeight: showFnoLevels ? 600 : 400 }}
+              title="Toggle Options Max Pain & Gamma Flip Levels"
+            >
+              <Activity size={14} style={{ marginRight: 4 }} /> MaxPain/GEX
             </button>
             <div style={{ width: 1, height: 16, background: 'var(--color-border)', margin: '0 4px', flexShrink: 0 }} />
             <button 

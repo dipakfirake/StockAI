@@ -1059,12 +1059,215 @@ async def run_phase2_eval_suite() -> Dict[str, Any]:
     }
 
 
+async def run_phase3_eval_suite() -> Dict[str, Any]:
+    """Run Phase 3 (U-051..U-110) deterministic evaluation suite."""
+    t_suite = time.perf_counter()
+    results: List[EvalCaseResult] = []
+
+    def _rec(eid: str, uids: str, title: str, t0: float, ok: bool, detail: str = "") -> None:
+        results.append(
+            EvalCaseResult(
+                eval_id=eid,
+                task_ref=uids,
+                name=title,
+                passed=bool(ok),
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                details=detail,
+                metrics={},
+            )
+        )
+
+    # EVAL-35: 72-feature ALPHA_EXTENDED_FEATURE_NAMES causal extraction & anti-leakage
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.feature_engineering import (
+            ALPHA_EXTENDED_FEATURE_NAMES,
+            N_EXTENDED_FEATURES,
+            engineer_features,
+        )
+
+        raw = _make_synthetic_ohlcv(200, base_price=1000.0, trend=0.0025)
+        df = pd.DataFrame(raw).rename(
+            columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+        )
+        df.index = pd.to_datetime(df["timestamp"])
+        f1 = engineer_features(df.iloc[:150].copy())
+        df_mut = df.copy()
+        df_mut.iloc[150:, df_mut.columns.get_loc("Close")] *= 1.4
+        df_mut.iloc[150:, df_mut.columns.get_loc("High")] *= 1.4
+        f2 = engineer_features(df_mut)
+        v1 = f1[ALPHA_EXTENDED_FEATURE_NAMES].iloc[149].to_numpy(dtype=np.float64)
+        v2 = f2[ALPHA_EXTENDED_FEATURE_NAMES].iloc[149].to_numpy(dtype=np.float64)
+        ok = N_EXTENDED_FEATURES == 72 and np.allclose(v1, v2, rtol=1e-6, atol=1e-6)
+        _rec("EVAL-35", "U-052..U-080", "72-feature alpha expansion & strict causal anti-leakage", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-35", "U-052..U-080", "72-feature causal alpha expansion", t0, False, repr(exc))
+
+    # EVAL-36: Cross-sectional percentile ranks & Excess-Return Triple-Barrier
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.feature_engineering import (
+            compute_cross_sectional_ranks,
+            compute_excess_return_triple_barrier_labels,
+            engineer_features,
+        )
+
+        raw_a = pd.DataFrame(_make_synthetic_ohlcv(180, base_price=500.0, trend=0.003)).rename(
+            columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+        )
+        raw_a.index = pd.to_datetime(raw_a["timestamp"])
+        raw_b = pd.DataFrame(_make_synthetic_ohlcv(180, base_price=500.0, trend=-0.001)).rename(
+            columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+        )
+        raw_b.index = pd.to_datetime(raw_b["timestamp"])
+        fa = engineer_features(raw_a)
+        fb = engineer_features(raw_b)
+        ranks = compute_cross_sectional_ranks({"A.NS": fa, "B.NS": fb})
+        lbl = compute_excess_return_triple_barrier_labels(fa, nifty_df=fb)
+        ok = (
+            ranks["A.NS"]["rank_ret20"] > ranks["B.NS"]["rank_ret20"]
+            and "excess_fwd_return" in lbl.columns
+            and "mfe_atr" in lbl.columns
+            and "mae_atr" in lbl.columns
+        )
+        _rec("EVAL-36", "U-051, U-081, U-082", "Cross-sectional ranks & excess-return triple barrier", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-36", "U-051, U-081, U-082", "Cross-sectional ranks & labels", t0, False, repr(exc))
+
+    # EVAL-37: SignalEngine conditional oscillator momentum & CMF/room confluence
+    t0 = time.perf_counter()
+    try:
+        from backend.services.signals import SignalEngine
+
+        sigs = SignalEngine.evaluate(
+            {
+                "close": 1050.0,
+                "ema_9": 1040.0,
+                "ema_21": 1020.0,
+                "ema_50": 1000.0,
+                "ema_200": 950.0,
+                "sma_50": 1000.0,
+                "sma_200": 950.0,
+                "rsi_14": 60.0,
+                "macd": {"macd": 8.0, "signal": 5.0},
+                "adx_14": 28.0,
+                "atr_14": 18.0,
+                "supertrend": "up",
+                "cmf_20": 0.18,
+                "room_to_resistance_ratio": 2.5,
+            },
+            timeframe="1d",
+        )
+        ok = bool(sigs) and sigs[0]["type"] == "BUY" and sigs[0]["composite_rating"] >= 65.0
+        _rec("EVAL-37", "U-068, U-079, U-080", "SignalEngine conditional RSI momentum & CMF/room confluence", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-37", "U-068, U-079, U-080", "SignalEngine conditional scoring", t0, False, repr(exc))
+
+    # EVAL-38: ml_evaluator joint probability, 0.30% cost & Calmar/Sortino/Ulcer
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.ml_evaluator import simulate_coupled_ratchet_portfolio
+
+        n_s = 30
+        sim = simulate_coupled_ratchet_portfolio(
+            buy_probabilities=np.full(n_s, 0.72),
+            t2_probabilities=np.full(n_s, 0.78),
+            prebuy_fill_probabilities=np.full(n_s, 0.85),
+            highs_windows=[np.linspace(100.0, 112.0, 11) for _ in range(n_s)],
+            lows_windows=[np.full(11, 99.0) for _ in range(n_s)],
+            closes_windows=[np.linspace(100.0, 110.0, 11) for _ in range(n_s)],
+            entry_prices=np.full(n_s, 100.0),
+            atr_pcts=np.full(n_s, 0.025),
+        )
+        ok = sim["trades"] > 0 and "calmar_ratio" in sim and "sortino_ratio" in sim and "ulcer_index" in sim
+        _rec("EVAL-38", "U-095, U-097", "Joint probability portfolio sim with 0.30% Indian cost & Calmar/Ulcer", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-38", "U-095, U-097", "ml_evaluator joint prob & risk KPIs", t0, False, repr(exc))
+
+    # EVAL-39: Queue B Bayesian sector shrinkage & consecutive SL cooldown
+    t0 = time.perf_counter()
+    try:
+        from types import SimpleNamespace
+        from backend.services.ml.queue_b_optimizer import compute_cooldown_symbols, compute_live_audit_attribution
+
+        audits = [
+            SimpleNamespace(symbol="LOSER.NS", sector="IT", profit_loss_pct=-2.5, status="STOPLOSS_HIT", updated_at="2026-12-02"),
+            SimpleNamespace(symbol="LOSER.NS", sector="IT", profit_loss_pct=-2.0, status="STOPLOSS_HIT", updated_at="2026-12-01"),
+        ] + [
+            SimpleNamespace(symbol=f"WIN{i}.NS", sector="IT", profit_loss_pct=3.5, status="TARGET_2_ACHIEVED", updated_at="2026-11-28")
+            for i in range(6)
+        ]
+        attr = compute_live_audit_attribution(audits)
+        cd = compute_cooldown_symbols(audits, consecutive_losses=2)
+        mult = attr["recommended_sector_multipliers"].get("IT", 0.0)
+        ok = (0.82 <= mult <= 1.12) and ("LOSER.NS" in cd) and ("WIN0.NS" not in cd)
+        _rec("EVAL-39", "U-108, U-109", "Queue B Bayesian sector shrinkage & 2-loss symbol cooldown", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-39", "U-108, U-109", "Queue B shrinkage & cooldown", t0, False, repr(exc))
+
+    # EVAL-40: Conformal Abstain Gate & PSI Feature Drift Monitor
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ai_engine import compute_conformal_abstain, compute_feature_psi
+
+        ab1 = compute_conformal_abstain(0.32, 0.34, 0.34, margin_floor=0.08)
+        ab2 = compute_conformal_abstain(0.10, 0.25, 0.65, margin_floor=0.08)
+        rng = np.random.default_rng(7)
+        psi_same = compute_feature_psi(rng.normal(0, 1, 500), rng.normal(0, 1, 500))
+        psi_shift = compute_feature_psi(rng.normal(0, 1, 500), rng.normal(2.5, 1, 500))
+        ok = ab1["abstain"] is True and ab2["abstain"] is False and psi_shift > 0.25 and psi_same < 0.15
+        _rec("EVAL-40", "U-094, U-099", "Conformal abstain wrapper & PSI feature drift detector", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-40", "U-094, U-099", "Conformal abstain & PSI drift", t0, False, repr(exc))
+
+    # EVAL-41: Golden Feature Parity across normalize_feature_dict & normalize_feature_matrix
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.feature_engineering import (
+            FEATURE_NAMES,
+            normalize_feature_dict,
+            normalize_feature_matrix,
+        )
+
+        raw_vals = {name: float(idx % 7) * 0.25 + 1.0 for idx, name in enumerate(FEATURE_NAMES)}
+        v_dict = np.asarray(normalize_feature_dict(raw_vals, FEATURE_NAMES), dtype=np.float64)
+        v_mat = normalize_feature_matrix(np.asarray([[raw_vals[n] for n in FEATURE_NAMES]], dtype=np.float64), FEATURE_NAMES)[0]
+        ok = np.allclose(v_dict, v_mat, rtol=1e-5, atol=1e-5)
+        _rec("EVAL-41", "U-110", "Golden feature normalization parity (dict vs matrix)", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-41", "U-110", "Golden feature normalization parity", t0, False, repr(exc))
+
+    # EVAL-42: Celery Beat Schedule includes Phase 2/3 closed-loop & F&O prewarm tasks
+    t0 = time.perf_counter()
+    try:
+        from backend.celery_app import celery_app
+
+        sched = celery_app.conf.beat_schedule or {}
+        ok = "false-signal-daily-audit" in sched and "prewarm-top-fno-chains" in sched
+        _rec("EVAL-42", "U-107, U-172", "Celery Beat includes false-signal audit & F&O prewarm", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-42", "U-107, U-172", "Celery Beat Phase 2/3 schedule", t0, False, repr(exc))
+
+    total_passed = sum(1 for r in results if r.passed)
+    return {
+        "suite": "PHASE_3_CORE_EVALS",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "total_evals": len(results),
+        "evals_passed": total_passed,
+        "evals_failed": len(results) - total_passed,
+        "pass_rate_pct": round((total_passed / max(1, len(results))) * 100.0, 1),
+        "duration_ms": round((time.perf_counter() - t_suite) * 1000.0, 2),
+        "results": [asdict(r) for r in results],
+    }
+
+
 async def run_all_evals_suite() -> Dict[str, Any]:
-    """Run Phase 0, Phase 1, and Phase 2 deterministic evaluation suites together."""
+    """Run Phase 0, Phase 1, Phase 2, and Phase 3 deterministic evaluation suites together."""
     p0 = await run_phase0_eval_suite()
     p1 = await run_phase1_eval_suite()
     p2 = await run_phase2_eval_suite()
-    combined = p0["results"] + p1["results"] + p2["results"]
+    p3 = await run_phase3_eval_suite()
+    combined = p0["results"] + p1["results"] + p2["results"] + p3["results"]
     total_passed = sum(1 for r in combined if r.get("passed"))
     return {
         "suite": "STOCKAI_ALL_PHASES_EVALS",
@@ -1077,6 +1280,7 @@ async def run_all_evals_suite() -> Dict[str, Any]:
             "phase_0": {k: v for k, v in p0.items() if k != "results"},
             "phase_1": {k: v for k, v in p1.items() if k != "results"},
             "phase_2": {k: v for k, v in p2.items() if k != "results"},
+            "phase_3": {k: v for k, v in p3.items() if k != "results"},
         },
         "results": combined,
     }

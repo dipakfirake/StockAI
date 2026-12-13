@@ -25,47 +25,70 @@ def analyze_predictions():
 async def _analyze_async():
     from backend.core.database import AsyncSessionLocal
     from backend.models.prediction_archive import PredictionArchive
-    from backend.services.market_data import market_data_service
+    from backend.data.ingestion.bhavcopy_service import bhavcopy_service
     from sqlalchemy import select
-    
+    import numpy as np
+
     async with AsyncSessionLocal() as db:
-        # Get pending predictions older than 1 day (or whatever horizon)
         threshold_date = datetime.now(timezone.utc) - timedelta(days=1)
-        
         stmt = select(PredictionArchive).where(
             PredictionArchive.is_correct == None,
-            PredictionArchive.created_at <= threshold_date
+            PredictionArchive.created_at <= threshold_date,
         )
         predictions = (await db.execute(stmt)).scalars().all()
-        
+        if not predictions:
+            return {"evaluated": 0, "brier": None}
+
+        syms = list({str(p.symbol) for p in predictions if getattr(p, "symbol", None)})
+        local_candles = await bhavcopy_service.prefetch_local_daily_candles(syms, lookback_days=30)
+
+        brier_terms = []
+        hits = 0
+        evaluated = 0
         for pred in predictions:
-            # 1. Fetch outcome
             try:
-                # We need the close price on the creation day, and the close price 1 day later
-                quote = await market_data_service.fetch_quote(pred.symbol)
-                current_price = quote.get("price", 0)
-                
-                # For simplicity in MVP, we just check if it moved in the predicted direction
-                # In real scenario, we compare precise dates
-                last_price = pred.features_snapshot.get("last_price") if pred.features_snapshot else current_price
-                
-                if last_price and last_price > 0:
-                    pct_change = (current_price - last_price) / last_price
-                    actual_direction = "BULLISH" if pct_change > 0.01 else "BEARISH" if pct_change < -0.01 else "NEUTRAL"
-                    
-                    pred.actual_outcome = actual_direction
-                    pred.is_correct = (pred.predicted_value == actual_direction)
-                    
-                    if not pred.is_correct:
-                        # Dummy root cause analysis
-                        if pred.confidence > 0.8:
-                            pred.error_reason = "Model overconfidence / unexpected market gap"
-                        else:
-                            pred.error_reason = "Normal market noise"
-                            
-                        logger.info(f"False signal flagged for {pred.symbol}: predicted {pred.predicted_value}, got {actual_direction}")
+                bars = local_candles.get(pred.symbol) or []
+                if not bars:
+                    continue
+                current_price = float(bars[-1].get("close") or 0.0)
+                feats = pred.features_snapshot if isinstance(pred.features_snapshot, dict) else {}
+                last_price = float(feats.get("last_price") or 0.0)
+                if last_price <= 0 or current_price <= 0:
+                    continue
+
+                pct_change = (current_price - last_price) / last_price
+                actual_direction = "BULLISH" if pct_change > 0.01 else "BEARISH" if pct_change < -0.01 else "NEUTRAL"
+                pred.actual_outcome = actual_direction
+                pred.is_correct = (pred.predicted_value == actual_direction)
+                evaluated += 1
+                if pred.is_correct:
+                    hits += 1
+
+                conf = float(np.clip(float(pred.confidence or 0.5), 0.01, 0.99))
+                brier_terms.append((conf - (1.0 if pred.is_correct else 0.0)) ** 2)
+
+                if not pred.is_correct:
+                    vix_v = float(feats.get("vix_norm", 0.0) or 0.0)
+                    if vix_v > 0.6:
+                        pred.error_reason = "HIGH_VIX_REGIME"
+                    elif abs(pct_change) > 0.03:
+                        pred.error_reason = "GAP_REVERSAL"
+                    elif float(pred.confidence or 0.0) > 0.75:
+                        pred.error_reason = "OVERCONFIDENT_CHOP_STOPOUT"
+                    else:
+                        pred.error_reason = "CHOP_STOPOUT"
+                    logger.info(
+                        "False signal flagged for %s: predicted=%s actual=%s reason=%s",
+                        pred.symbol,
+                        pred.predicted_value,
+                        actual_direction,
+                        pred.error_reason,
+                    )
             except Exception as e:
                 logger.error(f"Failed evaluating prediction {pred.id}: {e}")
-                
+
         await db.commit()
-        logger.info(f"Evaluated {len(predictions)} archived predictions.")
+        avg_brier = round(float(np.mean(brier_terms)), 4) if brier_terms else None
+        hit_rate = round(hits / max(1, evaluated) * 100.0, 2) if evaluated else None
+        logger.info("Evaluated %d archived predictions (hit_rate=%s%%, brier=%s).", evaluated, hit_rate, avg_brier)
+        return {"evaluated": evaluated, "hit_rate_pct": hit_rate, "brier": avg_brier}

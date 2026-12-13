@@ -31,6 +31,7 @@ celery_app = Celery(
         "backend.tasks.trading_tasks",
         "backend.tasks.swing_audit_tasks",
         "backend.tasks.maintenance_tasks",
+        "backend.tasks.false_signal_analysis",
     ],
 )
 
@@ -136,6 +137,18 @@ celery_app.conf.beat_schedule = {
     "daily-bhavcopy-sync": {
         "task": "backend.tasks.market_tasks.sync_daily_bhavcopy_task",
         "schedule": crontab(hour=13, minute=0, day_of_week="1-5"),
+        "options": {"expires": 3600, "priority": 9},
+    },
+    # Pre-warm top 2 liquid F&O option chains every 2m during market hours (U-172)
+    "prewarm-top-fno-chains": {
+        "task": "backend.tasks.market_tasks.prewarm_top_fno_chains",
+        "schedule": crontab(minute="*/2", hour="3-10", day_of_week="1-5"),
+        "options": {"expires": 90, "priority": 9},
+    },
+    # Closed-loop PredictionArchive outcome evaluation at 16:30 IST (11:00 UTC) Mon-Fri (U-107)
+    "false-signal-daily-audit": {
+        "task": "backend.tasks.false_signal_analysis.analyze_predictions",
+        "schedule": crontab(hour=11, minute=0, day_of_week="1-5"),
         "options": {"expires": 3600, "priority": 9},
     },
 }

@@ -28,10 +28,44 @@ from backend.services.ml.ensemble import compute_uncertainty_metrics, ensemble_p
 from backend.services.ml.lstm_model import lstm_predictor
 from backend.services.ml.transformer_model import transformer_predictor
 from backend.services.ml.feature_engineering import (
-    FEATURE_NAMES, N_FEATURES, SEQUENCE_LENGTH,
+    FEATURE_NAMES, N_FEATURES, ALPHA_EXTENDED_FEATURE_NAMES, N_EXTENDED_FEATURES, SEQUENCE_LENGTH,
     engineer_features, compute_target_3class, build_sequences, build_latest_sequence,
     normalize_feature_dict,
 )
+
+
+def compute_conformal_abstain(p_sell: float, p_hold: float, p_buy: float, margin_floor: float = 0.08) -> dict[str, object]:
+    """U-094: Split-conformal abstention wrapper when class probabilities lack clear separation."""
+    probs = sorted([float(p_sell), float(p_hold), float(p_buy)], reverse=True)
+    margin = probs[0] - probs[1]
+    abstain = margin < margin_floor
+    return {
+        "abstain": bool(abstain),
+        "conviction_margin": round(margin, 4),
+        "status": "ABSTAIN_LOW_CONVICTION" if abstain else "CONFIDENT",
+    }
+
+
+def compute_feature_psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10) -> float:
+    """U-099: Population Stability Index (PSI) for live feature drift monitoring."""
+    exp = np.asarray(expected, dtype=np.float64)
+    act = np.asarray(actual, dtype=np.float64)
+    exp = exp[np.isfinite(exp)]
+    act = act[np.isfinite(act)]
+    if len(exp) < 20 or len(act) < 20:
+        return 0.0
+    quantiles = np.linspace(0.0, 1.0, bins + 1)
+    edges = np.unique(np.quantile(exp, quantiles))
+    if len(edges) < 3:
+        return 0.0
+    edges[0] = -np.inf
+    edges[-1] = np.inf
+    exp_cnt, _ = np.histogram(exp, bins=edges)
+    act_cnt, _ = np.histogram(act, bins=edges)
+    exp_pct = np.clip(exp_cnt / max(1, len(exp)), 1e-4, 1.0)
+    act_pct = np.clip(act_cnt / max(1, len(act)), 1e-4, 1.0)
+    psi = float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+    return round(max(0.0, psi), 4)
 
 logger = get_logger(__name__)
 
@@ -582,7 +616,7 @@ class AIEngineService:
             "obv_price_divergence": _f(indicators.get("obv_price_divergence", 0.0)),
             "delivery_conviction_z": _f(indicators.get("delivery_conviction_z", 0.0)),
         }
-        if len(feat_list) == N_FEATURES:
+        if len(feat_list) in (N_FEATURES, N_EXTENDED_FEATURES):
             return normalize_feature_dict(feat_map, feat_list)
         return [feat_map.get(f, 0.0) for f in feat_list]
 

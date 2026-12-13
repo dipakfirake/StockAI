@@ -61,6 +61,22 @@ FEATURE_NAMES = [
 N_FEATURES = len(FEATURE_NAMES)  # 48
 SEQUENCE_LENGTH = 60              # bars of history fed to LSTM/Transformer
 
+ALPHA_EXTRA_FEATURES = [
+    "vcp_tightness_score", "ttm_squeeze_on", "ttm_momentum",
+    "weekly_ema20_slope", "weekly_supertrend_dir",
+    "avwap_52wh_dist", "avwap_52wl_dist",
+    "udvol_ratio_10d", "udvol_ratio_20d",
+    "clv_5d_weighted", "upper_wick_rejection",
+    "overhead_supply_hvn_dist", "stage2_weinstein",
+    "r_overnight_5d", "r_intraday_5d",
+    "residual_alpha_5d", "sortino_mom_20d",
+    "pead_drift_flag", "breakaway_gap_score",
+    "hurst_60d", "kaufman_er_20", "atr_stability_vv",
+    "cmf_20", "room_to_resistance_ratio",
+]
+ALPHA_EXTENDED_FEATURE_NAMES = FEATURE_NAMES + ALPHA_EXTRA_FEATURES  # 72
+N_EXTENDED_FEATURES = len(ALPHA_EXTENDED_FEATURE_NAMES)
+
 
 def normalize_ohlcv_df_corporate_actions(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -354,7 +370,197 @@ def engineer_features(
         if col in df.columns:
             df[col] = df[col].replace([np.inf, -np.inf], np.nan).ffill().fillna(0.0)
 
+    # ── Phase 3 Extended Causal Alpha Features (U-052..U-080) ────────────────────
+    # Strictly causal (uses <= t rolling/expanding windows only)
+    rng_pct = (high - low) / (close + 1e-8)
+    r5 = rng_pct.rolling(5, min_periods=2).mean()
+    r20 = rng_pct.rolling(20, min_periods=5).mean()
+    vol_dry = (volume.rolling(5, min_periods=2).mean() / (vol_sma20 + 1e-8)).clip(0.0, 3.0)
+    df["vcp_tightness_score"] = np.clip((1.0 - (r5 / (r20 + 1e-8))) * np.where(vol_dry < 0.85, 1.2, 0.7), -1.0, 1.5).fillna(0.0)
+
+    # TTM Squeeze (BB width vs Keltner 20x1.5*ATR width) + LinReg momentum proxy
+    kc_width = (3.0 * atr) / (close + 1e-8)
+    bb_w_raw = (df["bb_width_norm"] if "bb_width_norm" in df.columns else rng_pct)
+    df["ttm_squeeze_on"] = np.where(bb_w_raw < kc_width, 1.0, 0.0).astype(float)
+    mid_donchian = (high.rolling(20, min_periods=5).max() + low.rolling(20, min_periods=5).min()) / 2.0
+    sma20_px = close.rolling(20, min_periods=5).mean().ffill().fillna(close)
+    df["ttm_momentum"] = ((close - (mid_donchian + sma20_px) / 2.0) / (atr + 1e-8)).clip(-4.0, 4.0).fillna(0.0)
+
+    # Weekly causal trend proxy from 5-bar stepped EMA100 (~20W)
+    ema100_px = close.ewm(span=100, adjust=False).mean()
+    df["weekly_ema20_slope"] = ema100_px.pct_change(5).clip(-0.25, 0.25).fillna(0.0)
+    df["weekly_supertrend_dir"] = np.where(close > ema100_px, 1.0, -1.0)
+
+    # Causal Anchor-VWAP proxies from rolling 252d High/Low
+    pv_series = close * volume
+    cum_pv = pv_series.cumsum()
+    cum_v = volume.cumsum() + 1e-8
+    roll_hi_252 = high.rolling(252, min_periods=20).max()
+    roll_lo_252 = low.rolling(252, min_periods=20).min()
+    is_new_hi = (high >= roll_hi_252).astype(int)
+    is_new_lo = (low <= roll_lo_252).astype(int)
+    hi_anchor_pv = cum_pv.where(is_new_hi == 1).ffill().fillna(0.0)
+    hi_anchor_v = cum_v.where(is_new_hi == 1).ffill().fillna(0.0)
+    lo_anchor_pv = cum_pv.where(is_new_lo == 1).ffill().fillna(0.0)
+    lo_anchor_v = cum_v.where(is_new_lo == 1).ffill().fillna(0.0)
+    avwap_hi = np.where((cum_v - hi_anchor_v) > 1e-6, (cum_pv - hi_anchor_pv) / (cum_v - hi_anchor_v + 1e-8), close)
+    avwap_lo = np.where((cum_v - lo_anchor_v) > 1e-6, (cum_pv - lo_anchor_pv) / (cum_v - lo_anchor_v + 1e-8), close)
+    df["avwap_52wh_dist"] = ((close - avwap_hi) / (atr + 1e-8)).clip(-5.0, 5.0)
+    df["avwap_52wl_dist"] = ((close - avwap_lo) / (atr + 1e-8)).clip(-5.0, 5.0)
+
+    # Up-Volume / Down-Volume Ratio (10D & 20D)
+    up_v = volume.where(close >= prev_close.fillna(close), 0.0)
+    dn_v = volume.where(close < prev_close.fillna(close), 0.0)
+    df["udvol_ratio_10d"] = np.log1p(up_v.rolling(10, min_periods=3).sum() / (dn_v.rolling(10, min_periods=3).sum() + 1.0)).clip(0.0, 3.0).fillna(0.69)
+    df["udvol_ratio_20d"] = np.log1p(up_v.rolling(20, min_periods=5).sum() / (dn_v.rolling(20, min_periods=5).sum() + 1.0)).clip(0.0, 3.0).fillna(0.69)
+
+    # Close Location Value (CLV) & Upper Wick Rejection
+    open_px = df["Open"].astype(float)
+    clv = ((2.0 * close - high - low) / (high - low + 1e-8)).clip(-1.0, 1.0)
+    df["clv_5d_weighted"] = clv.rolling(5, min_periods=2).mean().fillna(0.0)
+    upper_wick = (high - np.maximum(open_px, close)) / (high - low + 1e-8)
+    df["upper_wick_rejection"] = upper_wick.rolling(3, min_periods=1).mean().clip(0.0, 1.0).fillna(0.0)
+
+    # Overhead Supply Distance & Weinstein Stage 2
+    df["overhead_supply_hvn_dist"] = ((roll_hi_252 - close) / (atr + 1e-8)).clip(0.0, 15.0).fillna(0.0)
+    sma150_px = close.rolling(150, min_periods=30).mean().ffill().fillna(close)
+    df["stage2_weinstein"] = np.where(
+        (close > sma150_px) & (sma150_px.diff(10).fillna(0.0) > 0) & (close >= 0.85 * roll_hi_252.fillna(close)),
+        1.0,
+        0.0,
+    )
+
+    # Overnight vs Intraday Return Decomposition (5D cumulative)
+    r_on = (open_px / (prev_close + 1e-8) - 1.0).clip(-0.20, 0.20).fillna(0.0)
+    r_id = (close / (open_px + 1e-8) - 1.0).clip(-0.20, 0.20).fillna(0.0)
+    df["r_overnight_5d"] = r_on.rolling(5, min_periods=1).sum().clip(-0.5, 0.5).fillna(0.0)
+    df["r_intraday_5d"] = r_id.rolling(5, min_periods=1).sum().clip(-0.5, 0.5).fillna(0.0)
+
+    # 5D Residual Alpha vs Nifty & 20D Sortino Momentum
+    if "nifty_ret_5d" in df.columns:
+        df["residual_alpha_5d"] = (df["price_return_5d"] - df.get("beta_60d", 1.0) * df["nifty_ret_5d"]).clip(-0.5, 0.5).fillna(0.0)
+    else:
+        df["residual_alpha_5d"] = df["price_return_5d"].clip(-0.5, 0.5).fillna(0.0)
+    df["sortino_mom_20d"] = (df["price_return_20d"] / (df["downside_dev_20d"] + 0.005)).clip(-8.0, 8.0).fillna(0.0)
+
+    # PEAD Drift & Breakaway Gap Score
+    rvol_s = (volume / (vol_sma20 + 1e-8)).fillna(1.0)
+    pead_hit = ((rvol_s >= 2.5) & (daily_ret >= 0.03) & (clv >= 0.6)).astype(float)
+    df["pead_drift_flag"] = pead_hit.rolling(10, min_periods=1).max().fillna(0.0)
+    df["breakaway_gap_score"] = np.where((r_on >= 0.015) & (rvol_s >= 1.8) & (clv >= 0.65), np.clip(r_on * 20.0, 0.0, 2.0), 0.0)
+
+    # 60D Hurst-proxy (Variance Ratio log2(var20 / (4 * var5)) + 0.5) & Kaufman Efficiency Ratio
+    var5 = daily_ret.rolling(60, min_periods=20).var() + 1e-10
+    ret4 = close.pct_change(4).fillna(0.0)
+    var20 = ret4.rolling(60, min_periods=20).var() + 1e-10
+    df["hurst_60d"] = np.clip(0.5 + 0.25 * np.log((var20 / (4.0 * var5)).clip(0.25, 4.0)), 0.1, 0.9).fillna(0.5)
+    net_move_20 = close.diff(20).abs()
+    sum_move_20 = close.diff(1).abs().rolling(20, min_periods=5).sum() + 1e-8
+    df["kaufman_er_20"] = (net_move_20 / sum_move_20).clip(0.0, 1.0).fillna(0.3)
+
+    # Volatility-of-Volatility (ATR Stability) & Chaikin Money Flow (CMF 20)
+    atr_p_s = df["atr_pct"]
+    df["atr_stability_vv"] = (atr_p_s.rolling(20, min_periods=5).std() / (atr_p_s.rolling(20, min_periods=5).mean() + 1e-6)).clip(0.0, 2.0).fillna(0.2)
+    mfv = clv * volume
+    df["cmf_20"] = (mfv.rolling(20, min_periods=5).sum() / (volume.rolling(20, min_periods=5).sum() + 1e-8)).clip(-1.0, 1.0).fillna(0.0)
+
+    # Overhead Room-to-Resistance Ratio (distance to 52W High / 1.5*ATR SL)
+    sl_dist = 1.5 * atr + 1e-8
+    df["room_to_resistance_ratio"] = ((roll_hi_252 - close).clip(lower=0.0) / sl_dist).clip(0.0, 10.0).fillna(2.0)
+
+    for col in ALPHA_EXTRA_FEATURES:
+        if col in df.columns:
+            df[col] = df[col].replace([np.inf, -np.inf], np.nan).ffill().fillna(0.0)
+
     return df
+
+
+def compute_cross_sectional_ranks(frames_by_symbol: dict[str, pd.DataFrame]) -> dict[str, dict[str, float]]:
+    """U-051: Compute latest daily cross-sectional percentile ranks across universe."""
+    rows = []
+    for sym, df in (frames_by_symbol or {}).items():
+        if df is None or df.empty:
+            continue
+        last = df.iloc[-1]
+        rows.append({
+            "symbol": sym,
+            "ret20": float(last.get("price_return_20d", 0.0) or 0.0),
+            "sortino": float(last.get("sortino_mom_20d", 0.0) or 0.0),
+            "rsi14": float(last.get("rsi_14", 50.0) or 50.0),
+            "rvol": float(last.get("vol_ratio", 1.0) or 1.0),
+            "atr_pct": float(last.get("atr_pct", 0.02) or 0.02),
+        })
+    if not rows:
+        return {}
+    rdf = pd.DataFrame(rows).set_index("symbol")
+    out: dict[str, dict[str, float]] = {}
+    for col, out_k in [
+        ("ret20", "rank_ret20"),
+        ("sortino", "rank_sharpe60"),
+        ("rsi14", "rank_rsi14"),
+        ("rvol", "rank_rvol"),
+        ("atr_pct", "rank_atr_pct"),
+    ]:
+        ranks = rdf[col].rank(pct=True)
+        for sym, val in ranks.items():
+            out.setdefault(str(sym), {})[out_k] = round(float(val), 4)
+    return out
+
+
+def compute_excess_return_triple_barrier_labels(
+    df: pd.DataFrame,
+    nifty_df: pd.DataFrame | None = None,
+    horizon: int = 11,
+    k_profit: float = 2.0,
+    k_sl: float = 1.2,
+    cost_pct: float = 0.0030,
+) -> pd.DataFrame:
+    """
+    U-081 & U-082: Excess-return triple-barrier labeling (`r_stock - beta * r_nifty`)
+    plus continuous forward MFE/ATR and MAE/ATR regression targets.
+    """
+    out = compute_triple_barrier_path_labels(
+        df,
+        horizon=horizon,
+        k_profit=k_profit,
+        k_sl=k_sl,
+        cost_pct=cost_pct,
+    )
+    closes = out["Close"].to_numpy(dtype=np.float64)
+    highs = out["High"].to_numpy(dtype=np.float64)
+    lows = out["Low"].to_numpy(dtype=np.float64)
+    atrs = (out["atr_pct"].to_numpy(dtype=np.float64) * closes) if "atr_pct" in out.columns else np.maximum(closes * 0.02, 1e-6)
+    betas = out["beta_60d"].to_numpy(dtype=np.float64) if "beta_60d" in out.columns else np.ones(len(out))
+
+    nifty_closes = None
+    if nifty_df is not None and not nifty_df.empty:
+        nc = "Close" if "Close" in nifty_df.columns else ("close" if "close" in nifty_df.columns else None)
+        if nc:
+            nifty_closes = nifty_df[nc].reindex(out.index, method="ffill").to_numpy(dtype=np.float64)
+
+    n = len(out)
+    excess_ret = np.full(n, np.nan, dtype=np.float64)
+    mfe_atr = np.full(n, np.nan, dtype=np.float64)
+    mae_atr = np.full(n, np.nan, dtype=np.float64)
+    for i in range(n - horizon):
+        c0 = closes[i]
+        a0 = max(atrs[i], c0 * 0.005, 1e-6)
+        if c0 <= 0:
+            continue
+        fwd_hi = float(np.max(highs[i + 1 : i + 1 + horizon]))
+        fwd_lo = float(np.min(lows[i + 1 : i + 1 + horizon]))
+        mfe_atr[i] = round((fwd_hi - c0) / a0, 4)
+        mae_atr[i] = round((c0 - fwd_lo) / a0, 4)
+        stock_r = (closes[i + horizon] / c0) - 1.0
+        mkt_r = 0.0
+        if nifty_closes is not None and nifty_closes[i] > 0:
+            mkt_r = (nifty_closes[i + horizon] / nifty_closes[i]) - 1.0
+        excess_ret[i] = stock_r - (float(np.clip(betas[i], 0.2, 2.5)) * mkt_r)
+
+    out["excess_fwd_return"] = excess_ret
+    out["mfe_atr"] = mfe_atr
+    out["mae_atr"] = mae_atr
+    return out
 
 
 def compute_triple_barrier_path_labels(

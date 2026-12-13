@@ -29,8 +29,8 @@ async def test_phase2_eval_suite_all_pass():
     assert res["evals_passed"] == 12, f"Failed Phase 2 evals: {failed}"
 
     combined = await run_all_evals_suite()
-    assert combined["total_evals"] == 34
-    assert combined["evals_passed"] == 34
+    assert combined["total_evals"] >= 34
+    assert combined["evals_passed"] == combined["total_evals"]
 
 
 def test_alembic_20261210_0005_lineage():

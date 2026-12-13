@@ -156,12 +156,45 @@ def compute_live_audit_attribution(audits: Iterable[Any]) -> Dict[str, Any]:
             "avg_return_pct": avg_r,
             "sl_hits": by_sector_sl[sec],
         }
-        # Modest multiplier [0.85, 1.15] only once sample size >= 4
+        # U-108: Bayesian shrinkage toward 1.0 once sample size >= 4, bounded [0.82, 1.12]
         if n >= 4:
-            sector_multipliers[sec] = round(float(np.clip(1.0 + (avg_r / 25.0), 0.85, 1.15)), 3)
+            shrink = n / (n + 10.0)
+            raw_mult = 1.0 + shrink * (avg_r / 20.0)
+            sector_multipliers[sec] = round(float(np.clip(raw_mult, 0.82, 1.12)), 3)
 
     return {
         "total_evaluated": total,
         "sectors": sector_summary,
         "recommended_sector_multipliers": sector_multipliers,
     }
+
+
+def compute_cooldown_symbols(audits: Iterable[Any], consecutive_losses: int = 2) -> Dict[str, Dict[str, Any]]:
+    """
+    U-109: Identify symbols with >= N consecutive stop-loss hits so Screener & AutoTrader
+    can enforce stricter confirmation / temporary cooldowns.
+    """
+    by_sym: Dict[str, List[Any]] = defaultdict(list)
+    for a in audits:
+        sym = str(getattr(a, "symbol", "") or "").upper().strip()
+        if sym:
+            by_sym[sym].append(a)
+
+    cooldowns: Dict[str, Dict[str, Any]] = {}
+    for sym, rows in by_sym.items():
+        rows_sorted = sorted(
+            rows,
+            key=lambda r: str(getattr(r, "updated_at", None) or getattr(r, "created_at", None) or ""),
+            reverse=True,
+        )
+        streak = 0
+        for r in rows_sorted:
+            st = str(getattr(r, "status", "") or "").upper()
+            ret = float(getattr(r, "profit_loss_pct", None) or getattr(r, "actual_return_pct", None) or 0.0)
+            if st == "STOPLOSS_HIT" or (st == "CLOSED" and ret < -0.5):
+                streak += 1
+            elif st in ("TARGET_ACHIEVED", "TARGET_1_ACHIEVED", "TARGET_2_ACHIEVED", "TARGET_3_ACHIEVED", "STOPPED_IN_PROFIT") or ret > 0:
+                break
+        if streak >= max(2, int(consecutive_losses)):
+            cooldowns[sym] = {"consecutive_losses": streak, "cooldown_active": True}
+    return cooldowns

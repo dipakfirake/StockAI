@@ -26,7 +26,8 @@ def simulate_coupled_ratchet_portfolio(
     prob_threshold: float = 0.54,
     sl_atr_mult: float = 1.5,
     t1_fraction: float = 0.55,
-    round_trip_cost: float = 0.0020,
+    round_trip_cost: float = 0.0030,
+    prebuy_fill_probabilities: Optional[np.ndarray] = None,
 ) -> Dict[str, float]:
     """
     Simulate realistic 11-day coupled-ratchet swing trades on blind OOS signals.
@@ -39,7 +40,10 @@ def simulate_coupled_ratchet_portfolio(
     for i in range(len(entry_prices)):
         p_win = float(buy_probabilities[i])
         p_t2 = float(t2_probabilities[i])
-        p_eff = max(p_win, p_t2)
+        if prebuy_fill_probabilities is not None and i < len(prebuy_fill_probabilities):
+            p_eff = float(np.clip(float(prebuy_fill_probabilities[i]) * p_t2, 0.0, 1.0))
+        else:
+            p_eff = float(np.clip(0.65 * p_win + 0.35 * p_t2, 0.0, 1.0))
         if p_eff < prob_threshold:
             continue
 
@@ -119,15 +123,25 @@ def simulate_coupled_ratchet_portfolio(
     # Realistic 10% fixed-fractional allocation per concurrent swing position
     equity = np.cumprod(1.0 + np.clip(0.10 * arr, -0.05, 0.08))
     peaks = np.maximum.accumulate(equity)
-    dd = np.max((peaks - equity) / np.maximum(peaks, 1e-8)) * 100.0
+    drawdowns = (peaks - equity) / np.maximum(peaks, 1e-8) * 100.0
+    dd = float(np.max(drawdowns))
+    ulcer_index = float(np.sqrt(np.mean(drawdowns ** 2)))
+    tot_ret = float((equity[-1] - 1.0) * 100.0)
+    calmar = round(tot_ret / max(dd, 0.5), 3)
+    neg_arr = arr[arr < 0]
+    down_std = float(np.std(neg_arr)) if len(neg_arr) > 1 else 0.02
+    sortino = round(float(np.mean(arr) / max(down_std, 1e-4) * np.sqrt(min(252, n_trades))), 3)
 
     return {
         "trades": int(n_trades),
         "win_rate_pct": round((wins / n_trades) * 100.0, 2),
         "profit_factor": round(float(pf), 3),
         "expectancy_pct": round(float(np.mean(arr) * 100.0), 3),
-        "total_return_pct": round(float((equity[-1] - 1.0) * 100.0), 2),
-        "max_drawdown_pct": round(float(dd), 2),
+        "total_return_pct": round(tot_ret, 2),
+        "max_drawdown_pct": round(dd, 2),
+        "calmar_ratio": calmar,
+        "sortino_ratio": sortino,
+        "ulcer_index": round(ulcer_index, 3),
         "whipsaw_losses": int(whipsaw_losses),
     }
 

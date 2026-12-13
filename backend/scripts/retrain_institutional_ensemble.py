@@ -333,6 +333,11 @@ def split_chronological_folds(prepared: List[Dict[str, Any]], stride_train: int 
                 X_seq.append(seq_x)
                 y_seq.append(targets[i])
                 fwd_seq.append(fwd[i])
+                # U-085: Inverse ATR volatility + concurrency weight bounded [0.4, 2.5]
+                vol_w = float(np.clip(0.025 / max(atr_pcts[i], 0.008), 0.4, 2.5))
+                if not hasattr(_collect, "_weights"):
+                    _collect._weights = []
+                _collect._weights.append(vol_w)
 
                 if np.isfinite(pb[i]):
                     X_pb.append(row_x)
@@ -348,9 +353,13 @@ def split_chronological_folds(prepared: List[Dict[str, Any]], stride_train: int 
                     meta_entries.append(closes[i])
                     meta_atrs.append(atr_pcts[i])
 
+        w_arr = np.asarray(getattr(_collect, "_weights", []), dtype=np.float32)
+        if hasattr(_collect, "_weights"):
+            delattr(_collect, "_weights")
         return {
             "X_tab": np.asarray(X_tab_all, dtype=np.float32),
             "y": np.asarray(y_all, dtype=np.int64),
+            "weights": w_arr if len(w_arr) == len(y_all) else np.ones(len(y_all), dtype=np.float32),
             "is_large": np.asarray(is_large_all, dtype=np.int8),
             "X_pb": np.asarray(X_pb, dtype=np.float32),
             "y_pb": np.asarray(y_pb, dtype=np.int64),
@@ -424,7 +433,8 @@ def train_lightgbm_models(splits: Dict[str, Any]) -> tuple[lgb.Booster, lgb.Boos
         X_te = pd.DataFrame(te["X_tab"][te_idx] if te_idx.sum() > 300 else te["X_tab"], columns=FEATURE_NAMES)
         y_te = te["y"][te_idx] if te_idx.sum() > 300 else te["y"]
 
-        dtrain = lgb.Dataset(X_tr, label=y_tr)
+        w_tr = tr["weights"][tr_idx] if (tr_idx.sum() > 1000 and "weights" in tr) else tr.get("weights")
+        dtrain = lgb.Dataset(X_tr, label=y_tr, weight=w_tr)
         dval = lgb.Dataset(X_va, label=y_va, reference=dtrain)
         booster = lgb.train(
             params,
@@ -742,6 +752,11 @@ def run_pipeline(
         },
         "oos_portfolio_net_of_cost": oos_portfolio,
         "queue_b_params": qb_cfg,
+        "gatekeeper_checks": {
+            "auc_ge_0_56": bool(oos_class_cal.get("auc_roc", 0.0) >= 0.56),
+            "pf_ge_1_35": bool(oos_portfolio.get("profit_factor", 0.0) >= 1.35),
+            "dd_le_15": bool(oos_portfolio.get("max_drawdown_pct", 100.0) <= 15.0),
+        },
         "timestamp_utc": time.time(),
     }
 

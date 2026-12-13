@@ -236,3 +236,26 @@ def sync_daily_bhavcopy_task(max_trading_days: int = 5):
         logger.error(f"Daily Bhavcopy sync failed: {exc}")
         return {"error": str(exc)}
 
+
+@celery_app.task(name="backend.tasks.market_tasks.prewarm_top_fno_chains")
+def prewarm_top_fno_chains():
+    """U-172: Pre-warm top liquid index option chains during market hours (<= 1 req/min budget)."""
+    try:
+        from backend.data.ingestion.nse_scraper import nse_scraper
+        if not nse_scraper.is_market_open():
+            return {"skipped": "market_closed"}
+
+        async def _warm():
+            from backend.services.options_chain_feeder import fetch_option_chain
+            warmed = []
+            for sym in ("^NSEI", "^NSEBANK"):
+                res = await fetch_option_chain(sym)
+                if isinstance(res, dict) and res.get("chain"):
+                    warmed.append(sym)
+            return {"warmed": warmed}
+
+        return run_in_worker_loop(_warm())
+    except Exception as exc:
+        logger.debug(f"F&O chain prewarm skipped: {exc}")
+        return {"error": str(exc)}
+

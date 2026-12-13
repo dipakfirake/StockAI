@@ -149,6 +149,7 @@ export default function NavBar() {
   ]
 
   const toolLinks = [
+    { to: '/futures', label: 'Futures Basis & OI', icon: TrendingUp },
     { to: '/scanner', label: 'Technical Scanner', icon: Search },
     { to: '/smc-watchlist', label: 'SMC Liquidity Zones', icon: Target },
     { to: '/heatmap', label: 'Market Heatmap', icon: Grid },
