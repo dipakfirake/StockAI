@@ -149,7 +149,7 @@ def test_path_dependent_triple_barrier_and_pre_buy_labels():
 
 def test_quant_committee_pre_buy_and_uncertainty_and_queue_b():
     bars = _make_clean_bars(65, base=100.0, slope=0.4)
-    cmp_px = float(bars[-1]["close"]) + 2.5  # Approaching Best Buy ~ 2% above EMA/POC
+    cmp_px = float(bars[-1]["close"])  # Approaching Best Buy ~ 3.6% above canonical VP/AVWAP/EMA confluence median
     indicators = {
         "atr_14": 3.0,
         "ema_21": cmp_px - 2.6,

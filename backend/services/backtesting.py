@@ -129,6 +129,8 @@ class BacktestEngine:
             res = BacktestEngine._supertrend_trend_rider(df, params, initial_capital, symbol, slippage_pct, commission)
         elif strategy == "smc_liquidity_fvg":
             res = BacktestEngine._smc_liquidity_fvg(df, params, initial_capital, symbol, slippage_pct, commission)
+        elif strategy == "options_iron_condor":
+            res = BacktestEngine._options_iron_condor(df, params, initial_capital, symbol, slippage_pct, commission)
         
         res["timeframe"] = tf
         res["benchmark"] = benchmark_metrics
@@ -914,6 +916,75 @@ class BacktestEngine:
             "params": params,
             "metrics": metrics,
             "trades": trades[-20:],
+            "equity_curve": equity_curve,
+        }
+
+    @staticmethod
+    def _options_iron_condor(df: pd.DataFrame, params: dict, capital: float, symbol: str, slippage_pct: float, commission: float) -> dict:
+        """
+        U-217: Black-Scholes 5-trading-day Weekly Iron Condor Backtest Simulator.
+        Sells ±1.2 sigma OTM strangle & buys ±2.2 sigma protective wings, deducting statutory options costs.
+        """
+        from backend.services.options_engine import BlackScholesEngine, OptionsChainGenerator
+
+        lots = max(1, int(params.get("lots", 1)))
+        lot_size = OptionsChainGenerator.get_lot_size(symbol, float(df["Close"].iloc[-1]) if len(df) else 1000.0)
+        qty = lots * lot_size
+
+        closes = df["Close"].astype(float)
+        hv20 = closes.pct_change().rolling(20, min_periods=10).std() * np.sqrt(252)
+        trades, equity_curve = [], []
+        equity = float(capital)
+        i = 25
+        while i + 5 < len(df):
+            spot_in = float(closes.iloc[i])
+            sigma = float(np.clip(hv20.iloc[i] if pd.notna(hv20.iloc[i]) else 0.16, 0.10, 0.45))
+            T_in = 5.0 / 252.0
+            wing_1 = sigma * spot_in * np.sqrt(T_in) * 1.2
+            wing_2 = sigma * spot_in * np.sqrt(T_in) * 2.2
+            sc = spot_in + wing_1
+            lc = spot_in + wing_2
+            sp = max(1.0, spot_in - wing_1)
+            lp = max(1.0, spot_in - wing_2)
+
+            cr_ce = BlackScholesEngine.call_price(spot_in, sc, T_in, 0.065, sigma) - BlackScholesEngine.call_price(spot_in, lc, T_in, 0.065, sigma)
+            cr_pe = BlackScholesEngine.put_price(spot_in, sp, T_in, 0.065, sigma) - BlackScholesEngine.put_price(spot_in, lp, T_in, 0.065, sigma)
+            net_credit = max(0.5, cr_ce + cr_pe)
+
+            spot_out = float(closes.iloc[i + 5])
+            payoff_ce = max(0.0, spot_out - sc) - max(0.0, spot_out - lc)
+            payoff_pe = max(0.0, sp - spot_out) - max(0.0, lp - spot_out)
+            gross_pnl = (net_credit - payoff_ce - payoff_pe) * qty
+            charges = OptionsChainGenerator.calculate_fno_statutory_charges(
+                [
+                    {"action": "SELL", "type": "CE", "strike": sc, "price": max(1.0, cr_ce)},
+                    {"action": "BUY", "type": "CE", "strike": lc, "price": 1.0},
+                    {"action": "SELL", "type": "PE", "strike": sp, "price": max(1.0, cr_pe)},
+                    {"action": "BUY", "type": "PE", "strike": lp, "price": 1.0},
+                ],
+                lot_size=lot_size,
+                lots=lots,
+                instrument_type="OPT",
+            )
+            net_pnl = gross_pnl - float(charges.get("total_inr", commission * 4))
+            equity = max(0.0, equity + net_pnl)
+            trades.append({
+                "entry": round(net_credit, 2),
+                "exit": round(payoff_ce + payoff_pe, 2),
+                "pnl": round(net_pnl, 2),
+                "entry_date": df.index[i].isoformat(),
+                "exit_date": df.index[i + 5].isoformat(),
+                "outcome": "CONDOR_WIN" if net_pnl > 0 else "CONDOR_LOSS",
+            })
+            equity_curve.append({"date": df.index[i + 5].isoformat(), "equity": round(equity, 2)})
+            i += 5
+
+        return {
+            "symbol": symbol,
+            "strategy": "options_iron_condor",
+            "params": params,
+            "metrics": BacktestEngine._compute_metrics(trades, equity_curve, capital),
+            "trades": trades,
             "equity_curve": equity_curve,
         }
 

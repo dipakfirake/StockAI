@@ -15,13 +15,13 @@ from backend.services.eval_harness import run_all_evals_suite, run_phase4_eval_s
 @pytest.mark.asyncio
 async def test_phase4_eval_suite_all_pass():
     res = await run_phase4_eval_suite()
-    assert res["total_evals"] == 8
+    assert res["total_evals"] == 12
     failed = [r for r in res["results"] if not r["passed"]]
-    assert res["evals_passed"] == 8, f"Failed Phase 4 evals: {failed}"
+    assert res["evals_passed"] == 12, f"Failed Phase 4 evals: {failed}"
 
     combined = await run_all_evals_suite()
-    assert combined["total_evals"] == 50
-    assert combined["evals_passed"] == 50
+    assert combined["total_evals"] == 54
+    assert combined["evals_passed"] == 54
 
 
 def test_admin_models_scorecard_auth_and_contract():

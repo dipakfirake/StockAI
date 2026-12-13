@@ -2000,6 +2000,11 @@ class ScreenerService:
                 "is_below_best_buy": is_below_best_buy,
                 "entry_timing_status": entry_timing_status,
                 "entry_type": entry_type,
+                "breakout_watch_status": (
+                    "CONFIRMED_BREAKOUT"
+                    if entry_type == "BREAKOUT_CONFIRMATION" and current_price >= optimal_entry_price and rvol >= 1.3
+                    else ("WATCHING_BREAKOUT" if entry_type == "BREAKOUT_CONFIRMATION" else None)
+                ),
                 "entry_zone": entry_zone,
                 "entry_advice": entry_advice,
                 "stop_loss": round(stop_loss, 2),

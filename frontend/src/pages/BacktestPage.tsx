@@ -13,6 +13,7 @@ const STRATEGIES = [
   { id: 'ai_machine_learning', name: 'LightGBM Directional Model', defaultParams: { qty_mode: 'atr', risk_pct: 0.02, confidence_threshold: 58 }, description: 'Simulates model predictions using ATR-based position sizing and trailing stops.' },
   { id: 'supertrend_trend_rider', name: 'SuperTrend + 200 EMA', defaultParams: { period: 10, multiplier: 3.0, quantity: 10 }, description: 'Buys when price holds above 200 EMA and SuperTrend turns bullish, trailing with ATR stops.' },
   { id: 'smc_liquidity_fvg', name: 'SMC Liquidity & FVG', defaultParams: { gap_pct: 0.3, risk_reward: 2.5, quantity: 10 }, description: 'Enters on Fair Value Gap pullbacks with tight stop losses and 2.5R targets.' },
+  { id: 'options_iron_condor', name: 'Options Iron Condor (BS Vol-Gated)', defaultParams: { lots: 1 }, description: 'Simulates 5-day ±1.2σ OTM credit condors with ±2.2σ wings and statutory options fees.' },
 ]
 
 export default function BacktestPage() {

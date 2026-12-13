@@ -14,6 +14,24 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13)
 
+- **REMAINING BUILDABLE ITEMS (`U-193`, `U-207`, `U-167`, `U-182`, `U-217`), OFFLINE EQUITY ML RETRAIN & `EVAL-51..54` (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
+  - **Breakout Watch Status (`U-193`) & Composite Multi-TF Alerts (`U-207`):**
+    - Added `breakout_watch_status` (`CONFIRMED_BREAKOUT` when `entry_type == "BREAKOUT_CONFIRMATION"` and `current_price >= optimal_entry_price and rvol >= 1.3`, `WATCHING_BREAKOUT` when `BREAKOUT_CONFIRMATION`, else `None`) in `backend/services/screener.py` and surfaced `Watching Breakout` / `Breakout Confirmed` labels + `TradePlan.breakout_watch_status` typing in `frontend/src/pages/SwingScreenerPage.tsx`.
+    - Added `COMPOSITE_RSI_VWAP` (`rsi_14 <= condition_value` AND `cmp > vwap`) evaluation branch in `backend/tasks/alert_tasks.py` and option `{ value: 'COMPOSITE_RSI_VWAP', label: 'Composite: RSI <= X & Price > VWAP' }` in `frontend/src/pages/AlertsPage.tsx`.
+  - **DB-Backed F&O Training Loaders (`U-167`, `U-182`) & Weekly Iron Condor Backtester (`U-217`):**
+    - Added `load_options_iv_history_from_db(min_rows=60)` + `--from-db` CLI flag in `backend/scripts/train_options_models.py` and `load_futures_bars_from_db(min_rows=60)` + `--from-db` CLI flag in `backend/scripts/train_futures_models.py`.
+    - Added `strategy == "options_iron_condor"` (`BacktestEngine._options_iron_condor()`, 5-day BS ±1.2σ/±2.2σ weekly credit condor with `calculate_fno_statutory_charges`) in `backend/services/backtesting.py` and wired it into `frontend/src/pages/BacktestPage.tsx`.
+  - **Offline Institutional Equity ML Retrain (`retrain_institutional_ensemble.py --retrain-trees`):**
+    - Backed up prior weights to `backend/models/vault/v1.8_pre_phase3_equity` (25 files).
+    - **OOS Comparison (Baseline -> Retrained):**
+      - Calibrated Ensemble OOS `auc_roc`: **`0.572` -> `0.603`** | `brier_score`: **`0.1669` -> `0.163`**
+      - OOS Portfolio (`0.20%` cost): `trades` `4829 -> 3514`, `win_rate_pct` **`46.84%` -> `49.86%`**, `profit_factor` **`0.967` -> `1.194`**, `expectancy_pct` **`-0.076%` -> `+0.453%`**, `total_return_pct` **`-35.92%` -> `+358.49%`**, `max_drawdown_pct` **`67.54%` -> `22.32%`** (`calmar_ratio=16.062`, `sortino_ratio=3.785`, `ulcer_index=8.466`; `PreBuy Fill OOS AUC=0.7733`, `Conditional T2-Given-BestBuy OOS AUC=0.5263`). Note: `PF 1.194` and `DD 22.32%` are substantial improvements over baseline, though still shy of ideal `>= 1.35` PF / `<= 15%` DD targets; `v1.8_pre_phase3_equity` remains preserved in the vault.
+  - **Verification Run (Post-Final-Edit):**
+    - `py_compile` across all modified `.py` files (`screener.py`, `alert_tasks.py`, `train_options_models.py`, `train_futures_models.py`, `backtesting.py`, `eval_harness.py`, `test_phase4_evals.py`, `test_institutional_quant_upgrade.py`): **exit `0`**.
+    - `backend/tests/test_institutional_quant_upgrade.py`: updated `test_quant_committee_pre_buy_and_uncertainty_and_queue_b` fixture `cmp_px` from `bars[-1]["close"] + 2.5` (`+5.70%` above canonical VP/AVWAP/EMA confluence median -> `EXTENDED_WAIT`) to `bars[-1]["close"]` (`+3.6%` -> `PRE_BUY_APPROACHING`).
+    - 14-suite backend `pytest` (`test_phase0..4_evals.py` + 9 regression suites): **`64 passed, 14 warnings in 141.01s` (`0` failed; `54 / 54` evals passed including `EVAL-51..EVAL-54`)**.
+    - Frontend (`SwingScreenerPage.tsx`, `AlertsPage.tsx`, `BacktestPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), and `npm run build` (`2005 modules built in 14.81s`) passed.
+
 - **PHASE 4 EXECUTION REALISM, BACKTEST MONTE CARLO, NLP EVENT/DEDUP, CITATION RAG, SENTINEL PROBE & MODEL OPS SCORECARD (`U-193`–`U-238` + `EVAL-43`..`EVAL-50`) (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
   - **Execution & Order Realism (`paper_trading.py`, `exit_radar_service.py`):**
     - Added `BRACKET`, `TRAILING_SL`, and `GTT_OCO` order-type validation and execution routing alongside pre-trade liquidity participation warning (`> 2%` volume) in `PaperTradingService.place_order()`; verified `ExitRadarService` `macro_crash_lock` escalation.

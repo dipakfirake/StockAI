@@ -26,7 +26,8 @@ interface TradePlan {
   cmp?: number
   best_buy_price?: number
   optimal_entry_price?: number
-  entry_type?: 'PULLBACK_DIP' | 'BREAKOUT' | 'MARKET_CMP' | 'RALLY_SELL' | 'BREAKDOWN' | 'CONSOLIDATION' | string
+  entry_type?: 'PULLBACK_DIP' | 'BREAKOUT' | 'MARKET_CMP' | 'RALLY_SELL' | 'BREAKDOWN' | 'CONSOLIDATION' | 'BREAKOUT_CONFIRMATION' | string
+  breakout_watch_status?: 'WATCHING_BREAKOUT' | 'CONFIRMED_BREAKOUT' | string | null
   entry_zone?: string
   entry_advice?: string
   optimal_expected_gain_pct?: number
@@ -1409,7 +1410,9 @@ export default function SwingScreenerPage() {
                             ₹{(plan.best_buy_price || plan.optimal_entry_price || plan.entry_price).toFixed(2)}
                           </div>
                           <div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>
-                            {plan.entry_type === 'PULLBACK_DIP_BUY' || plan.entry_type === 'PULLBACK_DIP' ? 'Dip to 21-EMA' :
+                            {plan.breakout_watch_status === 'WATCHING_BREAKOUT' ? 'Watching Breakout' :
+                             plan.breakout_watch_status === 'CONFIRMED_BREAKOUT' ? 'Breakout Confirmed' :
+                             plan.entry_type === 'PULLBACK_DIP_BUY' || plan.entry_type === 'PULLBACK_DIP' ? 'Dip to 21-EMA' :
                              plan.entry_type === 'BREAKOUT_CONFIRMATION' || plan.entry_type === 'BREAKOUT' ? 'Breakout' :
                              plan.entry_type === 'RALLY_SELL' ? 'Rally Short' :
                              plan.entry_type === 'BREAKDOWN' ? 'Breakdown' : 'Support Base'}

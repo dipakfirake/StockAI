@@ -1,0 +1,41 @@
+{
+  "regime_splits": "Train<=2023 (incl COVID2020 & Inflation2022) | Val=2024 | BlindOOS=2025-2026",
+  "caps": {
+    "LARGE_CAP": {
+      "artifact": "lgb_model_largecap.txt",
+      "train_samples": 47863,
+      "val_samples": 6315,
+      "oos_samples_2025_2026": 13218,
+      "trees": 90,
+      "oos_buy_auc": 0.4899,
+      "oos_brier": 0.1754
+    },
+    "MID_CAP": {
+      "artifact": "lgb_model_midcap.txt",
+      "train_samples": 40075,
+      "val_samples": 5460,
+      "oos_samples_2025_2026": 11427,
+      "trees": 90,
+      "oos_buy_auc": 0.4968,
+      "oos_brier": 0.1714
+    },
+    "SMALL_CAP": {
+      "artifact": "lgb_model_smallcap.txt",
+      "train_samples": 25204,
+      "val_samples": 3858,
+      "oos_samples_2025_2026": 8068,
+      "trees": 90,
+      "oos_buy_auc": 0.4854,
+      "oos_brier": 0.1791
+    },
+    "MICRO_CAP": {
+      "artifact": "lgb_model_microcap.txt",
+      "train_samples": 13398,
+      "val_samples": 1927,
+      "oos_samples_2025_2026": 4033,
+      "trees": 90,
+      "oos_buy_auc": 0.5091,
+      "oos_brier": 0.188
+    }
+  }
+}

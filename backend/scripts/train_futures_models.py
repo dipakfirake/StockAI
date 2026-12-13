@@ -172,5 +172,43 @@ def train_futures_models() -> dict:
     return report
 
 
+def load_futures_bars_from_db(min_rows: int = 60) -> pd.DataFrame:
+    """U-182: Load real accumulated FuturesDailyBar rows from Postgres once >= min_rows exist."""
+    import asyncio
+    from sqlalchemy import select
+    from backend.core.database import AsyncSessionLocal
+    from backend.models.market_foundations import FuturesDailyBar
+
+    async def _fetch():
+        async with AsyncSessionLocal() as db:
+            rows = (await db.execute(select(FuturesDailyBar).order_by(FuturesDailyBar.trade_date.asc()))).scalars().all()
+            return [
+                {
+                    "symbol": r.symbol,
+                    "trade_date": r.trade_date,
+                    "close": float(r.close or 0.0),
+                    "oi": float(r.oi or 0.0),
+                    "oi_change": float(r.oi_change or 0.0),
+                    "mwpl_used_pct": float(r.mwpl_used_pct or 0.0),
+                }
+                for r in rows
+            ]
+
+    data = asyncio.run(_fetch())
+    df = pd.DataFrame(data)
+    if len(df) < min_rows:
+        logger.info("FuturesDailyBar DB has %d rows (< %d min_rows gate); keeping existing models.", len(df), min_rows)
+    return df
+
+
 if __name__ == "__main__":
-    train_futures_models()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--from-db", action="store_true", help="Inspect/load FuturesDailyBar DB snapshots")
+    args = parser.parse_args()
+    if args.from_db:
+        df_fut = load_futures_bars_from_db()
+        if len(df_fut) >= 60:
+            train_futures_models()
+    else:
+        train_futures_models()

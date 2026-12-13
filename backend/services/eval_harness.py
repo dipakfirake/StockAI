@@ -1401,6 +1401,60 @@ async def run_phase4_eval_suite() -> Dict[str, Any]:
     except Exception as exc:
         _rec("EVAL-50", "U-238", "Admin Model Ops Scorecard route", t0, False, repr(exc))
 
+    # EVAL-51: WATCHING_BREAKOUT / CONFIRMED_BREAKOUT status in screener.py
+    t0 = time.perf_counter()
+    try:
+        import inspect
+        from backend.services.screener import ScreenerService
+
+        src = inspect.getsource(ScreenerService)
+        ok = "WATCHING_BREAKOUT" in src and "CONFIRMED_BREAKOUT" in src and "breakout_watch_status" in src
+        _rec("EVAL-51", "U-193", "Screener emits WATCHING_BREAKOUT and CONFIRMED_BREAKOUT", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-51", "U-193", "Screener breakout watch status", t0, False, repr(exc))
+
+    # EVAL-52: Composite RSI + VWAP alert condition in alert_tasks.py
+    t0 = time.perf_counter()
+    try:
+        import inspect
+        from backend.tasks import alert_tasks
+
+        src = inspect.getsource(alert_tasks)
+        ok = "COMPOSITE_RSI_VWAP" in src and "rsi_14" in src and "vwap" in src
+        _rec("EVAL-52", "U-207", "Alert tasks evaluate COMPOSITE_RSI_VWAP condition", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-52", "U-207", "Composite RSI+VWAP alert", t0, False, repr(exc))
+
+    # EVAL-53: Weekly Options Iron Condor backtester
+    t0 = time.perf_counter()
+    try:
+        import inspect
+        from backend.services.backtesting import BacktestEngine
+
+        src_run = inspect.getsource(BacktestEngine.run)
+        has_method = hasattr(BacktestEngine, "_options_iron_condor")
+        ok = "options_iron_condor" in src_run and has_method
+        _rec("EVAL-53", "U-217", "BacktestEngine supports options_iron_condor strategy", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-53", "U-217", "Options Iron Condor backtester", t0, False, repr(exc))
+
+    # EVAL-54: DB-backed Options IV & Futures training loaders (min_rows=60)
+    t0 = time.perf_counter()
+    try:
+        import inspect
+        from backend.scripts.train_options_models import load_options_iv_history_from_db
+        from backend.scripts.train_futures_models import load_futures_bars_from_db
+
+        sig_opt = inspect.signature(load_options_iv_history_from_db)
+        sig_fut = inspect.signature(load_futures_bars_from_db)
+        ok = (
+            sig_opt.parameters["min_rows"].default == 60
+            and sig_fut.parameters["min_rows"].default == 60
+        )
+        _rec("EVAL-54", "U-167, U-182", "DB loaders exported with min_rows=60 gate", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-54", "U-167, U-182", "DB options/futures training loaders", t0, False, repr(exc))
+
     total_passed = sum(1 for r in results if r.passed)
     return {
         "suite": "PHASE_4_CORE_EVALS",

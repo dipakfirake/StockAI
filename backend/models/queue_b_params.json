@@ -1,18 +1,21 @@
 {
   "sl_atr_mult": 1.75,
   "sl_atr_mult_largecap": 1.55,
-  "t1_ratchet_fraction": 0.5,
+  "t1_ratchet_fraction": 0.55,
   "min_ev_pct_buy": 1.5,
   "min_calibrated_win_prob": 0.6,
   "round_trip_cost_pct": 0.2,
   "sector_multipliers": {},
   "validation_metrics": {
-    "trades": 4669,
-    "win_rate_pct": 51.98,
-    "profit_factor": 1.295,
-    "expectancy_pct": 0.513,
-    "total_return_pct": 933.29,
-    "max_drawdown_pct": 17.89,
-    "whipsaw_losses": 1540
+    "trades": 2154,
+    "win_rate_pct": 59.01,
+    "profit_factor": 2.098,
+    "expectancy_pct": 1.626,
+    "total_return_pct": 3098.33,
+    "max_drawdown_pct": 6.97,
+    "calmar_ratio": 444.825,
+    "sortino_ratio": 12.286,
+    "ulcer_index": 1.882,
+    "whipsaw_losses": 499
   }
 }

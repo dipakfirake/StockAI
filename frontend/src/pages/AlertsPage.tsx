@@ -62,6 +62,7 @@ const CONDITION_TYPES = [
   { value: 'STOP_LOSS_HIT', label: 'Stop Loss Hit' },
   { value: 'RSI_ABOVE', label: 'RSI Above' },
   { value: 'RSI_BELOW', label: 'RSI Below' },
+  { value: 'COMPOSITE_RSI_VWAP', label: 'Composite: RSI <= X & Price > VWAP' },
   { value: 'MACD_CROSS_UP', label: 'MACD Cross Up' },
   { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Down' },
   { value: 'PATTERN', label: 'Candlestick Pattern' },

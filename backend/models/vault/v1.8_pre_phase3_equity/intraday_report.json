@@ -1,0 +1,30 @@
+{
+  "splits": "Train<=2026-10-23 | Val=2026-10-26..2026-11-06 | BlindOOS>=2026-11-11",
+  "feature_count": 23,
+  "regimes": {
+    "trend": {
+      "artifact": "lgb_intraday_trend.txt",
+      "promoted": true,
+      "candidate_oos_auc": 0.5496,
+      "candidate_oos_brier": 0.2502,
+      "train_samples": 8683,
+      "val_samples": 2727,
+      "oos_samples": 4020,
+      "trees": 10,
+      "oos_auc": 0.5496,
+      "oos_brier": 0.2502
+    },
+    "reversion": {
+      "artifact": "lgb_intraday_reversion.txt",
+      "promoted": false,
+      "candidate_oos_auc": 0.514,
+      "candidate_oos_brier": 0.2525,
+      "train_samples": 2325,
+      "val_samples": 633,
+      "oos_samples": 1006,
+      "trees": 65,
+      "oos_auc": 0.5374,
+      "oos_brier": 0.252
+    }
+  }
+}

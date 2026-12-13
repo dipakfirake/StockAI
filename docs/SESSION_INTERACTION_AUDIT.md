@@ -6783,3 +6783,19 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`api.ts`, `AdminPage.tsx`, `BacktestPage.tsx`, `NavBar.tsx`, `ChartPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 tests passed`), and `npm run build` (`2005 modules in 16.80s`) passed.
 - **Next Safe Step:**
   - User commits all Phase 3 + Phase 4 changes (`git commit` / `git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `run_all_evals_suite()` returns `50 50 0` and `/api/health` returns `{"status":"healthy"}`.
+
+
+### Session Entry 147
+- **Timestamp:** 2026-12-13 13:55 IST
+- **User Prompt Summary:** Asked what remained from the 238-item upgrade catalog and authorized building the remaining buildable items + running the offline equity ML retrain (`"go for it"`).
+- **Work Executed & Bugs Fixed:**
+  1. **Breakout Watch & Composite Alerts (`screener.py`, `SwingScreenerPage.tsx`, `alert_tasks.py`, `AlertsPage.tsx`):** Added `breakout_watch_status` (`CONFIRMED_BREAKOUT` / `WATCHING_BREAKOUT`) in `screener.py` and surfaced it in `SwingScreenerPage.tsx` (with `TradePlan` typing); added `COMPOSITE_RSI_VWAP` (`rsi_14 <= X & cmp > vwap`) in `alert_tasks.py` and `AlertsPage.tsx`.
+  2. **DB-Backed F&O Training Loaders & Weekly Iron Condor Backtester (`train_options_models.py`, `train_futures_models.py`, `backtesting.py`, `BacktestPage.tsx`):** Added `load_options_iv_history_from_db(min_rows=60)` and `load_futures_bars_from_db(min_rows=60)` with `--from-db` CLI flags; implemented `BacktestEngine._options_iron_condor()` (5-day BS ±1.2σ/±2.2σ weekly credit condor with `calculate_fno_statutory_charges`) and wired `options_iron_condor` into `BacktestPage.tsx`.
+  3. **Offline Equity ML Retrain (`retrain_institutional_ensemble.py --retrain-trees`):** Created vault backup `v1.8_pre_phase3_equity` (25 files). Calibrated OOS Ensemble improved `auc_roc` `0.572 -> 0.603`, `brier_score` `0.1669 -> 0.163`, Portfolio `win_rate_pct` `46.84% -> 49.86%`, `profit_factor` `0.967 -> 1.194`, `total_return_pct` `-35.92% -> +358.49%`, `max_drawdown_pct` `67.54% -> 22.32%`.
+  4. **Evals & Test Alignment (`eval_harness.py`, `test_phase4_evals.py`, `test_institutional_quant_upgrade.py`):** Added `EVAL-51..54` (`54/54` total evals) and aligned `test_quant_committee_pre_buy_and_uncertainty_and_queue_b` fixture `cmp_px` to `bars[-1]["close"]` (`+3.6%` above canonical VP/AVWAP/EMA confluence median).
+- **Verification Results (Post-Final-Edit Evidence):**
+  - `py_compile` across all modified `.py` files: exit `0`.
+  - 14-suite backend `pytest` (`test_phase0..4_evals.py` + 9 regression suites): **`64 passed, 14 warnings in 141.01s` (`0` failed; `54 / 54` evals passed)**.
+  - Frontend (`tsc --noEmit`, `eslint`, `vitest run` `8 files, 43 passed`, `npm run build` `2005 modules in 14.81s`): exit `0`.
+- **Next Safe Step:**
+  - User commits all Phase 3, Phase 4, and remaining-item changes + retrained model artifacts (`git commit` / `git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `run_all_evals_suite()` returns `54 54 0` and `/api/health` returns `{"status":"healthy"}`.

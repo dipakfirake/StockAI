@@ -338,6 +338,21 @@ async def _evaluate_alerts_async():
                                 elif alert.condition_type == "RSI_BELOW" and current_value <= float(alert.condition_value):
                                     triggered = True
 
+                        elif alert.condition_type == "COMPOSITE_RSI_VWAP":
+                            rsi_val = indicators.get("rsi_14")
+                            vwap_val = indicators.get("vwap") or (candles[-1].get("vwap") if candles else None)
+                            cmp_val = float(candles[-1].get("close") or 0.0) if candles else 0.0
+                            if vwap_val is None and candles:
+                                recent = candles[-5:]
+                                tp_sum = sum(((c["high"] + c["low"] + c["close"]) / 3.0) * max(1.0, c["volume"]) for c in recent)
+                                v_sum = sum(max(1.0, c["volume"]) for c in recent)
+                                vwap_val = tp_sum / max(1.0, v_sum)
+                            if rsi_val is not None and vwap_val is not None and cmp_val > 0:
+                                current_value = float(rsi_val)
+                                if float(rsi_val) <= float(alert.condition_value or 45.0) and cmp_val > float(vwap_val):
+                                    triggered = True
+                                    extra_msg = f"Composite MTF: RSI {rsi_val:.1f} <= {alert.condition_value} & CMP ₹{cmp_val:.2f} > VWAP ₹{float(vwap_val):.2f}"
+
                         elif alert.condition_type in ("MACD_CROSS_UP", "MACD_CROSS_DOWN"):
                             macd = indicators.get("macd", {})
                             hist = macd.get("histogram") if macd else None

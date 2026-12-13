@@ -213,5 +213,43 @@ def train_options_models() -> dict:
     return report
 
 
+def load_options_iv_history_from_db(min_rows: int = 60) -> pd.DataFrame:
+    """U-167: Load real accumulated OptionIvHistory rows from Postgres once >= min_rows exist."""
+    import asyncio
+    from sqlalchemy import select
+    from backend.core.database import AsyncSessionLocal
+    from backend.models.market_foundations import OptionIvHistory
+
+    async def _fetch():
+        async with AsyncSessionLocal() as db:
+            rows = (await db.execute(select(OptionIvHistory).order_by(OptionIvHistory.trade_date.asc()))).scalars().all()
+            return [
+                {
+                    "symbol": r.symbol,
+                    "trade_date": r.trade_date,
+                    "atm_iv": float(r.atm_iv or 0.0),
+                    "pcr_oi": float(r.pcr_oi or 1.0),
+                    "skew_25d": float(r.skew_25d or 0.0),
+                    "term_spread": float(r.term_spread or 0.0),
+                }
+                for r in rows
+            ]
+
+    data = asyncio.run(_fetch())
+    df = pd.DataFrame(data)
+    if len(df) < min_rows:
+        logger.info("OptionIvHistory DB has %d rows (< %d min_rows gate); keeping existing models.", len(df), min_rows)
+    return df
+
+
 if __name__ == "__main__":
-    train_options_models()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--from-db", action="store_true", help="Inspect/load OptionIvHistory DB snapshots")
+    args = parser.parse_args()
+    if args.from_db:
+        df_iv = load_options_iv_history_from_db()
+        if len(df_iv) >= 60:
+            train_options_models()
+    else:
+        train_options_models()
