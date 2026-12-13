@@ -341,3 +341,79 @@ async def test_audit_heals_corrupted_t3_win_gates_unfilled_triggers_and_fixes_we
     finally:
         sync_s.close()
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_coupled_ratchet_t2_never_phantom_exits_below_t1_exit(tmp_path, monkeypatch):
+    """
+    Regression for ZENTEC SW-02-031 Cycle #2 bug:
+    When T2 pyramiding is active and T1's trailing ratchet SL (e.g. 1939.20) triggers an exit at
+    exit_price_val=1938.00 (above tranche_2_sl=1800.58), T2 must NOT phantom-exit at 1800.58 (-7.5%);
+    both tranches exit at >= 1938.00 (+4.12% blended instead of +0.60%).
+    """
+    monkeypatch.setenv("AUDIT_DIR", str(tmp_path))
+    engine, sync_s, db = _sqlite_audit_session()
+    try:
+        cycle = SwingTradeAuditCycle(
+            cycle_number=2,
+            from_date=date(2026, 11, 26),
+            to_date=date(2026, 12, 10),
+            status="ACTIVE",
+        )
+        sync_s.add(cycle)
+        sync_s.flush()
+
+        # Setup matching ZENTEC SW-02-031 with Day 1-4 rally triggering T2 @ 1946.95, then Day 7 gap/dip to 1938.00
+        aud = SwingTradeAudit(
+            cycle_id=cycle.id,
+            symbol="ZENTEC.NS",
+            company_name="Zen Technologies Ltd",
+            sector="Smallcap Momentum",
+            recommendation_date=date(2026, 11, 30),
+            buy_price=Decimal("1782.75"),
+            target_price=Decimal("2081.29"),
+            target_1=Decimal("1932.02"),
+            target_2=Decimal("2081.29"),
+            stop_loss=Decimal("1633.48"),
+            allocated_capital=Decimal("100000.00"),
+            status="IN_PROGRESS",
+            fill_confirmed=True,
+        )
+        sync_s.add(aud)
+        sync_s.commit()
+
+        candles_map = {
+            "ZENTEC.NS": [
+                {"timestamp": "2026-11-30T09:15:00+05:30", "open": 1785.0, "high": 1810.0, "low": 1775.0, "close": 1801.10},
+                {"timestamp": "2026-12-01T09:15:00+05:30", "open": 1805.0, "high": 1915.0, "low": 1800.0, "close": 1909.30},
+                {"timestamp": "2026-12-02T09:15:00+05:30", "open": 1910.0, "high": 1940.0, "low": 1900.0, "close": 1935.30},
+                {"timestamp": "2026-12-03T09:15:00+05:30", "open": 1946.95, "high": 1990.0, "low": 1940.0, "close": 1982.80},
+                {"timestamp": "2026-12-04T09:15:00+05:30", "open": 1980.0, "high": 1985.0, "low": 1930.0, "close": 1934.40},
+                {"timestamp": "2026-12-07T09:15:00+05:30", "open": 1938.00, "high": 1940.0, "low": 1920.0, "close": 1929.10},
+            ]
+        }
+
+        async def _fake_candles(symbol, period="3mo", interval="1d", **kwargs):
+            return candles_map.get(symbol, [])
+
+        with (
+            patch("backend.services.swing_audit_service._get_swing_algo_settings", new=AsyncMock(return_value={
+                "enable_coupled_ratchet": True,
+                "enable_t2_pyramiding": True,
+                "swing_atr_multiplier": 1.5,
+            })),
+            patch("backend.services.swing_audit_service.market_data_service.fetch_quotes_bulk", new=AsyncMock(return_value={})),
+            patch("backend.services.swing_audit_service.market_data_service.fetch_quote", new=AsyncMock(return_value=None)),
+            patch("backend.services.swing_audit_service.market_data_service.fetch_candles", side_effect=_fake_candles),
+            patch("backend.services.corporate_actions_service.corporate_actions_service.fetch_live_corporate_actions", new=AsyncMock(return_value={"splits": [], "restructuring_events": []})),
+        ):
+            await SwingAuditService.update_daily_prices(db, cycle_id=cycle.id)
+
+        sync_s.expire_all()
+        z_db = sync_s.execute(select(SwingTradeAudit).where(SwingTradeAudit.symbol == "ZENTEC.NS")).scalar_one()
+        assert z_db.status == "STOPPED_IN_PROFIT"
+        # Blended return must reflect ~+4% (T1 ~+8.7% & T2 ~-0.5%), NEVER +0.60% phantom 1800.58 T2 exit!
+        assert float(z_db.profit_loss_pct) > 3.5
+    finally:
+        sync_s.close()
+        engine.dispose()

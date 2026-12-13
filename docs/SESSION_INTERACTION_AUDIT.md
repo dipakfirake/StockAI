@@ -6799,3 +6799,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`tsc --noEmit`, `eslint`, `vitest run` `8 files, 43 passed`, `npm run build` `2005 modules in 14.81s`): exit `0`.
 - **Next Safe Step:**
   - User commits all Phase 3, Phase 4, and remaining-item changes + retrained model artifacts (`git commit` / `git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `run_all_evals_suite()` returns `54 54 0` and `/api/health` returns `{"status":"healthy"}`.
+
+
+### Session Entry 148
+- **Timestamp:** 2026-12-13 14:58 IST
+- **User Prompt Summary:** Audited Cycle #2 Excel workbook (`SW-02-031 ZENTEC` `+0.60%` vs `+8.2%`–`+11.2%` anomaly, calculation/sheet mismatches, and premature `DAY 11 EXIT` on mid-cycle entries) and requested comprehensive suggestions.
+- **Work Executed & Bugs Fixed:**
+  1. **T2 Phantom-Exit Floor Bug (`swing_audit_service.py`, `test_swing_audit_forensic_integrity.py`):** Fixed `t2_exit_p = max(exit_price_val, min(open_p, tranche_2_sl))` so T2 never phantom-exits at `tranche_2_sl` below T1's market exit `exit_price_val`; added `test_coupled_ratchet_t2_never_phantom_exits_below_t1_exit`.
+  2. **Sheet 5 `Stop Loss Hits` Parity (`swing_audit_service.py`):** Included `DAY_11_EXIT` trades with `profit_loss_pct <= 0` in Sheet 5 `sl_cnt` so `17 + 13 + 26 = 56` matches Sheet 1 (`30 Wins / 26 Losses`).
+  3. **Mid-Cycle `DAY 11 EXIT` Suggestions:** Provided 8 architectural/quant options (per-trade 11-trading-day maturity + carry-forward, Days 1–5 entry cutoff + pre-staging, matured vs. unmatured KPI split, `CYCLE_ROLLOVER_MTM` status, minimum holding grace, fill-date horizon + `EXPIRED_UNFILLED`, Day-5 profit lock, and point-in-time snapshot freeze).
+- **Verification Results:**
+  - `py_compile` on `swing_audit_service.py` & `test_swing_audit_forensic_integrity.py`: exit `0`.
+  - `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_audit_cycle_rollover_and_dedup.py -q`: **`17 passed in 38.45s` (`0` failed)**.
+- **Next Safe Step:**
+  - User commits & pushes changes, and confirms whether to implement **Carry-Forward + Entry Cutoff + Matured/Unmatured KPI Split** in `swing_audit_service.py`.

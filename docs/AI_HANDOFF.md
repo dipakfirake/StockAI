@@ -14,6 +14,11 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13)
 
+- **CYCLE #2 SWING AUDIT FORENSIC BUG FIXES (`ZENTEC` T2 PHANTOM FLOOR & SHEET 5 LOSS COUNT) (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
+  - **Root Cause & Fix for `SW-02-031 ZENTEC` (`+0.60%` vs `+8.2%`–`+11.2%`):** In `backend/services/swing_audit_service.py`, when `tranche_2_active=True` and T1's trailing ratchet SL exited at `exit_price_val=1938.00` (above `tranche_2_sl=1800.58`), `t2_exit_p = min(open_p, tranche_2_sl)` phantom-exited T2 at `1800.58` (`-7.52%`), erasing `+₹3,759` of T1's `+8.71%` profit. Bounded `t2_exit_p = max(exit_price_val, t2_raw_exit)` and added regression test `test_coupled_ratchet_t2_never_phantom_exits_below_t1_exit` in `backend/tests/test_swing_audit_forensic_integrity.py`.
+  - **Sheet 1 vs Sheet 5 `Stop Loss Hits` Parity:** Updated Sheet 5 (`Category Wise Performance`) `sl_cnt` in `backend/services/swing_audit_service.py` to include `DAY_11_EXIT` trades with `profit_loss_pct <= 0` so `Target Wins + Ratchet Locks + Stop Loss Hits == Closed Trades` (`56`) matches Sheet 1 (`30 Wins / 26 Losses`).
+  - **Verification:** `py_compile` exit `0`; `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_audit_cycle_rollover_and_dedup.py -q` → **`17 passed in 38.45s` (`0` failed)**.
+
 - **REMAINING BUILDABLE ITEMS (`U-193`, `U-207`, `U-167`, `U-182`, `U-217`), OFFLINE EQUITY ML RETRAIN & `EVAL-51..54` (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
   - **Breakout Watch Status (`U-193`) & Composite Multi-TF Alerts (`U-207`):**
     - Added `breakout_watch_status` (`CONFIRMED_BREAKOUT` when `entry_type == "BREAKOUT_CONFIRMATION"` and `current_price >= optimal_entry_price and rvol >= 1.3`, `WATCHING_BREAKOUT` when `BREAKOUT_CONFIRMATION`, else `None`) in `backend/services/screener.py` and surfaced `Watching Breakout` / `Breakout Confirmed` labels + `TradePlan.breakout_watch_status` typing in `frontend/src/pages/SwingScreenerPage.tsx`.

@@ -1503,9 +1503,10 @@ class SwingAuditService:
                             exit_price_val = min(open_p, current_sl) if open_p > 0 else current_sl
 
                             if tranche_2_active:
-                                # Both tranches exit at ratcheted protective floors
+                                # Both tranches exit at ratcheted protective floors; T2 cannot phantom-exit below T1's market exit price
                                 t1_gain = ((exit_price_val - buy_val) / buy_val) * 100 if buy_val > 0 else 0.0
-                                t2_exit_p = min(open_p, tranche_2_sl) if open_p > 0 else tranche_2_sl
+                                t2_raw_exit = min(open_p, tranche_2_sl) if open_p > 0 else tranche_2_sl
+                                t2_exit_p = max(exit_price_val, t2_raw_exit)
                                 t2_gain = ((t2_exit_p - tranche_2_buy) / tranche_2_buy) * 100 if tranche_2_buy > 0 else 0.0
 
                                 combined_pnl_rs = round(((t1_gain / 100.0) * (capital_val * 0.5)) + ((t2_gain / 100.0) * (capital_val * 0.5)), 2)
@@ -2713,7 +2714,14 @@ class SwingAuditService:
                     or (str(getattr(a, "status", "")) in ("DAY_11_EXIT", "CLOSED", "EXITED", "COMPLETED", "MANUAL_EXIT", "SQUARED_OFF") and float(getattr(a, "profit_loss_pct", 0.0) or 0.0) > 0)
                 )
                 ratchet_cnt = sum(1 for a in closed_auds if str(getattr(a, "status", "")) == "STOPPED_IN_PROFIT")
-                sl_cnt = sum(1 for a in closed_auds if str(getattr(a, "status", "")) == "STOPLOSS_HIT")
+                sl_cnt = sum(
+                    1 for a in closed_auds
+                    if str(getattr(a, "status", "")) == "STOPLOSS_HIT"
+                    or (
+                        str(getattr(a, "status", "")) in ("DAY_11_EXIT", "CLOSED", "EXITED", "COMPLETED", "MANUAL_EXIT", "SQUARED_OFF")
+                        and float(getattr(a, "profit_loss_pct", 0.0) or 0.0) <= 0
+                    )
+                )
                 win_cnt = tgt_wins + ratchet_cnt
                 cat_wr = round((win_cnt / len(closed_auds)) * 100.0, 1) if closed_auds else 0.0
                 avg_closed_ret = round(
