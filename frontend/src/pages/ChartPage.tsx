@@ -135,7 +135,9 @@ export default function ChartPage() {
   const [showEvents, setShowEvents] = useLocalStorage('chart_show_events', false)
   const [showVolumeProfile, setShowVolumeProfile] = useLocalStorage('chart_show_vp', false)
   const [showFnoLevels, setShowFnoLevels] = useLocalStorage('chart_show_fno_levels', false)
+  const [showAutoChartist, setShowAutoChartist] = useLocalStorage('chart_show_autochartist', true)
   const [fnoLevels, setFnoLevels] = useState<{ max_pain?: number; gamma_flip?: number } | null>(null)
+  const [chartistData, setChartistData] = useState<any>(null)
   const [showDepthModal, setShowDepthModal] = useState<boolean>(false)
   const [volumeProfile, setVolumeProfile] = useState<any>(null)
 
@@ -1156,6 +1158,121 @@ export default function ChartPage() {
     }
   }, [fnoLevels, showFnoLevels])
 
+  // Auto-Chartist Overlays: Trendlines, Parallel Channel Rails, Divergences & Fibonacci Levels
+  useEffect(() => {
+    const series = candleSeriesRef.current
+    if (!series || !showAutoChartist || !chartistData || !chartistData.available) return
+
+    const toChartTime = (ts: string | number): Time | null => {
+      if (typeof ts === 'number') return ts as Time
+      if (!ts) return null
+      const isDaily = timeframe === '1d' || timeframe === '1w' || timeframe === '1mo'
+      if (isDaily) return ts.split('T')[0] as Time
+      const fakeUtcString = ts.substring(0, 19) + 'Z'
+      const ms = new Date(fakeUtcString).getTime()
+      return Number.isFinite(ms) ? ((ms / 1000) as Time) : null
+    }
+
+    const primitives: TrendlinePrimitive[] = []
+    const priceLines: any[] = []
+
+    const attachLine = (
+      p1Time: string | number,
+      p1Price: number,
+      p2Time: string | number,
+      p2Price: number,
+      opts: { color: string; lineWidth?: number; dashed?: boolean }
+    ) => {
+      const t1 = toChartTime(p1Time)
+      const t2 = toChartTime(p2Time)
+      if (!t1 || !t2 || !Number.isFinite(p1Price) || !Number.isFinite(p2Price)) return
+      try {
+        const prim = new TrendlinePrimitive({ time: t1, price: p1Price }, { time: t2, price: p2Price }, opts)
+        series.attachPrimitive(prim)
+        primitives.push(prim)
+      } catch {}
+    }
+
+    if (Array.isArray(chartistData.trendlines)) {
+      chartistData.trendlines.forEach((tl: any) => {
+        const isRes = tl.kind === 'RESISTANCE_TRENDLINE'
+        attachLine(tl.start_time, tl.start_price, tl.end_time, tl.end_price, {
+          color: isRes ? '#f43f5e' : '#10b981',
+          lineWidth: 2,
+          dashed: false,
+        })
+      })
+    }
+
+    if (chartistData.channel?.upper_line && chartistData.channel?.lower_line) {
+      const u = chartistData.channel.upper_line
+      const l = chartistData.channel.lower_line
+      attachLine(u.start_time, u.start_price, u.end_time, u.end_price, {
+        color: 'rgba(56, 189, 248, 0.85)',
+        lineWidth: 1.5,
+        dashed: true,
+      })
+      attachLine(l.start_time, l.start_price, l.end_time, l.end_price, {
+        color: 'rgba(56, 189, 248, 0.85)',
+        lineWidth: 1.5,
+        dashed: true,
+      })
+    }
+
+    if (Array.isArray(chartistData.divergences)) {
+      chartistData.divergences.slice(0, 2).forEach((dv: any) => {
+        attachLine(dv.start_time, dv.start_price, dv.end_time, dv.end_price, {
+          color: dv.direction === 'BULLISH' ? '#22d3ee' : '#fb923c',
+          lineWidth: 2,
+          dashed: true,
+        })
+      })
+    }
+
+    const fibLevels = chartistData.fibonacci?.levels
+    if (fibLevels) {
+      const fibDefs: Array<[string, string, string]> = [
+        ['0.382', 'Fib 0.382', 'rgba(148, 163, 184, 0.65)'],
+        ['0.500', 'Fib 0.500', 'rgba(251, 191, 36, 0.75)'],
+        ['0.618', 'Fib 0.618 (GP)', '#f59e0b'],
+        ['1.618_ext', 'Fib 1.618 Ext', 'rgba(168, 85, 247, 0.75)'],
+      ]
+      fibDefs.forEach(([key, title, color]) => {
+        const val = Number(fibLevels[key])
+        if (Number.isFinite(val) && val > 0) {
+          try {
+            priceLines.push(series.createPriceLine({ price: val, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title }))
+          } catch {}
+        }
+      })
+    }
+
+    if (Array.isArray(chartistData.chart_patterns) && chartistData.chart_patterns.length > 0) {
+      const topPat = chartistData.chart_patterns[0]
+      if (Number.isFinite(Number(topPat.target)) && Number(topPat.target) > 0) {
+        try {
+          priceLines.push(series.createPriceLine({
+            price: Number(topPat.target),
+            color: topPat.direction === 'BULLISH' ? '#10b981' : '#ef4444',
+            lineWidth: 1,
+            lineStyle: 1,
+            axisLabelVisible: true,
+            title: `${topPat.label} Target`,
+          }))
+        } catch {}
+      }
+    }
+
+    return () => {
+      primitives.forEach((p) => {
+        try { series.detachPrimitive(p) } catch {}
+      })
+      priceLines.forEach((pl) => {
+        try { series.removePriceLine(pl) } catch {}
+      })
+    }
+  }, [chartistData, showAutoChartist, timeframe, rawCandles])
+
   // Load Volume Profile
   useEffect(() => {
     const reqSym = symbol
@@ -1219,6 +1336,7 @@ export default function ChartPage() {
         setSwingTrade(insight.swing_trade || null)
         setEvents(insight.events || null)
         setIndicators(insight.indicators)
+        setChartistData(insight.chartist || null)
       } else {
         // Handle failed API insights (like timeouts) safely without showing fake data
         setRawCandles([])
@@ -2157,6 +2275,14 @@ export default function ChartPage() {
             >
               <Activity size={14} style={{ marginRight: 4 }} /> MaxPain/GEX
             </button>
+            <button
+              onClick={() => setShowAutoChartist(!showAutoChartist)}
+              className="btn btn-ghost no-shrink"
+              style={{ fontSize: 13, padding: '4px 10px', height: '28px', color: showAutoChartist ? 'var(--color-accent-blue)' : 'var(--color-text-muted)', fontWeight: showAutoChartist ? 600 : 400 }}
+              title="Toggle Automated Pro Chartist Trendlines, Channels, Patterns & Fibonacci"
+            >
+              <TrendingUp size={14} style={{ marginRight: 4 }} /> Auto-Chartist
+            </button>
             <div style={{ width: 1, height: 16, background: 'var(--color-border)', margin: '0 4px', flexShrink: 0 }} />
             <button 
               onClick={() => setShowDepthModal(true)}
@@ -2267,6 +2393,66 @@ export default function ChartPage() {
         )}
 
         <div className="card" style={{ padding: '0', overflow: 'hidden' }}>
+          {showAutoChartist && chartistData?.available && (
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+                padding: '6px 12px',
+                borderBottom: '1px solid var(--color-border)',
+                background: 'var(--color-bg-secondary)',
+                fontSize: 12,
+              }}
+            >
+              <span style={{ fontWeight: 600, color: 'var(--color-text-primary)' }}>Pro Chartist:</span>
+              {chartistData.channel && (
+                <span className="badge" style={{ background: 'rgba(56, 189, 248, 0.14)', color: '#38bdf8', border: '1px solid rgba(56, 189, 248, 0.35)' }}>
+                  {chartistData.channel.direction} CHANNEL ({chartistData.channel.channel_position_pct}%)
+                </span>
+              )}
+              {Array.isArray(chartistData.chart_patterns) && chartistData.chart_patterns[0] && (
+                <span
+                  className="badge"
+                  style={{
+                    background: chartistData.chart_patterns[0].direction === 'BULLISH' ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                    color: chartistData.chart_patterns[0].direction === 'BULLISH' ? '#10b981' : '#ef4444',
+                  }}
+                >
+                  {chartistData.chart_patterns[0].label}
+                  {chartistData.chart_patterns[0].target ? ` -> ₹${Number(chartistData.chart_patterns[0].target).toFixed(1)}` : ''}
+                </span>
+              )}
+              {chartistData.fibonacci?.in_golden_pocket && (
+                <span className="badge" style={{ background: 'rgba(245, 158, 11, 0.15)', color: '#f59e0b' }}>
+                  Fib Golden Pocket (0.5-0.618)
+                </span>
+              )}
+              {Array.isArray(chartistData.divergences) && chartistData.divergences[0] && (
+                <span
+                  className="badge"
+                  style={{
+                    background: chartistData.divergences[0].direction === 'BULLISH' ? 'rgba(34, 211, 238, 0.14)' : 'rgba(251, 146, 60, 0.15)',
+                    color: chartistData.divergences[0].direction === 'BULLISH' ? '#22d3ee' : '#fb923c',
+                  }}
+                >
+                  {chartistData.divergences[0].direction} {chartistData.divergences[0].indicator} DIV
+                </span>
+              )}
+              {chartistData.pro_indicators?.squeeze?.squeeze_on && (
+                <span className="badge" style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#c084fc' }}>
+                  TTM SQUEEZE ON
+                </span>
+              )}
+              <span className="badge" style={{ background: 'rgba(148, 163, 184, 0.14)', color: 'var(--color-text-secondary)' }}>
+                Swing: {chartistData.swing_bias}
+              </span>
+              <span className="badge" style={{ background: 'rgba(148, 163, 184, 0.14)', color: 'var(--color-text-secondary)' }}>
+                Options: {chartistData.options_bias}
+              </span>
+            </div>
+          )}
           <div style={{ display: 'flex' }}>
             <div ref={chartContainerRef} style={{ flex: 1, position: 'relative', minHeight: 450 }}>
               <div 

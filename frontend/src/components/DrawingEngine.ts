@@ -12,13 +12,25 @@ export interface Point {
   price: number;
 }
 
+export interface TrendlineStyleOptions {
+  color?: string;
+  lineWidth?: number;
+  dashed?: boolean;
+}
+
 export class LineRenderer implements ISeriesPrimitivePaneRenderer {
   _p1: { x: number; y: number } | null = null;
   _p2: { x: number; y: number } | null = null;
+  _options: TrendlineStyleOptions;
 
-  constructor(p1: { x: number; y: number } | null, p2: { x: number; y: number } | null) {
+  constructor(
+    p1: { x: number; y: number } | null,
+    p2: { x: number; y: number } | null,
+    options: TrendlineStyleOptions = {}
+  ) {
     this._p1 = p1;
     this._p2 = p2;
+    this._options = options;
   }
 
   draw(target: any) {
@@ -33,11 +45,17 @@ export class LineRenderer implements ISeriesPrimitivePaneRenderer {
 
       ctx.save();
       ctx.beginPath();
+      if (this._options.dashed) {
+        const dash = Math.round(6 * scope.horizontalPixelRatio);
+        const gap = Math.round(4 * scope.horizontalPixelRatio);
+        ctx.setLineDash([dash, gap]);
+      }
       ctx.moveTo(x1, y1);
       ctx.lineTo(x2, y2);
-      ctx.strokeStyle = '#3b82f6';
+      ctx.strokeStyle = this._options.color || '#3b82f6';
       // Scale line width too
-      ctx.lineWidth = Math.max(2 * scope.horizontalPixelRatio, 2);
+      const baseWidth = this._options.lineWidth ?? 2;
+      ctx.lineWidth = Math.max(baseWidth * scope.horizontalPixelRatio, 1.5);
       ctx.stroke();
       ctx.restore();
     });
@@ -69,20 +87,22 @@ export class LineView implements ISeriesPrimitivePaneView {
 
     if (x1 === null || x2 === null || y1 === null || y2 === null) return null;
 
-    return new LineRenderer({ x: x1, y: y1 }, { x: x2, y: y2 });
+    return new LineRenderer({ x: x1, y: y1 }, { x: x2, y: y2 }, this._source._options);
   }
 }
 
 export class TrendlinePrimitive implements ISeriesPrimitive {
   _p1: Point | null = null;
   _p2: Point | null = null;
+  _options: TrendlineStyleOptions;
   chart: any = null;
   series: any = null;
   _view: LineView;
 
-  constructor(p1: Point, p2: Point) {
+  constructor(p1: Point, p2: Point, options: TrendlineStyleOptions = {}) {
     this._p1 = p1;
     this._p2 = p2;
+    this._options = options;
     this._view = new LineView(this);
   }
 

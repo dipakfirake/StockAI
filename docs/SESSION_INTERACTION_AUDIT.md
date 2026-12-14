@@ -6879,3 +6879,29 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`SwingScreenerPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), `vite build` (`2005` modules in `23.36s`) exited `0`.
 - **Next Safe Step:**
   - User commits & pushes all 14 modified/new files (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, clears `screener*` Redis keys, and verifies `62 62 0` evals & `/api/health`.
+
+
+### Session Entry 153
+- **Timestamp:** 2026-12-15 00:10 IST
+- **User Prompt Summary:** Asked why Best Buy predictions still face overhead supply/profit-booking pullbacks and whether tightening overbought gates (`RSI <= 65`, `<= 1.8x ATR` above `21-EMA`) increases profit-booking odds (`/goal`).
+- **Empirical A/B Proof (`2026-11-27` -> `2026-12-14`, 97 stocks):**
+  - `RSI <= 68, 2.5x ATR`: `18 BUYs, 11 Wins (61.1%), Avg 11D Close = +2.43%`
+  - `RSI <= 65, 1.8x ATR`: **`14 BUYs, 10 Wins (71.4%), Avg 11D Close = +3.06%`** (eliminated 4 overbought entries, 3 of which were losers).
+- **Code Change & Verification:**
+  - Applied `rsi_val > 65.0` and `(current_price - ema_21) > 1.8 * atr_safe` in `backend/services/screener.py`.
+  - `py_compile` + `pytest backend/tests/test_profit_quality_and_directional_chat.py backend/tests/test_phase4_evals.py -q`: **`6 passed, 2 warnings in 32.27s` (`0` failed; `62 / 62` evals passed)**.
+
+
+### Session Entry 154
+- **Timestamp:** 2026-12-15 00:38 IST
+- **User Prompt Summary:** Requested local `git` + Oracle Cloud server deploy commands and building an Automated Pro Chartist Engine (auto trendlines, parallel channels, chart & candlestick patterns, Fibonacci, divergences, pro indicators, and events) integrated across Charts, Swing Screener, and Options Calls/Puts (`/goal`).
+- **Work Executed:**
+  1. **Created `backend/services/chartist_engine.py`:** `compute_chartist_analysis(...)` (`0` external API/LLM calls) computing resistance/support trendlines, linear-regression parallel channels, classical chart patterns (`DOUBLE_BOTTOM`, `DOUBLE_TOP`, `HEAD_AND_SHOULDERS`, `INVERSE_HEAD_AND_SHOULDERS`, triangles, flags), Fibonacci retracements/extensions + Golden Pocket, RSI/MACD divergences, Ichimoku/Squeeze/Pivots/Donchian-20/NR7, candlesticks, `chartist_score_delta`, `chartist_veto_reason`, `swing_bias`, and `options_bias`.
+  2. **API, Screener & Options Wiring (`backend/api/stocks.py`, `backend/services/screener.py`, `backend/services/options_engine.py`):** Added `payload["chartist"]` to `/api/stocks/{symbol}/insight` + new cached `GET /api/stocks/{symbol}/chartist`; wired `chartist_score_delta * 0.5`, `chartist_veto_reason` hard veto, and `chartist_summary` into `screener.py`; wired `chartist_context` into `OptionsChainGenerator.recommend_strategy()` for Squeeze breakout routing & channel-aligned CE/PE spread strikes.
+  3. **Chart UI Overlays (`frontend/src/components/DrawingEngine.ts`, `frontend/src/pages/ChartPage.tsx`):** Added dashed/colored `TrendlinePrimitive` options, `Auto-Chartist` toggle button, auto-drawn trendlines/channels/divergences, Fibonacci/target price lines, and Pro Chartist Summary Strip.
+  4. **Evals & Tests (`backend/services/eval_harness.py`, `backend/tests/test_phase4_evals.py`, `backend/tests/test_chartist_engine_and_options_swing.py`):** Added `EVAL-63`..`EVAL-66` and 4 focused unit tests.
+- **Verification Results (Post-Final-Edit):**
+  - `py_compile` exit `0`; `pytest backend/tests/test_chartist_engine_and_options_swing.py backend/tests/test_profit_quality_and_directional_chat.py backend/tests/test_options_intelligence_and_pop.py backend/tests/test_phase4_evals.py -q`: **`14 passed, 2 warnings in 48.33s` (`0` failed; `24 / 24` Phase 4 evals, `66 / 66` combined evals passed)**.
+  - Frontend (`ChartPage.tsx`, `DrawingEngine.ts`): `tsc --noEmit`, `eslint` (`--max-warnings 50`), `vitest run` (`8 files, 43 passed`), `vite build` (`2005` modules in `21.33s`) all exited `0`.
+- **Next Safe Step:**
+  - User executes the provided local PowerShell `git commit`/`git push` commands and Oracle Cloud VM `git pull`/Docker rebuild/cache-clear/eval verification commands.

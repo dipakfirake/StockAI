@@ -1597,6 +1597,125 @@ async def run_phase4_eval_suite() -> Dict[str, Any]:
     except Exception as exc:
         _rec("EVAL-62", "PROFIT-4", "RAG directional forecast", t0, False, repr(exc))
 
+    # EVAL-63: Pro Chartist Engine — Trendlines, Ascending Channel, Fibonacci & Donchian
+    t0 = time.perf_counter()
+    try:
+        from datetime import timedelta
+        from backend.services.chartist_engine import compute_chartist_analysis
+        base_dt = datetime(2026, 1, 1)
+        candles_asc = []
+        for i in range(90):
+            base = 100.0 + i * 0.45 + float(np.sin(i * 0.4) * 2.5)
+            c_val = base + (6.5 if i == 89 else 0.0)
+            candles_asc.append({
+                "timestamp": (base_dt + timedelta(days=i)).strftime("%Y-%m-%dT00:00:00"),
+                "open": base - 0.5,
+                "high": max(base, c_val) + 1.2,
+                "low": base - 1.2,
+                "close": c_val,
+                "volume": 500000 + (300000 if i == 89 else 0),
+            })
+        ch_asc = compute_chartist_analysis(candles_asc)
+        ok = (
+            ch_asc.get("available") is True
+            and len(ch_asc.get("trendlines") or []) >= 1
+            and (ch_asc.get("channel") or {}).get("direction") == "ASCENDING"
+            and "0.618" in ((ch_asc.get("fibonacci") or {}).get("levels") or {})
+            and (ch_asc.get("pro_indicators") or {}).get("donchian_signal") == "DONCHIAN_20_BREAKOUT_UP"
+        )
+        _rec("EVAL-63", "CHARTIST-1", "Chartist Engine detects trendlines, ascending channel, Fibonacci & Donchian breakout", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-63", "CHARTIST-1", "Chartist trendlines/channel/fib", t0, False, repr(exc))
+
+    # EVAL-64: Pro Chartist Engine — Double Bottom / Bullish Structure
+    t0 = time.perf_counter()
+    try:
+        from datetime import timedelta
+        from backend.services.chartist_engine import compute_chartist_analysis
+        base_dt = datetime(2026, 1, 1)
+        candles_db = []
+        for i in range(80):
+            if i <= 20:
+                px = 120.0 - i * 1.2
+            elif i <= 40:
+                px = 96.0 + (i - 20) * 0.9
+            elif i <= 60:
+                px = 114.0 - (i - 40) * 0.875
+            elif i < 79:
+                px = 96.5 + (i - 60) * 0.85
+            else:
+                px = 118.0
+            candles_db.append({
+                "timestamp": (base_dt + timedelta(days=i)).strftime("%Y-%m-%dT00:00:00"),
+                "open": px - 0.4,
+                "high": px + 1.0,
+                "low": px - 1.0,
+                "close": px,
+                "volume": 450000,
+            })
+        ch_db = compute_chartist_analysis(candles_db)
+        ok = (
+            ch_db.get("available") is True
+            and float(ch_db.get("chartist_score_delta", 0.0)) > 0.0
+            and any(p.get("pattern") == "DOUBLE_BOTTOM" for p in (ch_db.get("chart_patterns") or []))
+        )
+        _rec("EVAL-64", "CHARTIST-2", "Chartist Engine scores bullish recovery structure positively", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-64", "CHARTIST-2", "Chartist bullish structure", t0, False, repr(exc))
+
+    # EVAL-65: Pro Chartist Engine — Descending Channel Resistance Veto
+    t0 = time.perf_counter()
+    try:
+        from datetime import timedelta
+        from backend.services.chartist_engine import compute_chartist_analysis
+        base_dt = datetime(2026, 1, 1)
+        candles_desc = []
+        for i in range(70):
+            mid = 200.0 - i * 0.65
+            px = mid + (6.0 if i == 69 else float(np.sin(i * 0.5) * 3.0))
+            candles_desc.append({
+                "timestamp": (base_dt + timedelta(days=i)).strftime("%Y-%m-%dT00:00:00"),
+                "open": px - 0.5,
+                "high": px + 0.8,
+                "low": mid - 3.5,
+                "close": px,
+                "volume": 350000,
+            })
+        ch_desc = compute_chartist_analysis(candles_desc)
+        ok = (
+            ch_desc.get("available") is True
+            and (ch_desc.get("channel") or {}).get("direction") == "DESCENDING"
+            and ch_desc.get("chartist_veto_reason") is not None
+            and ch_desc.get("swing_bias") == "BEARISH_STRUCTURE"
+        )
+        _rec("EVAL-65", "CHARTIST-3", "Chartist Engine vetoes descending-channel resistance traps", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-65", "CHARTIST-3", "Chartist descending channel veto", t0, False, repr(exc))
+
+    # EVAL-66: Options Strategy Alignment with Pro Chartist Context (Squeeze + Channel)
+    t0 = time.perf_counter()
+    try:
+        from backend.services.options_engine import OptionsChainGenerator
+        gen = OptionsChainGenerator()
+        chain_data = gen.generate_chain(symbol="NIFTY", spot_price=25000.0, current_vix=14.5)
+        rec = gen.recommend_strategy(
+            chain_data,
+            action="HOLD",
+            score=55.0,
+            vix=14.5,
+            ivr=28.0,
+            chartist_context={
+                "pro_indicators": {"squeeze": {"squeeze_on": True}},
+                "channel": {"direction": "HORIZONTAL", "upper_now": 25350.0, "lower_now": 24650.0},
+            },
+        )
+        ok = isinstance(rec, dict) and (
+            "Straddle" in str(rec.get("name", "")) or "Strangle" in str(rec.get("name", ""))
+        )
+        _rec("EVAL-66", "CHARTIST-4", "Options Engine aligns Call/Put strategy with Chartist Squeeze & Channel levels", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-66", "CHARTIST-4", "Options Chartist alignment", t0, False, repr(exc))
+
     total_passed = sum(1 for r in results if r.passed)
     return {
         "suite": "PHASE_4_CORE_EVALS",

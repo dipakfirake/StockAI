@@ -896,6 +896,7 @@ class OptionsChainGenerator:
         ivr: Optional[float] = None,
         prob_vol_exp: Optional[float] = None,
         term_backwardation: bool = False,
+        chartist_context: Optional[dict] = None,
     ) -> dict | None:
         """
         Delta-Targeted & Volatility-Edge Options Strategy Recommender (`U-152`, `U-163`, `U-165`).
@@ -920,7 +921,11 @@ class OptionsChainGenerator:
         # Volatility-edge routing (`U-152`, `U-163`): avoid naked/short premium under backwardation
         eff_ivr = float(ivr) if ivr is not None else ((vix - 10.5) / 18.5) * 100.0
         high_iv = (not term_backwardation) and (vix > 18.0 or eff_ivr >= 65.0)
-        cheap_vol_breakout = (not high_iv) and ((eff_ivr <= 35.0 and (prob_vol_exp or 0.5) >= 0.62) or term_backwardation)
+        squeeze_on = bool(((chartist_context or {}).get("pro_indicators") or {}).get("squeeze", {}).get("squeeze_on"))
+        cheap_vol_breakout = (not high_iv) and ((eff_ivr <= 35.0 and (prob_vol_exp or 0.5) >= 0.62) or term_backwardation or squeeze_on)
+        ch_data = (chartist_context or {}).get("channel") or {}
+        ch_upper = float(ch_data.get("upper_now") or 0.0)
+        ch_lower = float(ch_data.get("lower_now") or 0.0)
 
         strategy_name = ""
         legs = []
@@ -955,6 +960,10 @@ class OptionsChainGenerator:
                 strategy_name = "Bull Call Spread (Debit)"
                 buy_idx = max(0, min(len(chain) - 2, OptionsChainGenerator._pick_strike_by_delta(chain, "CE", 0.58, atm_idx)))
                 sell_idx = max(buy_idx + 1, min(len(chain) - 1, OptionsChainGenerator._pick_strike_by_delta(chain, "CE", 0.25, buy_idx + 2)))
+                if ch_upper > spot:
+                    ch_sell_idx = min(range(len(chain)), key=lambda i: abs(chain[i]["strike"] - ch_upper))
+                    if ch_sell_idx > buy_idx:
+                        sell_idx = ch_sell_idx
                 buy_call = chain[buy_idx]
                 sell_call = chain[sell_idx]
                 debit = max(0.0, buy_call["CE"]["lastPrice"] - sell_call["CE"]["lastPrice"])
@@ -997,6 +1006,10 @@ class OptionsChainGenerator:
                 strategy_name = "Bear Put Spread (Debit)"
                 buy_idx = max(1, min(len(chain) - 1, OptionsChainGenerator._pick_strike_by_delta(chain, "PE", 0.58, atm_idx)))
                 sell_idx = min(buy_idx - 1, max(0, OptionsChainGenerator._pick_strike_by_delta(chain, "PE", 0.25, buy_idx - 2)))
+                if 0 < ch_lower < spot:
+                    ch_sell_idx = min(range(len(chain)), key=lambda i: abs(chain[i]["strike"] - ch_lower))
+                    if ch_sell_idx < buy_idx:
+                        sell_idx = ch_sell_idx
                 buy_put = chain[buy_idx]
                 sell_put = chain[sell_idx]
                 debit = max(0.0, buy_put["PE"]["lastPrice"] - sell_put["PE"]["lastPrice"])

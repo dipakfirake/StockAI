@@ -1574,6 +1574,15 @@ class ScreenerService:
 
             raw_conviction = float(committee["institutional_score"])
 
+            chartist_info: dict = {}
+            try:
+                from backend.services.chartist_engine import compute_chartist_analysis
+                chartist_info = compute_chartist_analysis(candles, indicators=indicators, events=events)
+                if chartist_info.get("available"):
+                    raw_conviction += float(chartist_info.get("chartist_score_delta") or 0.0) * 0.5
+            except Exception:
+                chartist_info = {}
+
             # Extract Phase 1 context (packed via `_phase1_ctx` inside prefetched_nifty_indicators or direct args)
             _p1_ctx = (prefetched_nifty_indicators or {}).get("_phase1_ctx") if isinstance(prefetched_nifty_indicators, dict) else {}
             _p1_ctx = _p1_ctx if isinstance(_p1_ctx, dict) else {}
@@ -1721,6 +1730,8 @@ class ScreenerService:
                     buy_veto_reason = (
                         f"Sector Index Gate ({sec_rrg_item.get('name', sec_idx_sym)} below 20-EMA & {sec_rrg_item.get('quadrant', 'LAGGING')}) -> HOLD."
                     )
+                elif chartist_info.get("chartist_veto_reason"):
+                    buy_veto_reason = str(chartist_info["chartist_veto_reason"])
                 elif committee["is_high_uncertainty"]:
                     buy_veto_reason = f"High ML Model Disagreement ({committee['model_disagreement']:.2f}); awaiting clearer consensus."
                 elif ml_p_sell >= 0.58 and ml_conf >= 0.55:
@@ -1731,10 +1742,10 @@ class ScreenerService:
                     buy_veto_reason = f"Downtrend filter (CMP ₹{current_price:.2f} < 50-EMA ₹{ema_50:.2f}); await trend reclaim."
                 elif ema_21 > 0 and ema_50 > 0 and ema_21 < ema_50 * 0.992:
                     buy_veto_reason = f"Bearish EMA cross (21-EMA ₹{ema_21:.2f} < 50-EMA ₹{ema_50:.2f}); await trend alignment."
-                elif rsi_val > 68.0 or rsi_val < 44.0:
-                    buy_veto_reason = f"Exhaustion / weak momentum filter (RSI {rsi_val:.1f} outside 44–68 swing zone)."
-                elif ema_21 > 0 and (current_price - ema_21) > 2.5 * atr_safe:
-                    buy_veto_reason = f"Over-extended above 21-EMA (CMP ₹{current_price:.2f} > +2.5x ATR above ₹{ema_21:.2f}); await pullback."
+                elif rsi_val > 65.0 or rsi_val < 44.0:
+                    buy_veto_reason = f"Exhaustion / weak momentum filter (RSI {rsi_val:.1f} outside 44–65 swing zone)."
+                elif ema_21 > 0 and (current_price - ema_21) > 1.8 * atr_safe:
+                    buy_veto_reason = f"Over-extended above 21-EMA (CMP ₹{current_price:.2f} > +1.8x ATR above ₹{ema_21:.2f}); await pullback."
                 elif daily_chg_pct <= (-2.8 if (ema_21 > 0 and current_price < ema_21) else -3.8):
                     buy_veto_reason = f"Steep intraday selloff filter ({daily_chg_pct:+.1f}% today); await stabilization."
                 elif ema_21 > 0 and current_price < ema_21 and daily_chg_pct <= -1.5 and candles:
@@ -2196,6 +2207,14 @@ class ScreenerService:
                 "is_fast_growth": is_fast_growth,
                 "trade_plan": trade_plan_payload,
                 "news_sentiment": sentiment_lbl,
+                "chartist_summary": {
+                    "swing_bias": chartist_info.get("swing_bias"),
+                    "options_bias": chartist_info.get("options_bias"),
+                    "channel_status": (chartist_info.get("channel") or {}).get("status"),
+                    "top_pattern": (chartist_info.get("chart_patterns") or [{}])[0].get("label") if chartist_info.get("chart_patterns") else None,
+                    "in_golden_pocket": (chartist_info.get("fibonacci") or {}).get("in_golden_pocket"),
+                    "divergence": (chartist_info.get("divergences") or [{}])[0].get("type") if chartist_info.get("divergences") else None,
+                } if chartist_info.get("available") else None,
                 "ml_score": ai_res
             }
             

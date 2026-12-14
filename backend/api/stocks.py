@@ -107,7 +107,14 @@ def _compute_insight_pipeline_sync(
     except Exception as e:
         risk = {"level": "UNKNOWN", "reason": str(e)}
 
-    return indicators, series_candles, patterns, signals, ai_score, risk
+    chartist = {}
+    try:
+        from backend.services.chartist_engine import compute_chartist_analysis
+        chartist = compute_chartist_analysis(series_candles, indicators=indicators)
+    except Exception:
+        chartist = {"available": False}
+
+    return indicators, series_candles, patterns, signals, ai_score, risk, chartist
 
 
 def _overlay_live_quote_on_insight(
@@ -309,13 +316,15 @@ async def get_stock_insight(
             quote["symbol"] = quote_symbol
             quote["timestamp"] = quote_timestamp
 
-            indicators, series_candles, patterns, signals, ai_score, risk = await run_in_ml_executor(
+            indicators, series_candles, patterns, signals, ai_score, risk, chartist = await run_in_ml_executor(
                 _compute_insight_pipeline_sync,
                 candles,
                 quote_symbol,
                 safe_tf,
                 anchor_date,
             )
+            if isinstance(chartist, dict) and isinstance(events, dict):
+                chartist["events"] = events
 
             payload = {
                 "symbol": quote_symbol,
@@ -330,6 +339,7 @@ async def get_stock_insight(
                 "ai_score": ai_score,
                 "patterns": patterns if isinstance(patterns, list) else [],
                 "events": events if isinstance(events, dict) else {},
+                "chartist": chartist if isinstance(chartist, dict) else {},
                 "news": news if isinstance(news, list) else [],
                 "data_note": "Prices are provider-delayed when the exchange or upstream source does not supply a live tick.",
             }
@@ -612,4 +622,37 @@ async def get_stock_market_depth(
     except Exception as e:
         logger.error(f"Error fetching market depth for {safe_symbol}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to fetch market depth for {safe_symbol}")
+
+
+@router.get("/{symbol}/chartist")
+async def get_stock_chartist_analysis(
+    symbol: str,
+    timeframe: str = Query("1d"),
+    limit: int = Query(200, ge=40, le=500),
+    current_user=Depends(get_current_user),
+):
+    """
+    Automated Pro Chartist structural analysis: auto-trendlines, parallel channels,
+    classical chart patterns, Fibonacci retracements/extensions, RSI/MACD divergences,
+    Ichimoku/Squeeze/Donchian/CPR indicators, and Swing/Options biases.
+    """
+    from backend.services.chartist_engine import compute_chartist_analysis
+    from backend.data.ingestion.nse_scraper import nse_scraper
+
+    safe_symbol = sanitize_symbol(symbol)
+    safe_tf = validate_timeframe(timeframe)
+    cache_key = f"stocks:chartist:v1:{safe_symbol}:{safe_tf}:{limit}"
+    cached = await cache_get(cache_key)
+    if isinstance(cached, dict) and cached.get("symbol"):
+        return cached
+
+    candles = await market_data_service.fetch_candles(safe_symbol, safe_tf, limit=limit)
+    if len(candles) < 30:
+        raise HTTPException(status_code=422, detail="Insufficient candle history for chartist analysis")
+
+    analysis = await run_in_ml_executor(compute_chartist_analysis, candles)
+    payload = {"symbol": safe_symbol, "timeframe": safe_tf, **analysis}
+    ttl = 60 if nse_scraper.is_market_open() else 1800
+    await cache_set(cache_key, payload, ttl=ttl)
+    return payload
 
