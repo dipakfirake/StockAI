@@ -1619,9 +1619,14 @@ async def run_phase4_eval_suite() -> Dict[str, Any]:
         ok = (
             ch_asc.get("available") is True
             and len(ch_asc.get("trendlines") or []) >= 1
+            and "projected_10d_price" in (ch_asc.get("trendlines") or [{}])[0]
             and (ch_asc.get("channel") or {}).get("direction") == "ASCENDING"
+            and "upper_projected_10d" in (ch_asc.get("channel") or {})
             and "0.618" in ((ch_asc.get("fibonacci") or {}).get("levels") or {})
             and (ch_asc.get("pro_indicators") or {}).get("donchian_signal") == "DONCHIAN_20_BREAKOUT_UP"
+            and isinstance(ch_asc.get("buy_zone"), dict)
+            and isinstance(ch_asc.get("sell_zone"), dict)
+            and float(ch_asc["sell_zone"]["low"]) > float(ch_asc["buy_zone"]["high"])
         )
         _rec("EVAL-63", "CHARTIST-1", "Chartist Engine detects trendlines, ascending channel, Fibonacci & Donchian breakout", t0, ok)
     except Exception as exc:

@@ -26,10 +26,15 @@ def test_chartist_ascending_channel_and_breakout():
     res = compute_chartist_analysis(candles)
     assert res["available"] is True
     assert len(res["trendlines"]) >= 1
+    assert "projected_10d_price" in res["trendlines"][0]
     assert res["channel"]["direction"] == "ASCENDING"
+    assert "upper_projected_10d" in res["channel"]
     assert res["pro_indicators"]["donchian_signal"] == "DONCHIAN_20_BREAKOUT_UP"
     assert "0.618" in res["fibonacci"]["levels"]
     assert "1.618_ext" in res["fibonacci"]["levels"]
+    assert res["buy_zone"] is not None and res["sell_zone"] is not None
+    assert res["buy_zone"]["stop_loss"] < res["buy_zone"]["low"] < res["buy_zone"]["high"]
+    assert res["sell_zone"]["low"] > res["buy_zone"]["high"]
 
 
 def test_chartist_descending_channel_resistance_veto():

@@ -6905,3 +6905,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`ChartPage.tsx`, `DrawingEngine.ts`): `tsc --noEmit`, `eslint` (`--max-warnings 50`), `vitest run` (`8 files, 43 passed`), `vite build` (`2005` modules in `21.33s`) all exited `0`.
 - **Next Safe Step:**
   - User executes the provided local PowerShell `git commit`/`git push` commands and Oracle Cloud VM `git pull`/Docker rebuild/cache-clear/eval verification commands.
+
+
+### Session Entry 155
+- **Timestamp:** 2026-12-15 00:52 IST
+- **User Prompt Summary:** Noted that Buying & Selling Zones were not yet visible on the chart and automatic lines stopped at the last working day; requested future projection and explicit Buy/Sell Zones (`/goal`).
+- **Work Executed:**
+  1. **Added Buy/Sell Zones & 5D/10D Projections (`backend/services/chartist_engine.py`):** Added `buy_zone` (`low`, `high`, `mid`, `stop_loss`, `in_zone_now`, `signal_now`) and `sell_zone` (`low`, `high`, `mid`, `in_zone_now`, `signal_now`) from Support/Channel/Fib Golden Pocket/Pattern Target confluence, plus `projected_5d_price` / `projected_10d_price` on trendlines and `upper_projected_10d` / `lower_projected_10d` on parallel channels.
+  2. **Added Coordinate Forward Projection & Shaded Zone Boxes (`frontend/src/components/DrawingEngine.ts`, `frontend/src/pages/ChartPage.tsx`):** Added `extendBars` (`logicalToCoordinate`) to `TrendlinePrimitive` and created `ZoneBoxPrimitive` (`+8` bars forward into `rightOffset: 10`), rendering shaded green **BUY ZONE** and red **SELL ZONE** rectangles, `BUY ZONE` / `CHART SL` / `SELL ZONE` price lines, and Pro Chartist Summary badges.
+  3. **Updated `EVAL-63` & Unit Tests (`eval_harness.py`, `test_chartist_engine_and_options_swing.py`).**
+- **Verification Results (Post-Final-Edit):**
+  - `py_compile` + `pytest backend/tests/test_chartist_engine_and_options_swing.py backend/tests/test_phase4_evals.py -q`: **`6 passed, 2 warnings in 38.29s` (`66 / 66` evals passed)**.
+  - Frontend (`ChartPage.tsx`, `DrawingEngine.ts`): `tsc --noEmit`, `eslint` (`--max-warnings 50`), `vitest run` (`8 files, 43 passed`), `vite build` (`2005` modules in `11.56s`) exited `0`.
+- **Next Safe Step:**
+  - User executes the provided local PowerShell `git commit`/`git push` commands and Oracle Cloud VM `git pull`/Docker rebuild/cache-clear/eval verification commands.

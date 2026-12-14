@@ -76,6 +76,8 @@ def _fit_trendline(
     end_i = n - 1
     p_start = float(slope * start_i + intercept)
     p_end = float(slope * end_i + intercept)
+    p_proj_5 = float(slope * (end_i + 5) + intercept)
+    p_proj_10 = float(slope * (end_i + 10) + intercept)
     slope_pct_per_bar = (float(slope) / max(1e-6, p_start)) * 100.0
     return {
         "kind": "RESISTANCE_TRENDLINE" if is_upper else "SUPPORT_TRENDLINE",
@@ -85,6 +87,8 @@ def _fit_trendline(
         "end_time": _bar_time(candles[end_i], end_i),
         "start_price": round(p_start, 2),
         "end_price": round(p_end, 2),
+        "projected_5d_price": round(max(0.05, p_proj_5), 2),
+        "projected_10d_price": round(max(0.05, p_proj_10), 2),
         "slope_pct_per_bar": round(slope_pct_per_bar, 4),
     }
 
@@ -140,6 +144,8 @@ def _compute_channel(
     else:
         status = f"INSIDE_{direction}_CHANNEL"
 
+    upper_proj_10 = float((slope * (lb - 1 + 10) + intercept) + upper_off)
+    lower_proj_10 = float((slope * (lb - 1 + 10) + intercept) + lower_off)
     t_start = _bar_time(candles[start_i], start_i)
     t_end = _bar_time(candles[-1], n - 1)
     return {
@@ -150,6 +156,8 @@ def _compute_channel(
         "channel_position_pct": round(pos_pct, 1),
         "upper_now": round(upper_end, 2),
         "lower_now": round(lower_end, 2),
+        "upper_projected_10d": round(max(0.05, upper_proj_10), 2),
+        "lower_projected_10d": round(max(0.05, lower_proj_10), 2),
         "mid_now": round(float(mid[-1]), 2),
         "upper_line": {"start_time": t_start, "start_price": round(upper_start, 2), "end_time": t_end, "end_price": round(upper_end, 2)},
         "lower_line": {"start_time": t_start, "start_price": round(lower_start, 2), "end_time": t_end, "end_price": round(lower_end, 2)},
@@ -502,6 +510,8 @@ def compute_chartist_analysis(
             "chartist_veto_reason": None,
             "swing_bias": "NEUTRAL",
             "options_bias": "NEUTRAL",
+            "buy_zone": None,
+            "sell_zone": None,
         }
 
     df = candles_to_df(candles)
@@ -603,6 +613,83 @@ def compute_chartist_analysis(
     else:
         options_bias = "RANGE_BOUND_SPREAD_OR_CONDOR"
 
+    # Explicit Buying Zone (Demand / Support / Golden Pocket) & Selling Zone (Supply / Resistance / Target)
+    atr_est = float(np.mean(ranges[-14:])) if n >= 14 else max(curr_c * 0.015, float(np.mean(ranges)))
+    atr_est = max(atr_est, curr_c * 0.005)
+    sup_anchors: List[float] = []
+    res_anchors: List[float] = []
+    for tl in trendlines:
+        if tl["kind"] == "SUPPORT_TRENDLINE" and 0.70 * curr_c <= tl["end_price"] <= curr_c * 1.03:
+            sup_anchors.append(float(tl["end_price"]))
+        elif tl["kind"] == "RESISTANCE_TRENDLINE" and curr_c * 0.97 <= tl["end_price"] <= curr_c * 1.35:
+            res_anchors.append(float(tl["end_price"]))
+    if channel:
+        if 0.70 * curr_c <= float(channel["lower_now"]) <= curr_c * 1.03:
+            sup_anchors.append(float(channel["lower_now"]))
+        if curr_c * 0.97 <= float(channel["upper_now"]) <= curr_c * 1.35:
+            res_anchors.append(float(channel["upper_now"]))
+    fib_lvls = (fibonacci or {}).get("levels") or {}
+    if fibonacci and fibonacci.get("impulse_direction") == "UP":
+        for fk in ("0.500", "0.618"):
+            fv = fib_lvls.get(fk)
+            if fv and 0.75 * curr_c <= float(fv) <= curr_c * 1.02:
+                sup_anchors.append(float(fv))
+        ext_fv = fib_lvls.get("1.272_ext")
+        if ext_fv and float(ext_fv) > curr_c * 1.01:
+            res_anchors.append(float(ext_fv))
+    for pat in chart_patterns[:2]:
+        if pat.get("direction") == "BULLISH" and float(pat.get("target", 0)) > curr_c * 1.01:
+            res_anchors.append(float(pat["target"]))
+        elif pat.get("direction") == "BEARISH" and float(pat.get("target", 0)) < curr_c * 0.99:
+            sup_anchors.append(float(pat["target"]))
+
+    buy_mid = float(np.median(sup_anchors)) if sup_anchors else max(0.05, curr_c - 1.1 * atr_est)
+    buy_half = max(0.35 * atr_est, buy_mid * 0.006)
+    buy_low = max(0.05, round(buy_mid - buy_half, 2))
+    buy_high = round(buy_mid + buy_half, 2)
+    buy_sl = max(0.05, round(buy_low - 0.85 * atr_est, 2))
+
+    sell_mid = float(np.median(res_anchors)) if res_anchors else round(curr_c + 2.0 * atr_est, 2)
+    if sell_mid <= buy_high * 1.015:
+        sell_mid = round(max(curr_c, buy_high) + 1.8 * atr_est, 2)
+    sell_half = max(0.35 * atr_est, sell_mid * 0.006)
+    sell_low = round(sell_mid - sell_half, 2)
+    sell_high = round(sell_mid + sell_half, 2)
+
+    if buy_low <= curr_c <= buy_high:
+        bz_signal = "BUY_ZONE_ACTIVE"
+    elif curr_c > buy_high:
+        bz_signal = "WAIT_PULLBACK_TO_BUY_ZONE"
+    else:
+        bz_signal = "BELOW_BUY_ZONE_SUPPORT"
+
+    if sell_low <= curr_c <= sell_high:
+        sz_signal = "SELL_ZONE_ACTIVE"
+    elif curr_c > sell_high:
+        sz_signal = "ABOVE_SELL_ZONE_BREAKOUT"
+    else:
+        sz_signal = "UPSIDE_TO_SELL_ZONE"
+
+    buy_zone = {
+        "low": buy_low,
+        "high": buy_high,
+        "mid": round((buy_low + buy_high) / 2.0, 2),
+        "stop_loss": buy_sl,
+        "in_zone_now": bool(buy_low <= curr_c <= buy_high),
+        "signal_now": bz_signal,
+        "start_time": _bar_time(candles[max(0, n - 15)], max(0, n - 15)),
+        "end_time": _bar_time(candles[-1], n - 1),
+    }
+    sell_zone = {
+        "low": sell_low,
+        "high": sell_high,
+        "mid": round((sell_low + sell_high) / 2.0, 2),
+        "in_zone_now": bool(sell_low <= curr_c <= sell_high),
+        "signal_now": sz_signal,
+        "start_time": _bar_time(candles[max(0, n - 15)], max(0, n - 15)),
+        "end_time": _bar_time(candles[-1], n - 1),
+    }
+
     return {
         "available": True,
         "trendlines": trendlines,
@@ -625,6 +712,8 @@ def compute_chartist_analysis(
         "chartist_veto_reason": veto_reason,
         "swing_bias": swing_bias,
         "options_bias": options_bias,
+        "buy_zone": buy_zone,
+        "sell_zone": sell_zone,
     }
 
 

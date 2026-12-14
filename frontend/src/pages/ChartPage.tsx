@@ -12,7 +12,7 @@ import ChartReplayControls from '../components/ChartReplayControls'
 import LiveQuoteHeader from '../components/LiveQuoteHeader'
 import MarketDepthModal from '../components/MarketDepthModal'
 import MarketDepthWidget from '../components/MarketDepthWidget'
-import { TrendlinePrimitive, Point } from '../components/DrawingEngine'
+import { TrendlinePrimitive, ZoneBoxPrimitive, Point } from '../components/DrawingEngine'
 import { formatINR, formatNumber2Dec } from '../utils/formatters'
 import { useLocalStorage } from '../hooks/useLocalStorage'
 import { deobfuscateTicker, sanitizeBrowserUrl } from '../utils/urlSecurity'
@@ -1158,10 +1158,16 @@ export default function ChartPage() {
     }
   }, [fnoLevels, showFnoLevels])
 
-  // Auto-Chartist Overlays: Trendlines, Parallel Channel Rails, Divergences & Fibonacci Levels
+  // Auto-Chartist Overlays: Trendlines, Parallel Channel Rails, Buy/Sell Zones (+8 bars forward) & Fibonacci Levels
   useEffect(() => {
     const series = candleSeriesRef.current
-    if (!series || !showAutoChartist || !chartistData || !chartistData.available) return
+    const chart = chartRef.current
+    if (!series || !showAutoChartist || !chartistData || !chartistData.available) {
+      try { chart?.timeScale().applyOptions({ rightOffset: 2 }) } catch {}
+      return
+    }
+
+    try { chart?.timeScale().applyOptions({ rightOffset: 10 }) } catch {}
 
     const toChartTime = (ts: string | number): Time | null => {
       if (typeof ts === 'number') return ts as Time
@@ -1173,7 +1179,7 @@ export default function ChartPage() {
       return Number.isFinite(ms) ? ((ms / 1000) as Time) : null
     }
 
-    const primitives: TrendlinePrimitive[] = []
+    const primitives: any[] = []
     const priceLines: any[] = []
 
     const attachLine = (
@@ -1181,7 +1187,7 @@ export default function ChartPage() {
       p1Price: number,
       p2Time: string | number,
       p2Price: number,
-      opts: { color: string; lineWidth?: number; dashed?: boolean }
+      opts: { color: string; lineWidth?: number; dashed?: boolean; extendBars?: number }
     ) => {
       const t1 = toChartTime(p1Time)
       const t2 = toChartTime(p2Time)
@@ -1200,6 +1206,7 @@ export default function ChartPage() {
           color: isRes ? '#f43f5e' : '#10b981',
           lineWidth: 2,
           dashed: false,
+          extendBars: 8,
         })
       })
     }
@@ -1211,12 +1218,65 @@ export default function ChartPage() {
         color: 'rgba(56, 189, 248, 0.85)',
         lineWidth: 1.5,
         dashed: true,
+        extendBars: 8,
       })
       attachLine(l.start_time, l.start_price, l.end_time, l.end_price, {
         color: 'rgba(56, 189, 248, 0.85)',
         lineWidth: 1.5,
         dashed: true,
+        extendBars: 8,
       })
+    }
+
+    if (chartistData.buy_zone) {
+      const bz = chartistData.buy_zone
+      const tStart = toChartTime(bz.start_time)
+      const tEnd = toChartTime(bz.end_time)
+      if (tStart && tEnd && Number.isFinite(bz.low) && Number.isFinite(bz.high)) {
+        try {
+          const box = new ZoneBoxPrimitive(tStart, tEnd, Number(bz.low), Number(bz.high), {
+            fillColor: 'rgba(16, 185, 129, 0.14)',
+            borderColor: '#10b981',
+            label: `BUY ZONE ₹${Number(bz.low).toFixed(0)}-₹${Number(bz.high).toFixed(0)}`,
+            extendBars: 8,
+          })
+          series.attachPrimitive(box)
+          primitives.push(box)
+        } catch {}
+      }
+      if (Number.isFinite(Number(bz.mid)) && Number(bz.mid) > 0) {
+        try {
+          priceLines.push(series.createPriceLine({ price: Number(bz.mid), color: '#10b981', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'BUY ZONE' }))
+        } catch {}
+      }
+      if (Number.isFinite(Number(bz.stop_loss)) && Number(bz.stop_loss) > 0) {
+        try {
+          priceLines.push(series.createPriceLine({ price: Number(bz.stop_loss), color: '#f43f5e', lineWidth: 1, lineStyle: 3, axisLabelVisible: true, title: 'CHART SL' }))
+        } catch {}
+      }
+    }
+
+    if (chartistData.sell_zone) {
+      const sz = chartistData.sell_zone
+      const tStart = toChartTime(sz.start_time)
+      const tEnd = toChartTime(sz.end_time)
+      if (tStart && tEnd && Number.isFinite(sz.low) && Number.isFinite(sz.high)) {
+        try {
+          const box = new ZoneBoxPrimitive(tStart, tEnd, Number(sz.low), Number(sz.high), {
+            fillColor: 'rgba(239, 68, 68, 0.14)',
+            borderColor: '#ef4444',
+            label: `SELL ZONE ₹${Number(sz.low).toFixed(0)}-₹${Number(sz.high).toFixed(0)}`,
+            extendBars: 8,
+          })
+          series.attachPrimitive(box)
+          primitives.push(box)
+        } catch {}
+      }
+      if (Number.isFinite(Number(sz.mid)) && Number(sz.mid) > 0) {
+        try {
+          priceLines.push(series.createPriceLine({ price: Number(sz.mid), color: '#ef4444', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'SELL ZONE' }))
+        } catch {}
+      }
     }
 
     if (Array.isArray(chartistData.divergences)) {
@@ -2451,6 +2511,16 @@ export default function ChartPage() {
               <span className="badge" style={{ background: 'rgba(148, 163, 184, 0.14)', color: 'var(--color-text-secondary)' }}>
                 Options: {chartistData.options_bias}
               </span>
+              {chartistData.buy_zone && (
+                <span className="badge" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#10b981', border: '1px solid rgba(16, 185, 129, 0.35)' }}>
+                  Buy Zone: ₹{Number(chartistData.buy_zone.low).toFixed(1)}–₹{Number(chartistData.buy_zone.high).toFixed(1)} ({chartistData.buy_zone.in_zone_now ? 'ACTIVE' : 'WAIT'})
+                </span>
+              )}
+              {chartistData.sell_zone && (
+                <span className="badge" style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#ef4444', border: '1px solid rgba(239, 68, 68, 0.35)' }}>
+                  Sell Zone: ₹{Number(chartistData.sell_zone.low).toFixed(1)}–₹{Number(chartistData.sell_zone.high).toFixed(1)} ({chartistData.sell_zone.in_zone_now ? 'ACTIVE' : 'TARGET'})
+                </span>
+              )}
             </div>
           )}
           <div style={{ display: 'flex' }}>
