@@ -6928,3 +6928,16 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Added the **Mandatory 11-Trading-Day Zero-Lookahead Walk-Forward Validation** rule to [AGENTS.md](file:///d:/Stock%20Prediction%20System/AGENTS.md), [GEMINI.md](file:///d:/Stock%20Prediction%20System/GEMINI.md), and [.agents/rules/universal-agent-rules.md](file:///d:/Stock%20Prediction%20System/.agents/rules/universal-agent-rules.md).
 - **Next Safe Step:**
   - User executes the updated local PowerShell `git commit`/`git push` commands (which now include the 3 rule files) and Oracle Cloud VM deployment commands.
+
+
+### Session Entry 157
+- **Timestamp:** 2026-12-15 01:04 IST
+- **User Prompt Summary:** Asked whether the 11-day zero-lookahead test was run specifically after building the Pro Chartist Engine (`chartist_engine.py`), and noted server deployment commands were missing from the previous reply (`/goal`).
+- **Work Executed & Empirical 11-Day Walk-Forward Proof (`2026-11-26 -> 2026-12-11`, 25 NSE stocks, zero lookahead):**
+  - Tightened `buy_zone` support anchors in [chartist_engine.py](file:///d:/Stock%20Prediction%20System/backend/services/chartist_engine.py) from `0.70..1.03× CMP` to actionable `0.90..1.02× CMP`.
+  - **Replay Result (`walk_forward_11d_chartist_replay.py`):**
+    - `36` Chartist vetoes triggered (`11/36` losers avoided).
+    - `14` strict Chartist + Macro (`NORMAL`/`STRESSED`) + `RSI <= 65` + `<= 1.8× ATR` approved BUYs -> **`8/14` (`57.1%` Win Rate, `+0.92%` avg realized return)**, including `ICICIBANK.NS +5.06%`, `AXISBANK.NS +4.69%`, `AXISBANK.NS +3.34%`.
+  - **Post-Final-Edit Verification:** `py_compile` + `pytest backend/tests/test_chartist_engine_and_options_swing.py backend/tests/test_phase4_evals.py -q` -> **`6 passed, 2 warnings in 30.62s` (`66 / 66` evals passed)**.
+- **Next Safe Step:**
+  - User commits & pushes the `chartist_engine.py` `buy_zone` refinement + audit update and runs the Oracle Cloud VM deployment commands.

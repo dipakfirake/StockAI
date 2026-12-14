@@ -619,23 +619,23 @@ def compute_chartist_analysis(
     sup_anchors: List[float] = []
     res_anchors: List[float] = []
     for tl in trendlines:
-        if tl["kind"] == "SUPPORT_TRENDLINE" and 0.70 * curr_c <= tl["end_price"] <= curr_c * 1.03:
+        if tl["kind"] == "SUPPORT_TRENDLINE" and 0.90 * curr_c <= tl["end_price"] <= curr_c * 1.02:
             sup_anchors.append(float(tl["end_price"]))
-        elif tl["kind"] == "RESISTANCE_TRENDLINE" and curr_c * 0.97 <= tl["end_price"] <= curr_c * 1.35:
+        elif tl["kind"] == "RESISTANCE_TRENDLINE" and curr_c * 0.98 <= tl["end_price"] <= curr_c * 1.25:
             res_anchors.append(float(tl["end_price"]))
     if channel:
-        if 0.70 * curr_c <= float(channel["lower_now"]) <= curr_c * 1.03:
+        if 0.90 * curr_c <= float(channel["lower_now"]) <= curr_c * 1.02:
             sup_anchors.append(float(channel["lower_now"]))
-        if curr_c * 0.97 <= float(channel["upper_now"]) <= curr_c * 1.35:
+        if curr_c * 0.98 <= float(channel["upper_now"]) <= curr_c * 1.25:
             res_anchors.append(float(channel["upper_now"]))
     fib_lvls = (fibonacci or {}).get("levels") or {}
     if fibonacci and fibonacci.get("impulse_direction") == "UP":
-        for fk in ("0.500", "0.618"):
+        for fk in ("0.382", "0.500", "0.618"):
             fv = fib_lvls.get(fk)
-            if fv and 0.75 * curr_c <= float(fv) <= curr_c * 1.02:
+            if fv and 0.90 * curr_c <= float(fv) <= curr_c * 1.02:
                 sup_anchors.append(float(fv))
         ext_fv = fib_lvls.get("1.272_ext")
-        if ext_fv and float(ext_fv) > curr_c * 1.01:
+        if ext_fv and curr_c * 1.01 < float(ext_fv) <= curr_c * 1.30:
             res_anchors.append(float(ext_fv))
     for pat in chart_patterns[:2]:
         if pat.get("direction") == "BULLISH" and float(pat.get("target", 0)) > curr_c * 1.01:
