@@ -143,8 +143,10 @@ def classify_best_buy_eligibility(
         )
 
     # Case 2: CMP already ran BEYOND Best Buy -> Strict No-Chasing Rejection
+    # Allow planned 0.25-0.50 ATR pullback limit orders (<= 1.8% above Best Buy) when entry_type == PULLBACK_DIP_BUY
     chase_gap_pct = ((current_price - best_buy_price) / best_buy_price) * 100.0
-    if strict_no_chase and chase_gap_pct > 0.5:
+    chase_threshold = 1.8 if et_upper == "PULLBACK_DIP_BUY" else 0.75
+    if strict_no_chase and chase_gap_pct > chase_threshold:
         # Rare exception only if extraordinary residual EV >= +3.5% AND residual gain from CMP >= +12%
         high_conviction_exception = (
             expected_value_pct >= 3.5

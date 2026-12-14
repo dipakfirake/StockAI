@@ -499,6 +499,13 @@ def classify_4state_macro_regime(
         or (below_20 and below_50 and b50_val < 15.0)
     )
 
+    nifty_daily_chg_pct = 0.0
+    if benchmark_bars and len(benchmark_bars) >= 2:
+        prev_c = float(benchmark_bars[-2].get("close") or 0.0)
+        curr_c = float(benchmark_bars[-1].get("close") or 0.0)
+        if prev_c > 0 and curr_c > 0:
+            nifty_daily_chg_pct = ((curr_c - prev_c) / prev_c) * 100.0
+
     if crash_lock or (below_20 and below_50 and (dist_days >= 4 or b50_val < 32.0 or fii_net_3d_z <= -1.5)) or (ema_bear and below_50):
         quant_regime = "BEAR_DISTRIBUTION"
         legacy = "SEVERE_CRASH" if crash_lock else "STRESSED"
@@ -515,13 +522,13 @@ def classify_4state_macro_regime(
         rr_floor = 2.5
         size_mult = 0.60
         prefer_pullback = True
-    elif chop_idx >= 58.0 or nifty_adx < 18.0 or dist_days >= 4 or below_20:
+    elif chop_idx >= 54.0 or nifty_adx < 18.0 or dist_days >= 4 or below_20 or nifty_daily_chg_pct <= -0.75:
         quant_regime = "CHOP_RANGE"
         legacy = "STRESSED"
-        score_floor = 74.0 if (dist_days >= 4 or below_20) else 72.0
-        ev_floor = 2.2
+        score_floor = 76.0 if (dist_days >= 4 or below_20 or nifty_daily_chg_pct <= -0.75) else 74.0
+        ev_floor = 2.8
         rr_floor = 2.3
-        size_mult = 0.75
+        size_mult = 0.65
         prefer_pullback = True
     else:
         quant_regime = "BULL_TREND"

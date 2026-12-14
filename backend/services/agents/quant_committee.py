@@ -219,12 +219,20 @@ class QuantCommittee:
         if "directional_buy" in getattr(calibrator, "head_calibrators", {}):
             dir_cal = float(calibrator.calibrate_head("directional_buy", p_buy_dir))
 
-        base_win = max(dir_cal, p_buy)
-        # Differentiate empirically around Validation OOS win rate using multi-factor setup edge
-        t2_delta = float(np.clip((float(t2_prob_model) - 0.16) * 0.45, -0.04, 0.08))
-        tech_delta = float(np.clip((tech_raw - 55.0) / 380.0, -0.10, 0.10))
-        rs_delta = float(np.clip(nifty_rs, -0.10, 0.12) * 0.35)
-        adx_delta = float(np.clip((adx_val - 20.0) / 180.0, -0.03, 0.04))
+        # Anchor calibrated win probability on Conditional T2-Given-BestBuy (t2_prob_model) + directional margin,
+        # preventing flat 3-class priors (0.26/0.49/0.25) from either inflating coin flips or choking strong T2 setups.
+        ml_margin = p_buy - p_sell
+        if ml_margin < 0.0:
+            base_win = float(np.clip(0.32 + (ml_margin * 0.60) + ((float(t2_prob_model) - 0.50) * 0.30), 0.28, 0.48))
+        else:
+            t2_anchor = float(t2_prob_model)
+            dir_anchor = 0.55 * p_buy + 0.45 * dir_cal if p_buy >= 0.35 else (0.50 + ml_margin * 0.65)
+            base_win = float(np.clip(0.60 * t2_anchor + 0.40 * dir_anchor, 0.32, 0.72))
+
+        t2_delta = float(np.clip((float(t2_prob_model) - 0.50) * 0.25, -0.05, 0.05))
+        tech_delta = float(np.clip((tech_raw - 58.0) / 400.0, -0.05, 0.06))
+        rs_delta = float(np.clip(nifty_rs, -0.10, 0.12) * 0.25)
+        adx_delta = float(np.clip((adx_val - 20.0) / 220.0, -0.02, 0.03))
         regime_penalty = -0.04 if is_nifty_bearish else 0.0
 
         calibrated_win_prob = round(

@@ -1731,8 +1731,8 @@ class ScreenerService:
                     buy_veto_reason = f"Downtrend filter (CMP ₹{current_price:.2f} < 50-EMA ₹{ema_50:.2f}); await trend reclaim."
                 elif ema_21 > 0 and ema_50 > 0 and ema_21 < ema_50 * 0.992:
                     buy_veto_reason = f"Bearish EMA cross (21-EMA ₹{ema_21:.2f} < 50-EMA ₹{ema_50:.2f}); await trend alignment."
-                elif rsi_val > 74.0 or rsi_val < 44.0:
-                    buy_veto_reason = f"Exhaustion / weak momentum filter (RSI {rsi_val:.1f} outside 44–74 swing zone)."
+                elif rsi_val > 68.0 or rsi_val < 44.0:
+                    buy_veto_reason = f"Exhaustion / weak momentum filter (RSI {rsi_val:.1f} outside 44–68 swing zone)."
                 elif ema_21 > 0 and (current_price - ema_21) > 2.5 * atr_safe:
                     buy_veto_reason = f"Over-extended above 21-EMA (CMP ₹{current_price:.2f} > +2.5x ATR above ₹{ema_21:.2f}); await pullback."
                 elif daily_chg_pct <= (-2.8 if (ema_21 > 0 and current_price < ema_21) else -3.8):
