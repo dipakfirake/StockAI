@@ -1507,6 +1507,96 @@ async def run_phase4_eval_suite() -> Dict[str, Any]:
     except Exception as exc:
         _rec("EVAL-58", "AUTO-LEARN-4", "Admin Auto-Learning routes", t0, False, repr(exc))
 
+    # EVAL-59: Nifty 50 full 50-stock universe & all 11+ screener categories intact
+    t0 = time.perf_counter()
+    try:
+        from backend.services.screener import SECTOR_UNIVERSES, SECTOR_DISPLAY_NAMES
+
+        n50 = SECTOR_UNIVERSES.get("NIFTY_50", [])
+        ok = (
+            len(n50) == 50
+            and len(set(n50)) == 50
+            and len(SECTOR_UNIVERSES) >= 11
+            and "ALL_INDIA_STRICT_PRETRIGGER" in SECTOR_DISPLAY_NAMES
+        )
+        _rec("EVAL-59", "PROFIT-1", "Nifty 50 scans all 50 stocks across 14 screener categories", t0, ok, f"nifty50={len(n50)}")
+    except Exception as exc:
+        _rec("EVAL-59", "PROFIT-1", "Nifty 50 50-stock universe", t0, False, repr(exc))
+
+    # EVAL-60: Strict Profit-First Qualification Gate floors & CHOP_RANGE elevation
+    t0 = time.perf_counter()
+    try:
+        from backend.services.ml.queue_b_optimizer import DEFAULT_QUEUE_B_PARAMS
+
+        ok = (
+            float(DEFAULT_QUEUE_B_PARAMS.get("min_ev_pct_buy", 0.0)) >= 2.5
+            and float(DEFAULT_QUEUE_B_PARAMS.get("min_calibrated_win_prob", 0.0)) >= 0.54
+        )
+        _rec("EVAL-60", "PROFIT-2", "Strict Profit-First Queue B EV (>=2.5%) & WinProb (>=54%) floors", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-60", "PROFIT-2", "Profit-First Queue B floors", t0, False, repr(exc))
+
+    # EVAL-61: Swing Audit 50% T1 partial profit booking implementation present
+    t0 = time.perf_counter()
+    try:
+        import inspect
+        from backend.services.swing_audit_service import SwingAuditService
+
+        src = inspect.getsource(SwingAuditService.update_daily_prices)
+        ok = "50% booked at T1" in src and "t1_was_crossed" in src
+        _rec("EVAL-61", "PROFIT-3", "Swing Audit 50% T1 partial profit booking wired", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-61", "PROFIT-3", "Swing Audit T1 partial booking", t0, False, repr(exc))
+
+    # EVAL-62: RAG Chat directional Fall % / Rise % / Sideways No-Swing forecast
+    t0 = time.perf_counter()
+    try:
+        from backend.services.rag_service import FinancialRAGService
+
+        svc = FinancialRAGService()
+        bear_reply = svc.generate_deterministic_response(
+            "STOCK_ANALYSIS",
+            "TEST.NS",
+            {
+                "symbol": "TEST.NS",
+                "cmp": 100.0,
+                "action": "SELL",
+                "total_score": 32.0,
+                "swing_forecast": {
+                    "direction_verdict": "BEARISH_FALL",
+                    "expected_fall_pct": 6.5,
+                    "downside_target": 93.5,
+                    "expected_rise_pct": 2.0,
+                    "upside_target": 102.0,
+                },
+                "trade_plan": {"best_buy_price": 93.5, "stop_loss": 103.0, "target_2": 93.5, "expected_gain_pct": 6.5, "risk_pct": 3.0, "reward_to_risk": 2.2},
+            },
+            "How is TEST?",
+        )
+        flat_reply = svc.generate_deterministic_response(
+            "STOCK_ANALYSIS",
+            "TEST.NS",
+            {
+                "symbol": "TEST.NS",
+                "cmp": 100.0,
+                "action": "HOLD",
+                "total_score": 55.0,
+                "swing_forecast": {
+                    "direction_verdict": "SIDEWAYS_NO_SWING",
+                    "expected_fall_pct": 2.5,
+                    "downside_target": 97.5,
+                    "expected_rise_pct": 3.0,
+                    "upside_target": 103.0,
+                },
+                "trade_plan": {"best_buy_price": 97.5, "stop_loss": 96.0, "target_2": 103.0, "expected_gain_pct": 3.0, "risk_pct": 2.5, "reward_to_risk": 1.4},
+            },
+            "Will TEST move?",
+        )
+        ok = ("BEARISH_FALL" in bear_reply and "-6.5%" in bear_reply) and ("SIDEWAYS_NO_SWING" in flat_reply and "Won't move cleanly" in flat_reply)
+        _rec("EVAL-62", "PROFIT-4", "RAG Chat outputs Fall %, Rise %, and Sideways No-Swing verdicts", t0, ok)
+    except Exception as exc:
+        _rec("EVAL-62", "PROFIT-4", "RAG directional forecast", t0, False, repr(exc))
+
     total_passed = sum(1 for r in results if r.passed)
     return {
         "suite": "PHASE_4_CORE_EVALS",

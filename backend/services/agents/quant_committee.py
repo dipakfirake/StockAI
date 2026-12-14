@@ -283,6 +283,12 @@ class QuantCommittee:
             corp_meta=corp_meta,
         )
 
+        base_min_ev = max(2.5, float(qb.get("min_ev_pct_buy", 2.5)))
+        base_min_win = max(0.54, float(qb.get("min_calibrated_win_prob", 0.54)))
+        if regime_label in ("CHOP_RANGE", "HIGH_VOL_EXPANSION", "BEAR_DISTRIBUTION", "BEARISH_MARKET_REGIME"):
+            base_min_ev = max(base_min_ev, 3.2)
+            base_min_win = max(base_min_win, 0.58)
+
         return {
             "hygiene": hygiene,
             "regime_label": regime_label,
@@ -300,7 +306,8 @@ class QuantCommittee:
             "institutional_score": inst_score_clamped,
             "sl_atr_mult": float(qb["sl_atr_mult_largecap"] if cap_segment == "LARGE_CAP" else qb["sl_atr_mult"]),
             "t1_ratchet_fraction": float(qb.get("t1_ratchet_fraction", 0.55)),
-            "min_ev_pct_buy": float(qb.get("min_ev_pct_buy", 1.5)),
+            "min_ev_pct_buy": base_min_ev,
+            "min_calibrated_win_prob": base_min_win,
             "cost_pct": float(qb.get("round_trip_cost_pct", 0.20)),
             "agent_opinions": [
                 {"agent": op.agent, "verdict": op.verdict, "score": op.score, "summary": op.summary}

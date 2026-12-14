@@ -120,10 +120,10 @@ const SECTOR_OPTIONS = [
   { id: 'ALL_INDIA_STRICT_PRETRIGGER', label: 'Pre-Trigger Best Buy Strict (All India)' },
   { id: 'ALL_INDIA_HIGH_PROFIT', label: 'Best Entry & High Profit (All India)' },
   { id: 'ALL_LIQUID_INDIA', label: 'All NSE & BSE Liquid (Funnel)' },
-  { id: 'NIFTY_50', label: 'Nifty 50 (Benchmark 25)' },
+  { id: 'NIFTY_50', label: 'Nifty 50 (Benchmark 50)' },
   { id: 'BANKING', label: 'Banking & Financials (10)' },
   { id: 'IT', label: 'IT & Technology (8)' },
-  { id: 'AUTO', label: 'Automotive & Ancillaries (8)' },
+  { id: 'AUTO', label: 'Automotive & Ancillaries (9)' },
   { id: 'PHARMA', label: 'Pharma & Healthcare (7)' },
   { id: 'ENERGY', label: 'Energy & Utilities (8)' },
   { id: 'FMCG', label: 'FMCG & Consumer (8)' },
@@ -1087,9 +1087,19 @@ export default function SwingScreenerPage() {
       {!loading && displayedStocks.length === 0 && (
         <div className="card" style={{ textAlign: 'center', padding: '50px 20px' }}>
           <AlertCircle size={36} style={{ color: '#f59e0b', marginBottom: 12, margin: '0 auto' }} />
-          <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 6 }}>No stocks match the current filter</div>
-          <p style={{ color: 'var(--color-text-muted)', fontSize: 13, maxWidth: 450, margin: '0 auto 16px' }}>
-            No stocks found in category <strong>{activeTab}</strong> for {sector} with current search or score thresholds.
+          <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 6 }}>
+            {activeTab === 'BUY' && (data?.summary as any)?.zero_stock_reason
+              ? '0 Qualified Profit Setups Today — Capital Preserved'
+              : 'No stocks match the current filter'}
+          </div>
+          <p style={{ color: 'var(--color-text-muted)', fontSize: 13, maxWidth: 520, margin: '0 auto 16px' }}>
+            {activeTab === 'BUY' && (data?.summary as any)?.zero_stock_reason
+              ? String((data?.summary as any).zero_stock_reason)
+              : (
+                <>
+                  No stocks found in category <strong>{activeTab}</strong> for {sector} with current search or score thresholds.
+                </>
+              )}
           </p>
           <button onClick={() => { setSearchQuery(''); setMinScore(0); setActiveTab('ALL') }} className="btn btn-secondary">
             Reset Filters

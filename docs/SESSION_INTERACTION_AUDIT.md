@@ -6845,3 +6845,20 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`AdminPage.tsx`, `api.ts`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), and `vite build` (`2005` modules in `25.80s`) exited `0`.
 - **Next Safe Step:**
   - User commits & pushes changes (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, and verifies `58 58 0` evals + `GET /api/admin/models/scorecard` / `/api/health`.
+
+
+### Session Entry 151
+- **Timestamp:** 2026-12-14 22:17 IST
+- **User Prompt Summary:** Audited Cycle #1, #2, and #3 Excel workbooks; requested profit-first quality upgrades across all 10-12+ screener categories, fixing Nifty 50 scanning only 25/50 stocks, honest 0-BUY filtering when no setups qualify, real profit booking in Swing Audit, and directional Fall % / Rise % / Sideways No-Swing forecasts in AI Chat (`/goal`, `/plan`).
+- **Work Executed:**
+  1. **Full 50-Stock Nifty 50 & Honest 0-Stock UI (`screener.py`, `SwingScreenerPage.tsx`):** Expanded `SECTOR_UNIVERSES["NIFTY_50"]` from 25 to all 50 symbols, fixed UI labels (`Benchmark 50`, `Automotive & Ancillaries (9)`), and displayed `zero_stock_reason` on 0-BUY days.
+  2. **Unified Profit-First Qualification Gate (`queue_b_optimizer.py`, `quant_committee.py`, `screener.py`, `swing_audit_tasks.py`):** Enforced `EV >= 2.5%`, `calibrated_win_prob >= 0.54`, `R:R >= 2.2`, `score >= 74.0` (`>= 78.0` & `EV >= 3.2%` & `WinProb >= 0.58` in `CHOP_RANGE` / `BEAR_*`), and `strict_no_chase=True` across all 14 screener categories + EOD audit cataloging.
+  3. **Swing Audit 50% T1 Partial Profit Booking (`swing_audit_service.py`):** Booked 50% at `T1` + 50% trailing runner on `STOPPED_IN_PROFIT` when `t2_pyramiding` is `False`, eliminating `+0.50%` shakeouts after T1.
+  4. **Directional AI Chat Forecasts (`rag_service.py`):** Added `swing_forecast` (`BEARISH_FALL`, `BULLISH_RISE`, `SIDEWAYS_NO_SWING`) with `expected_fall_pct`, `downside_target`, `expected_rise_pct`, and `upside_target` in both deterministic RAG and Groq prompts.
+  5. **Evals & Tests (`eval_harness.py`, `test_phase4_evals.py`, `test_profit_quality_and_directional_chat.py`):** Added `EVAL-59..62` (`62 / 62` total evals) and 4 regression tests.
+- **Verification Results:**
+  - `py_compile` on all modified/created `.py` files: exit `0`.
+  - Backend 9-suite `pytest`: **`44 passed, 14 warnings in 143.88s` (`0` failed; `62 / 62` evals passed)**.
+  - Frontend (`SwingScreenerPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), and `vite build` (`2005` modules in `23.36s`) exited `0`.
+- **Next Safe Step:**
+  - User commits & pushes changes (`git push origin main`), pulls on Oracle Cloud VM (`cd ~/StockAI`), rebuilds/restarts `backend`, `celery_worker`, `celery_beat`, `frontend`, clears volatile screener/quote caches, and verifies `run_all_evals_suite()` prints `62 62 0` and `/api/health` returns `{"status":"healthy"}`.

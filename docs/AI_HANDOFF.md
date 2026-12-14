@@ -12,7 +12,17 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 - API docs: `http://localhost:8000/docs`
 - Demo admin: `admin@stockai.com` / `admin` (local development only)
 
-## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13)
+## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13 / 2026-12-14)
+
+- **PROFIT-FIRST SCREENER QUALIFICATION, FULL 50-STOCK NIFTY 50, T1 PARTIAL BOOKING & DIRECTIONAL CHAT FORECASTS (`EVAL-59`..`EVAL-62`) (COMPLETE & VERIFIED LOCALLY - 2026-12-14):**
+  - **Full 50-Stock Nifty 50 & Honest 0-Stock Screener (`screener.py`, `SwingScreenerPage.tsx`):** Expanded `SECTOR_UNIVERSES["NIFTY_50"]` from 25 to all **50** canonical Nifty 50 symbols (`1` Fyers quotes batch `<= 50`), updated `SwingScreenerPage.tsx` labels (`Nifty 50 (Benchmark 50)`, `Automotive & Ancillaries (9)`), and surfaced `zero_stock_reason` prominently when `0` BUY setups qualify.
+  - **Unified Profit-First Qualification Gate (`queue_b_optimizer.py`, `quant_committee.py`, `screener.py`, `swing_audit_tasks.py`):** Raised defaults (`min_ev_pct_buy >= 2.5%`, `min_calibrated_win_prob >= 0.54`, `R:R >= 2.2`, `buy_threshold >= 74.0`, and tighter `3.2%` EV / `0.58` WinProb / `78.0` score floors in `CHOP_RANGE` / `BEAR_DISTRIBUTION` / `BEARISH_MARKET_REGIME`), enforced `classify_best_buy_eligibility(..., strict_no_chase=True)` across all 14 screener categories, and raised EOD cataloging floor to `>= 74.0` (`>= 78.0` in `CHOP_RANGE`).
+  - **Swing Audit 50% T1 Partial Profit Booking (`swing_audit_service.py`):** When `enable_t2_pyramiding` is `False` (default) and `T1` was crossed prior to a trailing SL breach (`STOPPED_IN_PROFIT`), books **50% partial profit at `T1`** and settles the remaining **50% trailing runner** at exit instead of letting 100% scratch out near `+0.50%`.
+  - **Directional Fall % / Rise % / Sideways No-Swing Chat Forecasts (`rag_service.py`):** Added deterministic `swing_forecast` (`BEARISH_FALL`, `BULLISH_RISE`, `SIDEWAYS_NO_SWING`) with `expected_fall_pct`, `downside_target`, `expected_rise_pct`, and `upside_target` in `retrieve_stock_context()`, `generate_deterministic_response()`, and the Groq system prompt.
+  - **Verification Run (Post-Final-Edit):**
+    - `py_compile` across all modified/created `.py` files: **exit `0`**.
+    - 9-suite backend `pytest` (`test_profit_quality_and_directional_chat.py`, `test_swing_audit_coupled_ratchet.py`, `test_swing_audit_forensic_integrity.py`, `test_institutional_quant_upgrade.py`, `test_phase0_evals.py`, `test_phase1_evals.py`, `test_phase2_evals.py`, `test_phase3_evals.py`, `test_phase4_evals.py`): **`44 passed, 14 warnings in 143.88s` (`0` failed; `62 / 62` evals passed including `EVAL-59..62`)**.
+    - Frontend (`SwingScreenerPage.tsx`): `tsc --noEmit`, `eslint`, `vitest run` (`8 files, 43 passed`), and `vite build` (`2005` modules built in `23.36s`) exited `0`.
 
 - **CLOSED-LOOP SELF-LEARNING & AUTO-RECOVERY ENGINE (`EVAL-55`..`EVAL-58`) (COMPLETE & VERIFIED LOCALLY - 2026-12-13):**
   - **Cross-Container `mtime` Hot-Reload (`queue_b_optimizer.py`, `calibration.py`, `ai_engine.py`):** Added atomic `save_queue_b_params()` and `mtime` stale checks (`load_queue_b_params()`, `ProbabilityCalibrator.reload_if_stale()`, `AIEngineService._maybe_hot_reload()`) so FastAPI (`stockbackend`) immediately picks up Celery updates on the shared bind mount with zero restart.

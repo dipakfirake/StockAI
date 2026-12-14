@@ -28,24 +28,30 @@ async def run_eod_screener_and_audit_sync_async():
     from backend.services.swing_audit_service import swing_audit_service
     from backend.data.ingestion.candle_ingestion import NSE_NIFTY50_SYMBOLS
 
-    # Phase 1: Fresh market scan across ALL 10 screener sectors (Oil & Resources, Small Momentum, Midcap, Nifty 50, Banking, IT, etc.)
+    # Phase 1: Fresh market scan across ALL screener sectors (Nifty 50, Banking, IT, Auto, Pharma, Energy, FMCG, Metal, Midcap, Smallcap, Microcap)
     logger.info("EOD Pipeline Step 1/3: Running fresh multi-sector Swing Screener scan across all universes...")
-    screener_data = await ScreenerService.run_all_sectors_screener(force_refresh=True, min_score=70.0, pace_seconds=0.30)
+    screener_data = await ScreenerService.run_all_sectors_screener(force_refresh=True, min_score=74.0, pace_seconds=0.30)
     buy_candidates = screener_data.get("buy_stocks", []) if isinstance(screener_data, dict) else []
     logger.info(f"EOD Pipeline: Found {len(buy_candidates)} BUY candidate(s) across all {screener_data.get('total_scanned', 0)} symbols scanned.")
 
     cataloged_count = 0
     async with AsyncSessionLocal() as db:
-        # Phase 2: Auto-catalog high-conviction setups passing Sector RRG Gate & Macro Crash Lock (`U-035`, `U-050`)
+        # Phase 2: Auto-catalog high-conviction setups passing Sector RRG Gate, Profit-First Gate & Macro Crash Lock (`U-035`, `U-050`)
         logger.info("EOD Pipeline Step 2/3: Cataloging qualifying BUY setups into active audit cycle...")
+        global_regime = str((screener_data or {}).get("macro_regime") or "NORMAL").upper()
         by_sector = {}
         for item in buy_candidates:
             score_val = float(item.get("total_score", 0.0) or 0.0)
             rrg_quad = str(item.get("sector_rrg_quadrant") or "").upper()
+            cal_win = float(item.get("calibrated_win_prob") or 0.0)
+            item_regime = str(item.get("macro_regime") or global_regime).upper()
             if rrg_quad == "LAGGING":
                 logger.info(f"Sector-Index Gate skipped {item.get('symbol')} in LAGGING sector {item.get('sector')}.")
                 continue
-            if score_val >= 70.0 and item.get("trade_plan") and item.get("symbol"):
+            if item_regime in ("CHOP_RANGE", "HIGH_VOL_EXPANSION", "BEAR_DISTRIBUTION") and (score_val < 78.0 or cal_win < 0.58):
+                logger.info(f"Regime Quality Gate skipped {item.get('symbol')} in {item_regime} (score={score_val:.1f}, win={cal_win:.2f}).")
+                continue
+            if score_val >= 74.0 and item.get("trade_plan") and item.get("symbol"):
                 sec = item.get("sector") or "Nifty 50 (Benchmark)"
                 by_sector.setdefault(sec, []).append(item)
 

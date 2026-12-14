@@ -1541,12 +1541,23 @@ class SwingAuditService:
                                 audit.notes = f"Coupled Ratchet stop triggered on Day {day_num} ({candle_date}). Tranche 1 @ ₹{exit_price_val:.2f} (+{t1_gain:.1f}%), Tranche 2 @ ₹{t2_exit_p:.2f} ({t2_gain:+.1f}%). Net: ₹{combined_pnl_rs:+,.2f}."
                                 logger.info(f"[Audit Ratchet Exit] {audit.symbol} exited on Day {day_num} @ ₹{exit_price_val:.2f} (Status: {audit.status}, Net: {combined_gain_pct}%, ₹{combined_pnl_rs})")
                             else:
-                                # Normal initial stoploss breach before Target 1
-                                loss_pct = round(((exit_price_val - buy_val) / buy_val) * 100, 2) if buy_val > 0 else 0.0
-                                pnl_val = round((loss_pct / 100.0) * capital_val, 2)
+                                # Normal stoploss or T1-partial-booked trailing ratchet breach
+                                t1_was_crossed = bool(
+                                    has_t2
+                                    and t1_val > buy_val > 0
+                                    and ratchet_stage in ("BREAKEVEN_LOCKED", "T2_RATCHET_ACTIVE", "T3_RATCHET_ACTIVE")
+                                )
+                                if t1_was_crossed:
+                                    t1_part_gain = ((t1_val - buy_val) / buy_val) * 100.0
+                                    runner_gain = ((exit_price_val - buy_val) / buy_val) * 100.0
+                                    pnl_val = round(((t1_part_gain / 100.0) * (capital_val * 0.5)) + ((runner_gain / 100.0) * (capital_val * 0.5)), 2)
+                                    loss_pct = round((pnl_val / capital_val) * 100.0, 2) if capital_val > 0 else 0.0
+                                else:
+                                    loss_pct = round(((exit_price_val - buy_val) / buy_val) * 100, 2) if buy_val > 0 else 0.0
+                                    pnl_val = round((loss_pct / 100.0) * capital_val, 2)
 
-                                # INVARIANT: If exit price >= buy_val, it's NOT a stoploss hit!
-                                if exit_price_val >= buy_val:
+                                # INVARIANT: If exit price >= buy_val or T1 partial profit booked, it's NOT a stoploss hit!
+                                if exit_price_val >= buy_val or (t1_was_crossed and pnl_val >= 0):
                                     audit.status = "STOPPED_IN_PROFIT"
                                     audit.ratchet_stage = "STOPPED_IN_PROFIT"
                                     loss_pct = max(0.0, loss_pct)
@@ -1560,7 +1571,10 @@ class SwingAuditService:
                                 audit.exit_day_number = day_num
                                 audit.profit_loss_pct = Decimal(str(loss_pct))
                                 audit.realized_pnl_rupees = Decimal(str(pnl_val))
-                                audit.notes = f"Stop Loss breached on Day {day_num} ({candle_date}). Sold at ₹{exit_price_val:.2f}."
+                                if t1_was_crossed:
+                                    audit.notes = f"50% booked at T1 ₹{t1_val:.2f} (+{t1_part_gain:.1f}%) + 50% trailing runner exited on Day {day_num} ({candle_date}) @ ₹{exit_price_val:.2f}. Net: {loss_pct:+.2f}% (₹{pnl_val:+,.2f})."
+                                else:
+                                    audit.notes = f"Stop Loss breached on Day {day_num} ({candle_date}). Sold at ₹{exit_price_val:.2f}."
                                 logger.info(f"[Audit SL Executed] {audit.symbol} exited on Day {day_num} @ ₹{exit_price_val:.2f} ({loss_pct}%)")
                             break
 

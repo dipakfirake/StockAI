@@ -27,7 +27,7 @@ DEFAULT_QUEUE_B_PARAMS: Dict[str, Any] = {
     "sl_atr_mult": 1.5,
     "sl_atr_mult_largecap": 1.25,
     "t1_ratchet_fraction": 0.55,
-    "min_ev_pct_buy": 1.5,
+    "min_ev_pct_buy": 2.5,
     "min_calibrated_win_prob": 0.54,
     "round_trip_cost_pct": 0.20,
     "sector_multipliers": {},

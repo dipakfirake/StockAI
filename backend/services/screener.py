@@ -35,7 +35,12 @@ SECTOR_UNIVERSES: dict[str, list[str]] = {
         "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "HINDUNILVR.NS", "LT.NS",
         "AXISBANK.NS", "KOTAKBANK.NS", "MARUTI.NS", "SUNPHARMA.NS", "TITAN.NS",
         "ULTRACEMCO.NS", "ASIANPAINT.NS", "NTPC.NS", "TMPV.NS", "BAJFINANCE.NS",
-        "POWERGRID.NS", "M&M.NS", "ADANIENT.NS", "TATASTEEL.NS", "COALINDIA.NS"
+        "POWERGRID.NS", "M&M.NS", "ADANIENT.NS", "TATASTEEL.NS", "COALINDIA.NS",
+        "JSWSTEEL.NS", "HCLTECH.NS", "BAJAJFINSV.NS", "ONGC.NS", "GRASIM.NS",
+        "TECHM.NS", "NESTLEIND.NS", "HDFCLIFE.NS", "BRITANNIA.NS", "ADANIPORTS.NS",
+        "SBILIFE.NS", "DRREDDY.NS", "EICHERMOT.NS", "INDUSINDBK.NS", "WIPRO.NS",
+        "CIPLA.NS", "DIVISLAB.NS", "BPCL.NS", "TATACONSUM.NS", "APOLLOHOSP.NS",
+        "HEROMOTOCO.NS", "BAJAJ-AUTO.NS", "HINDALCO.NS", "LTM.NS", "BEL.NS",
     ],
     "BANKING": [
         "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "KOTAKBANK.NS", "AXISBANK.NS",
@@ -1014,6 +1019,10 @@ class ScreenerService:
                     tracker.zero_stock_reason = macro_info.get("zero_stock_reason")
                 else:
                     buy_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                    if not buy_stocks:
+                        tracker.zero_stock_reason = (
+                            "Zero BUY picks qualified strict Profit-First (Win Prob >= 54%, EV >= +2.5%, R:R >= 2.2, No-Chase) constraints today; capital preserved."
+                        )
                 tracker.record("strict_pretrigger_final", len(buy_stocks))
                 sell_stocks.sort(key=lambda x: x.get("total_score", 0))
                 hold_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
@@ -1595,7 +1604,7 @@ class ScreenerService:
                 market_defense_active = True
                 buy_threshold = 78.0
             else:
-                buy_threshold = 70.0
+                buy_threshold = 74.0
             if isinstance(regime_ctx, dict) and regime_ctx.get("min_buy_score"):
                 buy_threshold = max(buy_threshold, float(regime_ctx["min_buy_score"]))
 
@@ -2034,6 +2043,15 @@ class ScreenerService:
                 best_buy_reach_prob=float(committee["best_buy_reach_prob"]),
                 cost_pct=float(committee["cost_pct"]),
             )
+            min_ev_req = max(
+                float(committee.get("min_ev_pct_buy", 2.5)),
+                float((regime_ctx or {}).get("min_ev_floor") or 0.0),
+            )
+            min_win_req = float(committee.get("min_calibrated_win_prob", 0.54))
+            min_rr_req = max(2.2, float((regime_ctx or {}).get("min_rr_floor") or 0.0))
+
+            from backend.services.market_funnel import classify_best_buy_eligibility
+
             if action in ("BUY", "SELL") and not risk_final["physics_ok"]:
                 action = "HOLD"
                 entry_type = "WAIT_VETOED"
@@ -2042,13 +2060,29 @@ class ScreenerService:
                 trade_plan_payload["entry_type"] = entry_type
                 trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Support ₹{stop_loss:.2f})"
                 trade_plan_payload["entry_advice"] = entry_advice
-            elif action == "BUY" and risk_final["expected_value_pct"] < float(committee.get("min_ev_pct_buy", 1.5)):
+            elif action == "BUY" and float(committee["calibrated_win_prob"]) < min_win_req:
                 action = "HOLD"
                 entry_type = "WAIT_VETOED"
-                buy_veto_reason = f"Net Expected Value EV {risk_final['expected_value_pct']:+.2f}% < +{committee.get('min_ev_pct_buy', 1.5):.1f}% floor."
+                buy_veto_reason = f"Profit-Quality Gate -> HOLD: Win Prob {committee['calibrated_win_prob']*100:.0f}% < {min_win_req*100:.0f}% floor."
+                entry_advice = f"{buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                trade_plan_payload["entry_type"] = entry_type
+                trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Await Win Prob >= {min_win_req*100:.0f}%)"
+                trade_plan_payload["entry_advice"] = entry_advice
+            elif action == "BUY" and rr_val < min_rr_req:
+                action = "HOLD"
+                entry_type = "WAIT_VETOED"
+                buy_veto_reason = f"Risk-Reward Gate -> HOLD: R:R {rr_val:.2f}:1 < {min_rr_req:.1f}:1 minimum."
+                entry_advice = f"{buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                trade_plan_payload["entry_type"] = entry_type
+                trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Await R:R >= {min_rr_req:.1f}:1)"
+                trade_plan_payload["entry_advice"] = entry_advice
+            elif action == "BUY" and risk_final["expected_value_pct"] < min_ev_req:
+                action = "HOLD"
+                entry_type = "WAIT_VETOED"
+                buy_veto_reason = f"Net Expected Value EV {risk_final['expected_value_pct']:+.2f}% < +{min_ev_req:.1f}% floor."
                 entry_advice = f"Expectancy Gate -> HOLD: {buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
                 trade_plan_payload["entry_type"] = entry_type
-                trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Await EV >= +{committee.get('min_ev_pct_buy', 1.5):.1f}%)"
+                trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Await EV >= +{min_ev_req:.1f}%)"
                 trade_plan_payload["entry_advice"] = entry_advice
 
             trade_plan_payload["expected_value_pct"] = risk_final["expected_value_pct"]
@@ -2057,7 +2091,6 @@ class ScreenerService:
             trade_plan_payload["best_buy_reach_prob"] = risk_final["best_buy_reach_prob"]
             trade_plan_payload["t2_hit_prob_at_best_buy"] = committee["t2_hit_prob_at_best_buy"]
 
-            from backend.services.market_funnel import classify_best_buy_eligibility
             if action == "BUY":
                 bb_eval = classify_best_buy_eligibility(
                     current_price=current_price,
@@ -2066,10 +2099,21 @@ class ScreenerService:
                     stop_loss=stop_loss,
                     entry_type=entry_type,
                     expected_value_pct=float(risk_final["expected_value_pct"]),
+                    min_breakout_upside_pct=7.5 if cap_segment == "LARGE_CAP" else 9.0,
+                    min_discount_upside_pct=5.5 if cap_segment == "LARGE_CAP" else 7.5,
+                    strict_no_chase=True,
                 )
                 trade_plan_payload["best_buy_eligibility_mode"] = bb_eval.mode
                 trade_plan_payload["best_buy_eligible"] = bb_eval.eligible
                 trade_plan_payload["best_buy_eligibility_reason"] = bb_eval.reason
+                if not bb_eval.eligible:
+                    action = "HOLD"
+                    entry_type = "WAIT_VETOED"
+                    buy_veto_reason = f"No-Chase / Payoff Gate -> HOLD ({bb_eval.reason})"
+                    entry_advice = f"{buy_veto_reason} Support ₹{stop_loss:.2f}, Target ₹{target:.2f}."
+                    trade_plan_payload["entry_type"] = entry_type
+                    trade_plan_payload["entry_zone"] = f"Setup Vetoed -> HOLD (Best Buy ₹{optimal_entry_price:.2f})"
+                    trade_plan_payload["entry_advice"] = entry_advice
             else:
                 trade_plan_payload["best_buy_eligibility_mode"] = "WAIT_HOLD" if action == "HOLD" else "SELL_SETUP"
                 trade_plan_payload["best_buy_eligible"] = False
