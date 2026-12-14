@@ -6919,3 +6919,12 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend (`ChartPage.tsx`, `DrawingEngine.ts`): `tsc --noEmit`, `eslint` (`--max-warnings 50`), `vitest run` (`8 files, 43 passed`), `vite build` (`2005` modules in `11.56s`) exited `0`.
 - **Next Safe Step:**
   - User executes the provided local PowerShell `git commit`/`git push` commands and Oracle Cloud VM `git pull`/Docker rebuild/cache-clear/eval verification commands.
+
+
+### Session Entry 156
+- **Timestamp:** 2026-12-15 00:58 IST
+- **User Prompt Summary:** Requested adding a permanent project rule requiring a zero-lookahead 11-trading-day real-price walk-forward replay (verifying technicals, fundamentals, news/event sentiment, and macro/inflation/VIX conditions) whenever any prediction model or profit-quality update is developed (`/goal`).
+- **Work Executed:**
+  - Added the **Mandatory 11-Trading-Day Zero-Lookahead Walk-Forward Validation** rule to [AGENTS.md](file:///d:/Stock%20Prediction%20System/AGENTS.md), [GEMINI.md](file:///d:/Stock%20Prediction%20System/GEMINI.md), and [.agents/rules/universal-agent-rules.md](file:///d:/Stock%20Prediction%20System/.agents/rules/universal-agent-rules.md).
+- **Next Safe Step:**
+  - User executes the updated local PowerShell `git commit`/`git push` commands (which now include the 3 rule files) and Oracle Cloud VM deployment commands.

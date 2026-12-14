@@ -27,7 +27,8 @@ For every task that uses tools or changes code:
    - frontend type check and production build;
    - API smoke tests against the running stack;
    - browser/manual UI verification for user-facing changes;
-   - performance timing when a data, search, chart, or dashboard path changes.
+   - performance timing when a data, search, chart, or dashboard path changes;
+   - **Mandatory 11-Trading-Day Zero-Lookahead Walk-Forward Validation:** Whenever any prediction model, screener gate, chartist rule, F&O strategy, or profit-quality logic is added or updated, you MUST run a zero-lookahead 11-trading-day walk-forward replay on real historical market prices (taking only data available up to each historical decision day `T` and comparing against realized `T+1..T+11` prices) to prove real-world profit/win-rate behavior and prevent fake or overfitted predictions. This validation MUST explicitly verify multi-factor alignment across **technicals/chart structure, fundamentals, news/corporate-event sentiment (good or bad), and macro/inflation/VIX regime conditions**.
 6. Report failures honestly. Do not claim a system is running, live, accurate, or tested without evidence.
 
 For prose-only requests, do not run unrelated destructive or expensive checks. Still read the handoff when the answer depends on project state.
