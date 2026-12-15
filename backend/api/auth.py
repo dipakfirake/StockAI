@@ -49,6 +49,7 @@ class RegisterRequest(BaseModel):
     email: str
     password: str
     name: str
+    date_of_birth: Optional[str] = None
 
 
 class RegisterResponse(BaseModel):
@@ -62,6 +63,27 @@ class SendOtpRequest(BaseModel):
     email: str
     password: str
     name: str
+    date_of_birth: Optional[str] = None
+
+
+def _validate_minimum_age(date_of_birth: Optional[str]) -> None:
+    """Enforce Indian 18+ minimum age requirement whenever date_of_birth is supplied."""
+    if not date_of_birth:
+        return
+    from datetime import datetime, timezone
+    try:
+        dob = datetime.strptime(date_of_birth.strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Please enter a valid Date of Birth (YYYY-MM-DD).")
+    today = datetime.now(timezone.utc).date()
+    if dob > today:
+        raise HTTPException(status_code=400, detail="Date of Birth cannot be in the future.")
+    age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+    if age < 18:
+        raise HTTPException(
+            status_code=400,
+            detail="Minimum age of 18 years is required to register as per Indian regulations.",
+        )
 
 
 class VerifyOtpRequest(BaseModel):
@@ -182,7 +204,7 @@ async def send_registration_otp(request: SendOtpRequest, req: Request, db: Async
     a 6-digit cryptographic verification OTP to the user's email.
     """
     client_ip = _get_client_ip(req)
-    
+    _validate_minimum_age(request.date_of_birth)
     # 1. Enforce display name sanitization
     try:
         sanitized_name = sanitize_display_name(request.name)
@@ -413,7 +435,9 @@ async def google_auth(request: GoogleAuthRequest, req: Request, response: Respon
 async def register(request: RegisterRequest, req: Request, response: Response, db: AsyncSession = Depends(get_db)):
     """Register a new user with password strength validation and Anti-Temp-Mail defense."""
     client_ip = _get_client_ip(req)
+    _validate_minimum_age(request.date_of_birth)
 
+    # 1. Enforce display name sanitization
     # 1. Enforce display name sanitization
     try:
         sanitized_name = sanitize_display_name(request.name)

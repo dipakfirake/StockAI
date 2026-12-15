@@ -426,9 +426,9 @@ export const authApi = {
     api.post('/auth/login', new URLSearchParams({ username: email, password }), {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     }),
-  register: (email: string, password: string, name: string) =>
-    api.post('/auth/register', { email, password, name }),
-  sendRegistrationOtp: (data: { email: string; password: string; name: string }) =>
+  register: (email: string, password: string, name: string, date_of_birth?: string) =>
+    api.post('/auth/register', { email, password, name, ...(date_of_birth ? { date_of_birth } : {}) }),
+  sendRegistrationOtp: (data: { email: string; password: string; name: string; date_of_birth?: string }) =>
     api.post('/auth/send-registration-otp', data),
   verifyRegistrationOtp: (data: { email: string; otp: string }) =>
     api.post('/auth/verify-registration-otp', data),

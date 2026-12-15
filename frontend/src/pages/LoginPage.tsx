@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 import { authApi } from '../services/api'
 import { sanitizeBrowserUrl } from '../utils/urlSecurity'
-import { Mail, ShieldCheck, ArrowLeft, RefreshCw, Clock, CheckCircle2, Circle } from 'lucide-react'
+import { Mail, ArrowLeft, RefreshCw, Clock, CheckCircle2, Circle } from 'lucide-react'
 import {
   validateEmail,
   evaluatePasswordStrength,
@@ -37,6 +37,7 @@ export default function LoginPage() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [name, setName] = useState('')
+  const [dateOfBirth, setDateOfBirth] = useState('')
   const [otp, setOtp] = useState('')
   const [error, setError] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
@@ -166,6 +167,19 @@ export default function LoginPage() {
   const emailVal = validateEmail(email)
   const nameVal = sanitizeDisplayName(name)
   const pwdCriteria = evaluatePasswordStrength(password)
+  const todayIso = new Date().toISOString().split('T')[0]
+  const computedAge = (() => {
+    if (!dateOfBirth) return null
+    const parts = dateOfBirth.split('-').map(Number)
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null
+    const [y, m, d] = parts
+    const now = new Date()
+    let age = now.getFullYear() - y
+    const monthDiff = now.getMonth() + 1 - m
+    if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < d)) age -= 1
+    return age
+  })()
+  const isAdult = computedAge !== null && computedAge >= 18
 
   // Form Submit handler
   const handleSubmit = async (e: React.FormEvent) => {
@@ -174,6 +188,10 @@ export default function LoginPage() {
     setSuccessMsg('')
 
     if (!isLogin) {
+      if (!isAdult) {
+        setError('Minimum age of 18 years is required to register as per Indian regulations.')
+        return
+      }
       if (!nameVal.isValid) {
         setError(nameVal.error || 'Please enter a valid full name.')
         return
@@ -210,7 +228,8 @@ export default function LoginPage() {
         const res = await authApi.sendRegistrationOtp({
           email: email.trim(),
           name: nameVal.sanitized,
-          password
+          password,
+          date_of_birth: dateOfBirth,
         })
         setRegStep('OTP')
         setOtpCountdown(res.data?.cooldown_seconds || 60)
@@ -265,7 +284,8 @@ export default function LoginPage() {
       const res = await authApi.sendRegistrationOtp({
         email: email.trim(),
         name: nameVal.sanitized,
-        password
+        password,
+        date_of_birth: dateOfBirth,
       })
       setOtpCountdown(res.data?.cooldown_seconds || 60)
       setOtpExpiresIn(res.data?.expires_in || 300)
@@ -450,49 +470,77 @@ export default function LoginPage() {
              STANDARD LOGIN / REGISTRATION FORM
              ========================================================================= */
           <>
-            {/* Google OAuth Button */}
-            <div className="auth-google-wrapper">
-              <div ref={googleBtnRef} id="google-btn-container" style={{ minHeight: 40 }} />
-              
-              {!googleClientId && (
-                <button
-                  type="button"
-                  className="auth-google-custom-btn"
-                  onClick={() => setError('Google Sign-In ready: configure GOOGLE_CLIENT_ID in your environment or settings to activate.')}
-                >
-                  <svg width="18" height="18" viewBox="0 0 24 24">
-                    <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                    <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                    <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
-                    <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
-                  </svg>
-                  {isLogin ? 'Sign in with Google' : 'Sign up with Google'}
-                </button>
-              )}
-            </div>
+            {/* Google OAuth Button (shown on Login, or on Sign Up only after 18+ age verification) */}
+            {(isLogin || isAdult) && (
+              <>
+                <div className="auth-google-wrapper">
+                  <div ref={googleBtnRef} id="google-btn-container" style={{ minHeight: 40 }} />
+                  
+                  {!googleClientId && (
+                    <button
+                      type="button"
+                      className="auth-google-custom-btn"
+                      onClick={() => setError('Google Sign-In ready: configure GOOGLE_CLIENT_ID in your environment or settings to activate.')}
+                    >
+                      <svg width="18" height="18" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                        <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                        <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                      </svg>
+                      {isLogin ? 'Sign in with Google' : 'Sign up with Google'}
+                    </button>
+                  )}
+                </div>
 
-            <div className="auth-divider">
-              <span>or with email</span>
-            </div>
+                <div className="auth-divider">
+                  <span>or with email</span>
+                </div>
+              </>
+            )}
 
             <form onSubmit={handleSubmit} className="auth-form">
               {!isLogin && (
-                <div className="form-group">
-                  <label htmlFor="auth-name-input">Full Name</label>
-                  <input
-                    id="auth-name-input"
-                    name="name"
-                    type="text"
-                    autoComplete="name"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="Enter your name"
-                    required
-                  />
-                  {name.length > 0 && !nameVal.isValid && (
-                    <div className="field-hint-error">{nameVal.error}</div>
-                  )}
-                </div>
+                <>
+                  <div className="form-group">
+                    <label htmlFor="auth-name-input">Full Name</label>
+                    <input
+                      id="auth-name-input"
+                      name="name"
+                      type="text"
+                      autoComplete="name"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Enter your name"
+                      required
+                    />
+                    {name.length > 0 && !nameVal.isValid && (
+                      <div className="field-hint-error">{nameVal.error}</div>
+                    )}
+                  </div>
+
+                  <div className="form-group">
+                    <label htmlFor="auth-dob-input">Date of Birth (18+ Required)</label>
+                    <input
+                      id="auth-dob-input"
+                      name="date_of_birth"
+                      type="date"
+                      max={todayIso}
+                      value={dateOfBirth}
+                      onChange={(e) => setDateOfBirth(e.target.value)}
+                      required
+                    />
+                    {computedAge !== null && computedAge < 18 ? (
+                      <div className="field-hint-error">
+                        Registration is restricted to users aged 18 years or older as per Indian regulations (Indian Contract Act, 1872).
+                      </div>
+                    ) : (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: 4 }}>
+                        Minimum age 18 years required under Indian regulations to create an account.
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
 
               <div className="form-group">
@@ -542,17 +590,19 @@ export default function LoginPage() {
                 )}
               </div>
 
-              <button
-                type="submit"
-                disabled={loading || (!isLogin && (!nameVal.isValid || !emailVal.isValid || !pwdCriteria.isStrong))}
-                className="auth-button"
-              >
-                {loading
-                  ? 'Processing...'
-                  : isLogin
-                  ? 'Sign In'
-                  : 'Send Verification Code'}
-              </button>
+              {(isLogin || isAdult) && (
+                <button
+                  type="submit"
+                  disabled={loading || (!isLogin && (!isAdult || !nameVal.isValid || !emailVal.isValid || !pwdCriteria.isStrong))}
+                  className="auth-button"
+                >
+                  {loading
+                    ? 'Processing...'
+                    : isLogin
+                    ? 'Sign In'
+                    : 'Send Verification Code'}
+                </button>
+              )}
             </form>
           </>
         )}
@@ -576,12 +626,8 @@ export default function LoginPage() {
           </span>
         </p>
 
-        {/* Trust badge & Legal */}
+        {/* Legal */}
         <div style={{ marginTop: '1.2rem', textAlign: 'center', fontSize: '0.75rem', color: 'var(--color-text-muted)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
-            <ShieldCheck size={14} color="#10b981" />
-            <span>Real-time Anti-Bot &amp; Email Authenticity Protected</span>
-          </div>
           <div style={{ display: 'flex', gap: 12 }}>
             <a href="/privacy" style={{ color: 'var(--color-text-secondary)', textDecoration: 'underline' }}>Privacy Policy</a>
             <a href="/terms" style={{ color: 'var(--color-text-secondary)', textDecoration: 'underline' }}>Terms of Use</a>

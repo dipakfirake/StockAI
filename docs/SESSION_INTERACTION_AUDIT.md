@@ -6954,3 +6954,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
 - **Verification (Post-Final-Edit):** `py_compile` + `pytest backend/tests/test_paper_trading_charges_and_alerts.py backend/tests/test_phase2_evals.py backend/tests/test_phase4_evals.py -q` -> **`10 passed, 8 warnings in 104.92s` (`66 / 66` evals passed)**.
 - **Next Safe Step:**
   - User runs local `git push` and Oracle Cloud VM `git pull` + Docker rebuild + cache clear commands.
+
+
+### Session Entry 159
+- **Timestamp:** 2026-12-15 22:26 IST
+- **User Prompt Summary:** Requested removing `"Real-time Anti-Bot & Email Authenticity Protected"` from the Login/Signup UI and adding an Indian 18+ minimum age gate on Sign Up (hiding the Sign Up button until age >= 18) (`/goal`).
+- **Work Executed:**
+  1. Removed `"Real-time Anti-Bot & Email Authenticity Protected"` from [LoginPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/LoginPage.tsx).
+  2. Added `date_of_birth` input and `age >= 18` gate hiding Sign Up submit & Google Sign-Up until verified in [LoginPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/LoginPage.tsx) and [api.ts](file:///d:/Stock%20Prediction%20System/frontend/src/services/api.ts).
+  3. Enforced `_validate_minimum_age()` on `/api/auth/send-registration-otp` and `/api/auth/register` in [auth.py](file:///d:/Stock%20Prediction%20System/backend/api/auth.py) with unit tests in [test_auth_age_gate.py](file:///d:/Stock%20Prediction%20System/backend/tests/test_auth_age_gate.py).
+- **Verification (Post-Final-Edit):**
+  - Backend: `py_compile` + `pytest backend/tests/test_auth_age_gate.py -q` -> **`2 passed in 6.60s`**.
+  - Frontend: `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), `vite build` (`2005` modules in `14.46s`) exited `0`.
+- **Next Safe Step:**
+  - User executes local `git commit`/`git push` commands and Oracle Cloud VM `git pull` + Docker rebuild (`backend` and `frontend`).

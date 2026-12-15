@@ -14,6 +14,11 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13 / 2026-12-14 / 2026-12-15)
 
+- **SIGNUP 18+ INDIAN REGULATORY AGE GATE & LOGIN UI CLEANUP (COMPLETE & VERIFIED LOCALLY - 2026-12-15):**
+  - **Removed Anti-Bot Banner (`LoginPage.tsx`):** Removed `"Real-time Anti-Bot & Email Authenticity Protected"` text from the Login & Registration footer while preserving Privacy Policy & Terms links.
+  - **18+ Minimum Age Gate (`LoginPage.tsx`, `api.ts`, `backend/api/auth.py`):** Added a Date of Birth (`date_of_birth`) field on Sign Up with Indian Contract Act (1872) / securities age notice. Sign Up submit (`Send Verification Code`) and `Sign up with Google` remain hidden until `age >= 18`; backend `_validate_minimum_age()` enforces `age >= 18` on `/api/auth/send-registration-otp` and `/api/auth/register`.
+  - **Verification (`py_compile` + `pytest` + Frontend):** `test_auth_age_gate.py` (`2 passed in 6.60s`), `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), and `vite build` (`2005` modules in `14.46s`) all exited `0`.
+
 - **PAPER TRADING CHARGES, TRAILING PROFIT LOCK BREATHING ROOM, AUTO-TRADER MIN-NOTIONAL & ALERT DEDUP (COMPLETE & VERIFIED LOCALLY - 2026-12-15):**
   - **Proportional Equity Brokerage (`paper_trading.py`):** Replaced flat `₹20.00` per-order equity commission on micro orders with notional-scaled brokerage (`min(DEFAULT_COMMISSION, max(0.05, notional * 0.0005))` for `DELIVERY`, `min(DEFAULT_COMMISSION, max(0.10, notional * 0.001))` for `INTRADAY`), eliminating `-150%` net losses on 1-share penny trades like `PCJEWELLER.NS`.
   - **Auto-Trader Min-Notional & Spread Guard (`auto_trader.py`):** Replaced `if quantity <= 0: quantity = 1` fallback with a strict `notional >= ₹2,500` and `T1 spread >= 0.75%` gate.
