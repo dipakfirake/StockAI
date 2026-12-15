@@ -152,7 +152,7 @@ docker compose run --rm certbot certonly --webroot --webroot-path=/var/www/certb
 If you don't own a domain, you can get a completely free domain:
 1. Visit [duckdns.org](https://www.duckdns.org) and sign in (GitHub / Google).
 2. Create a free subdomain: e.g., `stockai-trade.duckdns.org`.
-3. Set the IP to your public server IP (e.g., `92.4.71.210`).
+3. Set the IP to your public server IP (e.g., `<YOUR_SERVER_IP>`).
 4. Follow **Option 1 (Cloudflare)** or **Option 2 (Let's Encrypt)** using `stockai-trade.duckdns.org`!
 
 ---

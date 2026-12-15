@@ -751,8 +751,8 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
   `"there are many bugs i found while it gets live that : 1)the prices are not updating as i uploaded . env files of latest token of fyers updated and in live website it is not changing but it changes in local host docker 2) the pro mode if a normal user clicks on buy pro mode the it gets automatically updated his profile to pro without any permission and payment and like all or without admin permission . it want to be like that it want to have 2 ways that first pay and get subscription and another way is admin can approve his pro membership like that both want to have in our system. 3) most critical bug that the UI is not as per mobile device half website gets cut in the UI i checked i want interactive and any device friendly UI. and also you have to make one another system to keep an eye on this system that can automaticallyt finds newly bugs and make a list of bugs and tell me the system want to check every corner every single second 24/7 to keep eye on systems bugs or any failure or any threats and like that. /plan /goal"`
 **Agent Technical Actions**:
 1. **Live Price Updates Root Cause Resolution**:
-   - Diagnosed root cause: `.env` is gitignored and confidential. Updating `.env` on local Windows machine updates local Docker containers, but does NOT copy to remote Oracle VM (`92.4.71.210:/home/opc/StockAI/.env`).
-   - Root commit updating `vercel.json` and `frontend/vercel.json` destination to `http://92.4.71.210:8000` was 3 commits ahead of `origin/main` (unpushed).
+   - Diagnosed root cause: `.env` is gitignored and confidential. Updating `.env` on local Windows machine updates local Docker containers, but does NOT copy to remote Oracle VM (`<YOUR_SERVER_IP>:/home/opc/StockAI/.env`).
+   - Root commit updating `vercel.json` and `frontend/vercel.json` destination to `http://<YOUR_SERVER_IP>:8000` was 3 commits ahead of `origin/main` (unpushed).
    - Delivered single-command PowerShell SCP sync instructions and enabled dynamic token update via `/api/settings` without requiring SSH.
 2. **Pro Mode Dual-Pathway Access Control**:
    - Hardened `backend/api/auth.py`: Direct `/api/auth/upgrade` endpoint permanently blocked with `HTTP 402 Payment Required`.
@@ -787,7 +787,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
   `"index-BcDj5mMd.js:375 WebSocket connection to 'wss://stock-ai-iota-seven.vercel.app/ws?token=...' failed: Error during WebSocket handshake: Unexpected response code: 200"`
 **Agent Technical Actions**:
 1. **Root Cause Analysis**:
-   - Vercel Serverless Edge rewrites (`destination: http://92.4.71.210:8000/...`) do NOT support persistent WebSocket connections (`ws://` / `wss://`).
+   - Vercel Serverless Edge rewrites (`destination: http://<YOUR_SERVER_IP>:8000/...`) do NOT support persistent WebSocket connections (`ws://` / `wss://`).
    - When the frontend client attempted `wss://stock-ai-iota-seven.vercel.app/ws?token=...`, Vercel routed the non-API request to `index.html` and returned `HTTP 200 OK` instead of `HTTP 101 Switching Protocols`.
    - The browser's native WebSocket engine raised `Unexpected response code: 200` and retried every few seconds, generating console error spam.
    - Crucially, components (`LiveTicker`, `Dashboard`, `ChartPage`) previously relied on WebSockets for live price updates after initial mount. When WebSockets failed on Vercel, prices stayed static.
@@ -884,7 +884,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
    - Root cause: The backend `SentinelService` emitted `last_check: <ISO_TIMESTAMP>` instead of `checked_at`. Because `sub.checked_at` was `undefined`, JavaScript evaluated `new Date(undefined).toLocaleTimeString()`, which strictly produces `"Invalid Date"`.
    - Additionally discovered that `POST /api/sentinel/audit-now` returned `{ message, result }`, which conflicted with `SentinelMonitorPage.tsx` expecting `HealthSummary` directly upon clicking `⚡ Audit Now`.
 2. **Empirical Verification of Real-Time Sentinel Operation**:
-   - Queried live Oracle VM API endpoint `GET http://92.4.71.210:8000/api/sentinel/status`.
+   - Queried live Oracle VM API endpoint `GET http://<YOUR_SERVER_IP>:8000/api/sentinel/status`.
    - Confirmed live background watchdog execution:
      - `audit_runs`: Increased autonomously from 45 to 178 cycles.
      - `database`: PostgreSQL round-trip query (`SELECT 1`) actively probed at 1.44ms latency.
@@ -997,7 +997,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
      - Gamma Identity: $\Gamma_{\text{Call}} = \Gamma_{\text{Put}}$ (Verified exact).
      - Vega Identity: $\nu_{\text{Call}} = \nu_{\text{Put}}$ (Verified exact).
      - Options Strategy Recommender: Successfully generated dynamic multi-leg strategies (e.g. Iron Condor) based on spot price, VIX, and ML direction.
-4. **Live Oracle VM Probe Execution (`http://92.4.71.210:8000`)**:
+4. **Live Oracle VM Probe Execution (`http://<YOUR_SERVER_IP>:8000`)**:
    - `GET /api/market/options/NIFTY`: Returned Spot `22721.95`, ATM Strike `22700`, PCR `1.47`, Max Pain `22700`, 31 strikes, Iron Condor strategy.
    - `GET /api/market/screener?sector=NIFTY_50`: Scanned 25 stocks, 24 valid results, Top BUY pick `KOTAKBANK.NS` (Score `66.0`, Entry `₹439.0`, SL `₹429.08`, T2 `₹460.22`, R:R `2.14:1`).
    - `GET /api/ai/score/RELIANCE.NS`: Real-time ensemble scoring in sub-100ms.
@@ -1220,7 +1220,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
 ### Session Entry 45: Zero-Touch Mobile Fyers Token Activation & Hot-Reload Engine
 **Timestamp**: 2026-10-20 14:25:00 IST (08:55:00 UTC)
 **User Prompt**:
-  `"can you help me that can we add fyers token from mobile device instead of running that .bat file and also to copy toke from that website and pasted in that bat file and also all process happening and upload that .env file from mobile device only like we doing on laptop by (scp -i "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" "D:\Stock Prediction System\.env" opc@92.4.71.210:/home/opc/StockAI/.env; ssh -i "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" opc@92.4.71.210 "cd /home/opc/StockAI && sudo docker compose restart backend celery_worker") /goal /plan"`
+  `"can you help me that can we add fyers token from mobile device instead of running that .bat file and also to copy toke from that website and pasted in that bat file and also all process happening and upload that .env file from mobile device only like we doing on laptop by (scp -i "<PATH_TO_YOUR_SSH_KEY>.key" "D:\Stock Prediction System\.env" opc@<YOUR_SERVER_IP>:/home/opc/StockAI/.env; ssh -i "<PATH_TO_YOUR_SSH_KEY>.key" opc@<YOUR_SERVER_IP> "cd /home/opc/StockAI && sudo docker compose restart backend celery_worker") /goal /plan"`
 **Agent Technical Actions**:
 1. **Architectural Analysis & Design**:
    - Analyzed the previous manual workflow: (1) Run Windows `.bat` script, (2) copy-paste URL into cmd.exe to generate access token, (3) write token into local `.env`, (4) run `scp` command to transfer `.env` to Oracle Cloud VM, (5) run `ssh` command to restart `backend` and `celery_worker` containers.
@@ -1384,7 +1384,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
    - Executed `git push origin main`.
    - Successfully pushed commit `def1fe8..9bddb57` to `https://github.com/dipakfirake/StockAI.git`.
 3. **Deployment Workflow Provided**:
-   - Documented exact commands to SSH into Oracle Cloud VM (`92.4.71.210`), run `git pull origin main`, and rebuild/restart the production stack with `sudo docker compose up --build -d`.
+   - Documented exact commands to SSH into Oracle Cloud VM (`<YOUR_SERVER_IP>`), run `git pull origin main`, and rebuild/restart the production stack with `sudo docker compose up --build -d`.
 **System Response**: Confirmed successful push to GitHub (`origin/main`) and provided clear, step-by-step instructions for pulling and updating the Oracle Cloud server.
 
 ---
@@ -1500,9 +1500,9 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
 ### Session Entry 55: Mobile Fyers Renewal, Rate Limit Defense & Admin Session Resilience
 **Timestamp**: 2026-10-22 14:55:00 IST (09:25:00 UTC)
 **User Prompt**:
-  `"today i got same issue that from mobile i clicked on open fyers login from mobile device browser and logged in on fyers account and got 1 token then pasted it then it shows token failed and then the logout option of the admin get vanished from nav bar and also like this happens so i started laptop and first restarted backend because backend is not working i think only frontend is working after this and then i again generated fyers token by using that .bat file from my folder and uploaded it .env file by : scp -i ... .env opc@92.4.71.210:/home/opc/StockAI/.env ... and checked fyers trigger that is it active or not and at that time it shows active bnut now again it shows like folllowing ... ⚠️ Live Check Notice: Fyers token is expired (Bad request) ... encounter these types of issues coming i want to handle these every day find one best solution for this and handle these types of issues. /goal /dart-add-unit-test /dart-fix-runtime-errors"`
+  `"today i got same issue that from mobile i clicked on open fyers login from mobile device browser and logged in on fyers account and got 1 token then pasted it then it shows token failed and then the logout option of the admin get vanished from nav bar and also like this happens so i started laptop and first restarted backend because backend is not working i think only frontend is working after this and then i again generated fyers token by using that .bat file from my folder and uploaded it .env file by : scp -i ... .env opc@<YOUR_SERVER_IP>:/home/opc/StockAI/.env ... and checked fyers trigger that is it active or not and at that time it shows active bnut now again it shows like folllowing ... ⚠️ Live Check Notice: Fyers token is expired (Bad request) ... encounter these types of issues coming i want to handle these every day find one best solution for this and handle these types of issues. /goal /dart-add-unit-test /dart-fix-runtime-errors"`
 **Agent Technical Actions**:
-1. **Empirical Diagnostics on Oracle Cloud VM (`92.4.71.210`)**:
+1. **Empirical Diagnostics on Oracle Cloud VM (`<YOUR_SERVER_IP>`)**:
    - Inspected live production container on Oracle VM: Fyers token was verified **ACTIVE & OPERATIONAL** (Trader: `DIPAK CHANDRAKANT FIRAKE`, ID: `FAK53751`, Ping: 47.2ms). The token was NOT actually expired!
    - Inspected container logs:
      - Found recurring Fyers Standard plan rate limit errors: `Fyers quote returned non-ok for NSE:LTIM-EQ: {'code': -360, 'message': "You've reached the Standard plan limit of 50 requests/minute. Upgrade to Prime for higher API limits."}`
@@ -1541,7 +1541,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
 **User Prompt**:
   `"why are values not ticking at every change when fyers api is also connected . i analyzed pc jewellers manually it changing values but in out system not changing why? find a solution for this /goal"`
 **Agent Technical Actions**:
-1. **Empirical Diagnostics on Oracle Cloud VM (`92.4.71.210`)**:
+1. **Empirical Diagnostics on Oracle Cloud VM (`<YOUR_SERVER_IP>`)**:
    - Tested live container quote fetch: `MarketDataService.fetch_quote('PCJEWELLER.NS')` returned `source: 'Backup (Yahoo Chart API)'` and `data_status: 'delayed'`, NOT Fyers API.
    - Tested direct Fyers quote API: Returned `{'code': -360, 'message': "You've reached the Standard plan limit of 50 requests/minute..."}` due to background historical candle polling consuming REST quota.
    - Tested Fyers Data Socket raw connection in isolation: Confirmed Fyers WebSocket V3 connects cleanly and streams live ticks for `NSE:PCJEWELLER-EQ` (`ltp: 18.07`, `vol_traded_today: 1949334835`, `ch: -0.44`, `chp: -2.3771`, `open_price: 19.99`, `high_price: 20.1`, `low_price: 17.7`, `prev_close_price: 18.51`).
@@ -1583,7 +1583,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
 - **User Prompt:**
   `"Fundamental Analysis (Balance Sheet & Valuations) why this is blank in every stock viewed."`
 - **Agent Technical Actions:**
-  1. **Empirical Diagnostics on Oracle Cloud VM (`92.4.71.210`)**:
+  1. **Empirical Diagnostics on Oracle Cloud VM (`<YOUR_SERVER_IP>`)**:
      - Tested `MarketDataService.get_stock_info('PCJEWELLER.NS')` in production container: Returned a dictionary where all 12 key financial ratios (`pe_ratio`, `forward_pe`, `roe`, `roa`, `debt_to_equity`, `book_value`, `price_to_book`, `total_revenue`, `revenue_growth`, `current_ratio`, `ebitda`) were `None`.
      - Inspected `frontend/src/pages/ChartPage.tsx`: Line 1745 filtered items on `i.value !== null && i.value !== undefined`. Because every single ratio was `None`, the array filtered down to `[]`, leaving the card completely blank with an empty grid.
      - Diagnosed Root Cause:
@@ -1650,7 +1650,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
      - Automated Tests: Created `backend/tests/test_presence.py` (4/4 tests passed).
      - Full Backend Pytest Suite: **134/134 PASSED (100% green)** in 128.98s.
      - Frontend Production Build: `tsc && vite build` passed (1,985 modules transformed, 0 errors, built in 35.13s).
-     - Remote Cloud Production Verification: Deployed to Oracle Cloud VM (`92.4.71.210`), restarted backend container, and verified live HTTP endpoints:
+     - Remote Cloud Production Verification: Deployed to Oracle Cloud VM (`<YOUR_SERVER_IP>`), restarted backend container, and verified live HTTP endpoints:
        - Initial `/count` -> 0
        - Heartbeat Session Alpha -> 1 (incremented)
        - Heartbeat Session Beta -> 2 (incremented)
@@ -1660,7 +1660,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
   - `backend/tests/test_presence.py`: 4/4 passing.
   - Full backend pytest suite: 134/134 passing.
   - Frontend production build: 0 errors.
-  - Production container API probe: Verified on `92.4.71.210:8000`.
+  - Production container API probe: Verified on `<YOUR_SERVER_IP>:8000`.
 - **System Response:** Completed end-to-end implementation and production deployment of the real-time live presence counter system, complete with walkthrough artifact and verified test evidence.
 
 ---
@@ -1714,7 +1714,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
      - Automated Tests: `backend/tests/test_presence.py` expanded and verified (**5/5 PASSED**).
      - Full Backend Suite: **134/134 PASSED (100% green)**.
      - Frontend Production Build: `tsc && vite build` passed (**1,987 modules transformed, 0 errors, built in 35.47s**).
-     - Deployed to Oracle Cloud VM (`92.4.71.210`), restarted backend container, and verified remote HTTP endpoints:
+     - Deployed to Oracle Cloud VM (`<YOUR_SERVER_IP>`), restarted backend container, and verified remote HTTP endpoints:
        - `POST /api/presence/heartbeat` with metadata -> 200 OK
        - `GET /api/presence/count` -> 200 OK
        - `POST /api/presence/leave` -> 200 OK (immediate decrement)
@@ -1836,11 +1836,11 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
   6. **Automated Testing & Production Deployment**:
      - Updated `backend/tests/test_portfolio_holdings_analytics.py`: Verified both previously held stocks (prev_close baseline) and stocks bought today (buy price baseline). 2/2 tests PASSED locally in 14.24s and on the Oracle VM container in 1.82s.
      - Frontend production build (`tsc && vite build`): 1,986 modules transformed, 0 errors, built in 38.77s.
-     - Pushed to `origin main` (commit `57d3ef2`), pulled on Oracle VM `92.4.71.210`, restarted `stockbackend` container, verified healthy live execution and Vite HMR update.
+     - Pushed to `origin main` (commit `57d3ef2`), pulled on Oracle VM `<YOUR_SERVER_IP>`, restarted `stockbackend` container, verified healthy live execution and Vite HMR update.
 - **Verification Evidence:**
   - Automated tests: `backend/tests/test_portfolio_holdings_analytics.py` (2/2 passed).
   - Frontend production build: `npm --prefix frontend run build` (0 errors, 38.77s).
-  - Remote production probe: `http://92.4.71.210:8000/health` (200 OK) and docker pytest execution (2/2 passed in 1.82s).
+  - Remote production probe: `http://<YOUR_SERVER_IP>:8000/health` (200 OK) and docker pytest execution (2/2 passed in 1.82s).
 - **System Response:** Comprehensive completion report covering all mathematical formulas, UI enhancements, holding inspection modal details, and verified test results. Concluded with `<!-- GOAL_COMPLETE -->`.
 
 ---
@@ -1877,7 +1877,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
 ### Session Entry 47: Celery Flower Offline Worker Diagnostics & Deterministic Hostname Fix
 - **Timestamp:** 2026-10-22 22:10:00 IST (16:40:00 UTC)
 - **User Prompt:**  
-  `"[Flower](http://92.4.71.210:5555/)[Workers]... celery@37c3b9c0774f Online 0 1637 0 1640 0 ... celery@54638d580e24 Offline 2 6444 0 6440 0 ... Total 2 8081 0 8080 0"`
+  `"[Flower](http://<YOUR_SERVER_IP>:5555/)[Workers]... celery@37c3b9c0774f Online 0 1637 0 1640 0 ... celery@54638d580e24 Offline 2 6444 0 6440 0 ... Total 2 8081 0 8080 0"`
 - **Root Cause Diagnostics:**
   1. **Ephemeral Docker Hostnames**: Without an explicit `hostname` setting in `docker-compose.yml`, Docker assigns random ephemeral container IDs as hostnames (e.g., `54638d580e24`, `37c3b9c0774f`).
   2. **Celery Worker Naming**: Celery constructs worker nodenames as `celery@<hostname>`. When `stockcelery` was recreated 7 hours ago during a service update, its name changed from `celery@54638d580e24` to `celery@37c3b9c0774f`.
@@ -1889,13 +1889,13 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
      - Worker nodename is now permanently deterministic: `celery@stockcelery`.
      - Container recreations or restarts will no longer create orphan worker IDs in Flower.
   2. **Recreated Container & Flushed Flower Memory**:
-     - Deployed update to Oracle Cloud VM (`opc@92.4.71.210`).
+     - Deployed update to Oracle Cloud VM (`opc@<YOUR_SERVER_IP>`).
      - Recreated `stockcelery` with hostname `stockcelery`.
      - Restarted `stockflower` to clear the 36-hour stale in-memory snapshot.
 - **Verification Evidence:**
   - `celery -A backend.celery_app status`: `-> celery@stockcelery: OK (1 node online)`.
   - `celery inspect active`: `-> celery@stockcelery: OK - empty -`.
-  - Flower HTML & Worker API check (`http://92.4.71.210:5555/`): Exactly 1 worker listed: `celery@stockcelery` (Online: True, Active: 0, Succeeded: 3, Failed: 0). Stale offline worker completely eradicated.
+  - Flower HTML & Worker API check (`http://<YOUR_SERVER_IP>:5555/`): Exactly 1 worker listed: `celery@stockcelery` (Online: True, Active: 0, Succeeded: 3, Failed: 0). Stale offline worker completely eradicated.
   - All 7 containers healthy on Oracle Cloud VM (`stockcelery`, `stockbeat`, `stockbackend`, `stockflower`, `stockfrontend`, `stockdb`, `stockredis`).
 - **System Response:** Clear explanation of why Flower showed the offline worker and phantom active tasks, proof that zero tasks were stuck in the broker, and confirmation of the permanent deterministic hostname resolution.
 
@@ -2146,7 +2146,7 @@ installHook.js:1 Quick trade failed: AxiosError: Request failed with status code
      - Verified working tree changes across backend, frontend, documentation, and tests (`backend/api/auth.py`, `backend/core/fraud_detection.py`, `frontend/src/components/CookieConsentBanner.tsx`, `docs/CUSTOM_DOMAIN_AND_FREE_HTTPS_SETUP_GUIDE.md`).
      - Confirmed `.env` is strictly excluded from version control under `.gitignore`.
   2. **Domain & SSL Architecture**:
-     - Domain configured: `stockai-live.duckdns.org` pointing to Oracle Cloud VM IP `92.4.71.210`.
+     - Domain configured: `stockai-live.duckdns.org` pointing to Oracle Cloud VM IP `<YOUR_SERVER_IP>`.
      - Solved Google OAuth restriction: Google requires a public TLD for Authorized JavaScript Origins (e.g. `https://stockai-live.duckdns.org`).
      - Prepared Oracle Linux compatible package commands for Nginx and Certbot (using EPEL repository `oracle-epel-release-el8`/`el9`).
   3. **Prepared Deployment Commands**:
@@ -3818,7 +3818,7 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   2. **Server Health Audit Evidence:**
      - Directly probed live production server at `https://stockai-live.duckdns.org/api/health` via `curl.exe`.
      - Output: `{"status":"healthy"}` with HTTP 200 OK.
-     - DNS resolution `stockai-live.duckdns.org` resolves correctly to IP `92.4.71.210`.
+     - DNS resolution `stockai-live.duckdns.org` resolves correctly to IP `<YOUR_SERVER_IP>`.
      - Confirmed the remote server is 100% UP and healthy.
   3. **Identified Client Improvement Opportunity:**
      - When offline, active polling intervals in `ChartPage.tsx` (`getQuote`), `MarketDepthWidget.tsx` (`getDepth`), `usePresence.ts` (`heartbeat`), and axios retry loops continued trying to send HTTP requests, generating repeated `ERR_INTERNET_DISCONNECTED` console logs.
@@ -4086,7 +4086,7 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
 - **Forensic Diagnosis & Analysis**:
   1. **Discrepancy Explained**:
      - The offline laptop folder `D:\Stock Prediction System\audits\swing_trades` contained `Swing_Trade_Audit_2026-11-02_to_2026-11-17.xlsx` with only 2 mock entries (POWERGRID & TCS) generated by isolated pytest test executions.
-     - The cloud production server (`stockai-server` at `92.4.71.210`) runs independently 24/7 on Oracle Cloud Infrastructure with its own PostgreSQL database holding **90 live audited trades**. The user's laptop is never needed for cloud execution.
+     - The cloud production server (`stockai-server` at `<YOUR_SERVER_IP>`) runs independently 24/7 on Oracle Cloud Infrastructure with its own PostgreSQL database holding **90 live audited trades**. The user's laptop is never needed for cloud execution.
   2. **Multi-Sector Screener Requirement**:
      - Previously, the automated screener only scanned `NSE_NIFTY50_SYMBOLS` (25 stocks).
      - Expanded to scan **all 10 sector universes from the dropdown** (81 unique symbols): NIFTY_50, BANKING, IT, AUTO, PHARMA, ENERGY (Oil & Resources: ONGC, BPCL, IOC, GAIL, RELIANCE, NTPC, etc.), FMCG, METAL, MID_CAP, and SMALL_CAP (Smallcap Momentum: SUZLON, CDSL, BSE, ANGELONE, MAZDOCK, etc.).
@@ -4911,7 +4911,7 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   *(Attached screenshot of https://stockai-live.duckdns.org/health/liv showing "504 Gateway Time-out nginx/1.20.1")*
 - **Forensic Diagnosis & Live Infrastructure Audit**:
   1. **Nginx vs Uvicorn Architecture**:
-     - Nginx on the live server (`92.4.71.210`) is 100% operational (port 80/443 handshake clean; returns HTTP 200 for frontend root `/`).
+     - Nginx on the live server (`<YOUR_SERVER_IP>`) is 100% operational (port 80/443 handshake clean; returns HTTP 200 for frontend root `/`).
      - When Nginx proxies `/api/...` or `/health/...` to upstream backend `http://127.0.0.1:8000`, the backend failed to return a response before Nginx's 60s timeout, causing Nginx to emit `504 Gateway Time-out`.
      - Direct live probe `curl -i -m 10 https://stockai-live.duckdns.org/api/health` confirmed 0 bytes received before timeout.
   2. **1-OCPU Resource Starvation & CPU Saturation Root Causes**:

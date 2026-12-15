@@ -1,6 +1,6 @@
 # Production Guide: Custom Domain & 100% Free HTTPS (Let's Encrypt + Nginx)
 
-This guide walks you through connecting your **own domain name** (e.g., `yourdomain.com`) to your StockAI server (`92.4.71.210`) with **100% Free HTTPS (`https://`)**, zero Cloudflare tunneling, and an **A+ Security Rating**.
+This guide walks you through connecting your **own domain name** (e.g., `yourdomain.com`) to your StockAI server (`<YOUR_SERVER_IP>`) with **100% Free HTTPS (`https://`)**, zero Cloudflare tunneling, and an **A+ Security Rating**.
 
 ---
 
@@ -35,14 +35,14 @@ This guide walks you through connecting your **own domain name** (e.g., `yourdom
 
 | Type | Name / Host | Points to / Value | TTL |
 | :--- | :--- | :--- | :--- |
-| **A** | `@` *(root domain)* | `92.4.71.210` | 300 / 1/2 hour (or Auto) |
-| **A** | `www` | `92.4.71.210` | 300 / 1/2 hour (or Auto) |
+| **A** | `@` *(root domain)* | `<YOUR_SERVER_IP>` | 300 / 1/2 hour (or Auto) |
+| **A** | `www` | `<YOUR_SERVER_IP>` | 300 / 1/2 hour (or Auto) |
 
 > ⏱ **Verification:** Wait 2 to 5 minutes, then open your local terminal/command prompt and run:
 > ```bash
 > ping yourdomain.com
 > ```
-> If it replies with `92.4.71.210`, your DNS is live!
+> If it replies with `<YOUR_SERVER_IP>`, your DNS is live!
 
 ---
 

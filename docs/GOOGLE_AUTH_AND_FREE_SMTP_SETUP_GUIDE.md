@@ -31,8 +31,8 @@ Google Identity Services allows real users to register or sign in with their ver
 5. Under **Authorized JavaScript origins**, click **+ ADD URI** and add:
    - `http://localhost:5173` *(Local frontend)*
    - `http://localhost:8000` *(Local backend)*
-   *(Note: Google security policy does NOT allow raw IP addresses like `http://92.4.71.210` directly. For your live server, Google requires a domain with a public extension like `.io` or `.org`. You can use a free domain in two ways:)*
-   - **Instant Free Domain (Zero setup)**: `http://92.4.71.210.nip.io` or `http://92.4.71.210.sslip.io` *(These automatically route directly to your IP `92.4.71.210` and are accepted by Google)*.
+   *(Note: Google security policy does NOT allow raw IP addresses like `http://<YOUR_SERVER_IP>` directly. For your live server, Google requires a domain with a public extension like `.io` or `.org`. You can use a free domain in two ways:)*
+   - **Instant Free Domain (Zero setup)**: `http://<YOUR_SERVER_IP>.nip.io` or `http://<YOUR_SERVER_IP>.sslip.io` *(These automatically route directly to your IP `<YOUR_SERVER_IP>` and are accepted by Google)*.
    - **Custom Free Domain (DuckDNS)**: `https://your-name.duckdns.org` *(From our free HTTPS setup guide)*.
 6. Click **Create**.
 7. Google will display your **Client ID** (e.g., `123456789012-abcdefghijklmnopqrstuvwxyz.apps.googleusercontent.com`).
@@ -91,11 +91,11 @@ Attackers and bots frequently attempt to create disposable accounts using tempor
 
 ## 4. Live Server Deployment Instructions (Remote Oracle Cloud VM)
 
-To deploy these enhancements to your live production server (`92.4.71.210`), run the following copy-pasteable commands on the live server:
+To deploy these enhancements to your live production server (`<YOUR_SERVER_IP>`), run the following copy-pasteable commands on the live server:
 
 ```bash
 # 1. Connect to your Oracle Cloud VM
-ssh -i "C:\path\to\your-ssh-key.key" ubuntu@92.4.71.210
+ssh -i "C:\path\to\your-ssh-key.key" ubuntu@<YOUR_SERVER_IP>
 
 # 2. Navigate to the Stock Prediction System workspace
 cd ~/Stock\ Prediction\System  # (or your server project path)

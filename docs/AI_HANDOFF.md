@@ -1376,7 +1376,7 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
     - `backend/tests/test_swing_audit_coupled_ratchet.py`: **5 of 5 passed (100% green)**.
     - Total backend tests: **23 of 23 passed**.
     - Frontend production build (`npm --prefix frontend run build`): **1,994 modules transformed, 0 TypeScript errors, built in 1m 4s (exit code 0)**.
-  - **Exact Next Safe Step**: User runs copy-pasteable commands on live server (`stockai-server` at `92.4.71.210`):
+  - **Exact Next Safe Step**: User runs copy-pasteable commands on live server (`stockai-server` at `<YOUR_SERVER_IP>`):
     ```bash
     cd ~/StockAI
     git fetch origin main && git reset --hard origin/main
@@ -1411,7 +1411,7 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
   - **Verification Evidence**:
     - **Unit Tests (`backend/tests/test_swing_audit.py`, `backend/tests/test_swing_audit_coupled_ratchet.py`)**: **19 of 19 passed (100% green)** in 97.04s.
     - **Frontend Production Build (`npm --prefix frontend run build`)**: **1,994 modules transformed, 0 TypeScript errors, built in 1m 2s (exit code 0)**.
-  - **Exact Next Safe Step**: User runs copy-pasteable commands on live server (`stockai-server` at `92.4.71.210`):
+  - **Exact Next Safe Step**: User runs copy-pasteable commands on live server (`stockai-server` at `<YOUR_SERVER_IP>`):
     ```bash
     cd ~/StockAI
     git fetch origin main && git reset --hard origin/main
@@ -2668,7 +2668,7 @@ docker compose restart backend frontend
 ## Latest verified checks (2026-10-22)
 
 - **Celery Flower Offline Worker Diagnostics & Deterministic Hostname Fix (COMPLETE & VERIFIED):**
-  - **User Problem & Symptom Observed in Flower (`http://92.4.71.210:5555/`)**:
+  - **User Problem & Symptom Observed in Flower (`http://<YOUR_SERVER_IP>:5555/`)**:
     - Flower showed 2 workers: `celery@37c3b9c0774f` (Online, 0 active, 1640 succeeded) and `celery@54638d580e24` (Offline, 2 active, 6440 succeeded).
     - Total active tasks showed as 2.
   - **Empirical Diagnostics**:
@@ -2773,12 +2773,12 @@ docker compose restart backend frontend
   - **Verification Evidence**:
     - **Unit Tests**: `backend/tests/test_presence.py` **5/5 PASSED**; full suite **134/134 PASSED (100% green)**.
     - **Frontend Build**: `tsc && vite build` **1,987 modules transformed, 0 errors, built in 31.73s**.
-    - **Live Oracle Cloud Container Probe (`92.4.71.210:8000`)**: Verified `GET /count`, `POST /heartbeat` with metadata, and `POST /leave` immediate decrement.
+    - **Live Oracle Cloud Container Probe (`<YOUR_SERVER_IP>:8000`)**: Verified `GET /count`, `POST /heartbeat` with metadata, and `POST /leave` immediate decrement.
 
 - **Fundamental Analysis (Balance Sheet & Valuations) Blank Grid Root Cause & Permanent Resolution:**
   - **User Problem Addressed**:
     - User reported that the "Fundamental Analysis (Balance Sheet & Valuations)" card was completely blank across every stock viewed in the application.
-  - **Empirical Diagnostics on Oracle Cloud VM (`92.4.71.210`)**:
+  - **Empirical Diagnostics on Oracle Cloud VM (`<YOUR_SERVER_IP>`)**:
     - Live container inspection of `MarketDataService.get_stock_info('PCJEWELLER.NS')` revealed that all 12 key financial ratios (`pe_ratio`, `forward_pe`, `roe`, `roa`, `debt_to_equity`, `book_value`, `price_to_book`, `total_revenue`, `revenue_growth`, `current_ratio`, `ebitda`) were returning `None`.
     - In `frontend/src/pages/ChartPage.tsx`, the card array filters on `i.value !== null && i.value !== undefined`. Because all ratios were `None`, the array filtered down to `[]`, leaving the card interior completely blank.
     - Root Cause 1: `yf.Ticker(symbol).info` relies on Yahoo Finance's `quoteSummary` API (`query2.finance.yahoo.com`), which blocks/rate-limits cloud VM IPs with `429 Too Many Requests` or crumb errors (`Expecting value: line 1 column 1`).
@@ -2820,7 +2820,7 @@ docker compose restart backend frontend
   - **User Problem Addressed**:
     1. User observed that stock prices (specifically testing PC Jewellers `PCJEWELLER`) were NOT ticking in real time at every change, even though Fyers API was connected.
     2. Manual exchange observation confirmed PC Jewellers was actively changing prices on NSE, but in the StockAI system, values were static/delayed.
-  - **Empirical Diagnostics on Oracle Cloud VM (`92.4.71.210`)**:
+  - **Empirical Diagnostics on Oracle Cloud VM (`<YOUR_SERVER_IP>`)**:
     - Live container quote probe `MarketDataService.fetch_quote('PCJEWELLER.NS')` originally returned `source: 'Backup (Yahoo Chart API)'` with `data_status: 'delayed'`, NOT Fyers API.
     - Direct Fyers REST API quote probe returned `{'code': -360, 'message': "You've reached the Standard plan limit of 50 requests/minute..."}` because background historical candle poller (`screener_poller.py` scanning 72 symbols) was exhausting REST quota without rate checks.
     - Raw isolated test of `FyersDataSocket` (WebSocket V3) proved connection is 100% active and streams live ticks for `NSE:PCJEWELLER-EQ` (`ltp: 18.07`, `vol_traded_today: 1949334835`, `ch: -0.44`, `chp: -2.3771`).
@@ -2862,9 +2862,9 @@ docker compose restart backend frontend
   - **User Problem Addressed**:
     1. On mobile browser, user clicked "Open Fyers Login", logged in, pasted token/URL into Admin page, and it showed "token failed".
     2. Immediately afterward, user was logged out (admin name and logout option vanished from the top navbar), and backend appeared non-functional.
-    3. User was forced to use laptop, generate token via `.bat` script, run `scp` to push `.env` to Oracle Cloud VM (`92.4.71.210`), and restart containers via SSH.
+    3. User was forced to use laptop, generate token via `.bat` script, run `scp` to push `.env` to Oracle Cloud VM (`<YOUR_SERVER_IP>`), and restart containers via SSH.
     4. Even after manual update, Admin page later showed: `⚠️ Live Check Notice: Fyers token is expired (Bad request). Autonomous Yahoo Finance Backup Engine is actively feeding stock prices with zero disruption. Fyers API V3 Live State: EXPIRED (06:00 AM)`.
-  - **Empirical Diagnostics on Oracle Cloud VM (`92.4.71.210`)**:
+  - **Empirical Diagnostics on Oracle Cloud VM (`<YOUR_SERVER_IP>`)**:
     - Live container inspection revealed user's token was **ACTIVE & OPERATIONAL** (Trader: `DIPAK CHANDRAKANT FIRAKE`, ID: `FAK53751`, Ping: 47.2ms). The token was NOT expired!
     - Container logs revealed recurring Fyers Standard plan rate limit errors: `{'code': -360, 'message': "You've reached the Standard plan limit of 50 requests/minute. Upgrade to Prime for higher API limits."}` followed by `fyers.get_profile()` returning `{'code': 429, 'message': 'Bad request'}`.
     - Root Cause 1: `market_data.py` and `settings.py` erroneously treated `code: -360` and `429` as token expirations, calling `mark_fyers_token_expired()` and flipping the UI to "EXPIRED".
@@ -2950,7 +2950,7 @@ docker compose restart backend frontend
 
 - **Repository Pushed to GitHub (`origin/main`)**:
   - Commits `9bddb57`, `b668723`, and `86c6245` pushed to `https://github.com/dipakfirake/StockAI.git`.
-  - Ready to be pulled onto the Oracle Cloud VM (`92.4.71.210`) via `git pull origin main`.
+  - Ready to be pulled onto the Oracle Cloud VM (`<YOUR_SERVER_IP>`) via `git pull origin main`.
 
 - **Fyers OAuth Exchange Error Diagnostics & Single-Use Auth Code Guidance:**
   - **Error Diagnosis**: The user experienced a 400 "Bad request" when attempting to activate a Fyers token. In Fyers V3 OAuth, authorization codes expire in 2-3 minutes and can only be used once. If the user pasted an already-used code or an old URL, `SessionModel.generate_token()` returned an error which was previously masked, falling back to treating the raw auth code as an access token, which Fyers Profile API rejected with "Bad request".
@@ -3006,7 +3006,7 @@ docker compose restart backend frontend
 
 - **Zero-Touch Mobile Fyers Token Activation & Admin-Only Security Isolation:**
   - **Mobile Token Management UI & API Added**:
-    - Built a mobile-first administrative workflow allowing the user to update their daily Fyers access token directly from their mobile smartphone without using a laptop, running `generate_fyers_token.bat`, pasting into Windows Command Prompt, or executing manual `scp` and `ssh` commands (`scp -i ... .env opc@92.4.71.210:/home/opc/StockAI/.env` and `ssh ... docker compose restart backend celery_worker`).
+    - Built a mobile-first administrative workflow allowing the user to update their daily Fyers access token directly from their mobile smartphone without using a laptop, running `generate_fyers_token.bat`, pasting into Windows Command Prompt, or executing manual `scp` and `ssh` commands (`scp -i ... .env opc@<YOUR_SERVER_IP>:/home/opc/StockAI/.env` and `ssh ... docker compose restart backend celery_worker`).
     - **Endpoints Implemented (`backend/api/settings.py`)**:
       - `GET /api/settings/fyers/status`: Returns live connection health (`ACTIVE`, `EXPIRED`, `NOT_CONFIGURED`), broker ping, trader name (`Dipak Firake`), and masked client ID.
       - `GET /api/settings/fyers/auth-url`: Generates official Fyers OAuth authorization URL with configured client ID and redirect URI.
@@ -3137,14 +3137,14 @@ docker compose restart backend frontend
   - **Tri-Model Ensemble Activation:** Updated `backend/api/ai_engine.py` (`get_ai_score` and `scan_stocks`) and `backend/services/screener.py` (`_analyze_symbol`) to explicitly pass `candles=candles` into `ai_engine_service.score()`, activating the full 3-model deep learning pipeline: LightGBM (tabular + SHAP), BiLSTM with Multi-Head Self-Attention, and Temporal Transformer.
   - **Transformer PositionalEncoding Fix:** Resolved missing `self.dropout = nn.Dropout(p=dropout)` attribute initialization in `backend/services/ml/transformer_model.py`.
   - **Exposed Risk Metrics:** Explicitly surfaced `risk_amount` alongside `risk_pct` and `reward_to_risk` in `trade_plan` within `backend/services/screener.py`.
-  - **Live Verification on Oracle VM (`92.4.71.210:8000`):**
+  - **Live Verification on Oracle VM (`<YOUR_SERVER_IP>:8000`):**
     - Probed `GET /api/market/options/NIFTY`: Returned Spot `22721.95`, ATM Strike `22700`, PCR `1.47`, Max Pain `22700`, 31 option strikes, exact Delta Identity ($\Delta_C - \Delta_P = 1.0000$), Gamma identity ($\Gamma_C = \Gamma_P$), and AI Strategy: `Iron Condor (Neutral)`.
     - Probed `GET /api/market/screener?sector=NIFTY_50`: Scanned 25 stocks, 24 valid setups, Bearish market breadth, Top BUY Pick `KOTAKBANK.NS` with Score `66.0`, Entry `₹439.0`, SL `₹429.08`, T2 Target `₹460.22`, and Reward-to-Risk `2.14:1`.
     - Probed `GET /api/ai/score/RELIANCE.NS`: Executed LightGBM/Ensemble scoring with sub-100ms latency.
   - **Automated Verification:** `pytest backend/tests/test_universal_ml.py backend/tests/test_options_engine.py backend/tests/test_swing_screener_categorization.py backend/tests/test_indicators.py backend/tests/test_signals.py backend/tests/test_three_tier_paradigms.py` passed **33/33 tests (100% green in 40.65s)**.
 
 - **Production Bug Fixes, Pro Mode Dual-Pathway, Mobile Overhaul, 24/7 Sentinel & WebSocket Resilience:**
-  - **Live Fyers Token & Prices Sync:** Identified that `.env` is confidential and untracked in git. Uploading `.env` locally does not sync to the Oracle VM at `92.4.71.210:/home/opc/StockAI/.env`. Provided single-line server pull & restart instructions and verified `/api/settings` dynamic database token reload.
+  - **Live Fyers Token & Prices Sync:** Identified that `.env` is confidential and untracked in git. Uploading `.env` locally does not sync to the Oracle VM at `<YOUR_SERVER_IP>:/home/opc/StockAI/.env`. Provided single-line server pull & restart instructions and verified `/api/settings` dynamic database token reload.
   - **WebSocket Handshake 200 Resolution & Live Price Polling Fallback:**
     - Diagnosed root cause of `WebSocket connection to 'wss://stock-ai-iota-seven.vercel.app/ws' failed: Error during WebSocket handshake: Unexpected response code: 200`. Vercel serverless edge rewrites do not support persistent WebSockets; Vercel routes non-API paths to `/index.html` (HTTP 200), breaking the WebSocket 101 upgrade protocol.
     - Added `isWebSocketSupportedOnHost()` utility in `frontend/src/services/websocket.ts` to detect and safely bypass WebSocket connection attempts on Vercel (`*.vercel.app`), eliminating console handshake errors and reconnection spam.
@@ -3750,7 +3750,7 @@ docker compose restart backend frontend
 ## Running Services & Public URLs
 - GitHub Repository: `https://github.com/dipakfirake/StockAI`
 - Neon PostgreSQL Project: `lively-voice-35713029` (Branch: `production`)
-- Live Public URL: `https://stockai-live.duckdns.org` (Oracle VM `92.4.71.210`: `stockbackend`, `stockdb`, `stockredis`, `stockcelery`, `stockbeat`, `stockflower`, `stockfrontend`)
+- Live Public URL: `https://stockai-live.duckdns.org` (Oracle VM `<YOUR_SERVER_IP>`: `stockbackend`, `stockdb`, `stockredis`, `stockcelery`, `stockbeat`, `stockflower`, `stockfrontend`)
 
 ## Exact Next Safe Steps
 1. Commit & push changes from localhost (`git add -A`, `git commit`, `git push origin main`).

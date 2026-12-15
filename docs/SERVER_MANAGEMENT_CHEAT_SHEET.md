@@ -4,9 +4,9 @@
 - **Instance Name:** `stockai-server`
 - **Region:** `ap-mumbai-1` (Availability Domain `AD-1`)
 - **Shape:** `VM.Standard.A1.Flex` (Ampere ARM64, 1 OCPU, 6 GB RAM — **100% Always Free**)
-- **Public IP:** `92.4.71.210`
+- **Public IP:** `<YOUR_SERVER_IP>`
 - **SSH User:** `opc`
-- **Private Key Location (Local):** `C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key`
+- **Private Key Location (Local):** `<PATH_TO_YOUR_SSH_KEY>.key`
 - **Project Directory on Server:** `/home/opc/StockAI`
 
 **Public URLs:**
@@ -15,9 +15,9 @@
 - **DuckDNS Swagger Docs:** [https://stockai-live.duckdns.org/docs](https://stockai-live.duckdns.org/docs) (or `/swagger`)
 - **DuckDNS Celery Flower:** [https://stockai-live.duckdns.org/flower/](https://stockai-live.duckdns.org/flower/)
 - **DuckDNS Health Probe:** [https://stockai-live.duckdns.org/health/live](https://stockai-live.duckdns.org/health/live) (or `/health/liv`)
-- **Direct IP Swagger Docs:** [http://92.4.71.210:8000/docs](http://92.4.71.210:8000/docs)
-- **Direct IP Celery Flower:** [http://92.4.71.210:5555/flower/](http://92.4.71.210:5555/flower/)
-- **Direct IP Health Probe:** [http://92.4.71.210:8000/health/live](http://92.4.71.210:8000/health/live)
+- **Direct IP Swagger Docs:** [http://<YOUR_SERVER_IP>:8000/docs](http://<YOUR_SERVER_IP>:8000/docs)
+- **Direct IP Celery Flower:** [http://<YOUR_SERVER_IP>:5555/flower/](http://<YOUR_SERVER_IP>:5555/flower/)
+- **Direct IP Health Probe:** [http://<YOUR_SERVER_IP>:8000/health/live](http://<YOUR_SERVER_IP>:8000/health/live)
 
 ---
 
@@ -27,7 +27,7 @@
 1. On your Windows laptop, open **PowerShell** or **Terminal** (press `Win + X` and click **Terminal** / **PowerShell**, or press `Win + R`, type `powershell`, and hit Enter).
 2. Copy and paste this single command and press **Enter**:
 ```powershell
-ssh -o ServerAliveInterval=30 -i "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" opc@92.4.71.210
+ssh -o ServerAliveInterval=30 -i "<PATH_TO_YOUR_SSH_KEY>.key" opc@<YOUR_SERVER_IP>
 ```
 3. Your terminal prompt will change from `PS C:\...>` to:
 ```text
@@ -60,8 +60,8 @@ When you are done working on the server and want to return to your normal Window
 ### If PowerShell Ever Shows "UNPROTECTED PRIVATE KEY FILE" / Bad Permissions:
 If you ever move or re-download your `.key` file and Windows complains about permissions, run these 2 quick commands in Windows PowerShell before connecting:
 ```powershell
-icacls "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" /inheritance:r
-icacls "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" /grant:r "$($env:USERNAME):R"
+icacls "<PATH_TO_YOUR_SSH_KEY>.key" /inheritance:r
+icacls "<PATH_TO_YOUR_SSH_KEY>.key" /grant:r "$($env:USERNAME):R"
 ```
 
 
@@ -100,7 +100,7 @@ Because Fyers access tokens expire daily, use either of these methods:
 ### Option A: 1-Click Update from your Laptop (Fastest)
 Whenever you update `.env` on your PC, paste this into your local **Windows PowerShell**:
 ```powershell
-scp -i "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" "D:\Stock Prediction System\.env" opc@92.4.71.210:/home/opc/StockAI/.env; ssh -i "C:\Users\dcfir\Downloads\ssh-key-2026-10-11.key" opc@92.4.71.210 "cd /home/opc/StockAI && sudo docker compose restart backend celery_worker"
+scp -i "<PATH_TO_YOUR_SSH_KEY>.key" "D:\Stock Prediction System\.env" opc@<YOUR_SERVER_IP>:/home/opc/StockAI/.env; ssh -i "<PATH_TO_YOUR_SSH_KEY>.key" opc@<YOUR_SERVER_IP> "cd /home/opc/StockAI && sudo docker compose restart backend celery_worker"
 ```
 
 ### Option B: Update Directly on the Server

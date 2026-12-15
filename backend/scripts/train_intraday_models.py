@@ -37,7 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("intraday_trainer")
 
 INTRADAY_CACHE = os.path.join(MODEL_DIR, "training_cache", "intraday_60d_28stocks.pkl")
-SCRATCH_CACHE = r"C:\Users\dcfir\.gemini\antigravity\brain\a8a07f13-e0af-4240-b377-cfb646b358cd\scratch\intraday_60d_28stocks.pkl"
+SCRATCH_CACHE = os.environ.get("SCRATCH_CACHE_PATH", os.path.join(MODEL_DIR, "training_cache", "scratch_intraday_60d_28stocks.pkl"))
 REPORT_PATH = os.path.join(MODEL_DIR, "intraday_report.json")
 
 

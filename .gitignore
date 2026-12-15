@@ -73,3 +73,5 @@ id_rsa*
 *.history
 .env*
 !.env.example
+*chat history*.md
+*_Chat_Export.md
