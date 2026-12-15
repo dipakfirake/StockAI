@@ -93,6 +93,7 @@ class VerifyOtpRequest(BaseModel):
 
 class GoogleAuthRequest(BaseModel):
     credential: str
+    date_of_birth: Optional[str] = None
 
 
 class ClientTelemetryRequest(BaseModel):
@@ -381,6 +382,14 @@ async def google_auth(request: GoogleAuthRequest, req: Request, response: Respon
     is_admin = False
 
     if not user:
+        if not request.date_of_birth:
+            return {
+                "age_verification_required": True,
+                "email": email,
+                "name": name,
+                "message": "Please enter your Date of Birth (18+ required under Indian regulations) to complete Google registration.",
+            }
+        _validate_minimum_age(request.date_of_birth)
         # Auto-provision new user with secure unguessable internal password hash
         new_user = User(
             id=uuid.uuid4(),

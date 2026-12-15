@@ -6968,3 +6968,15 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - Frontend: `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), `vite build` (`2005` modules in `14.46s`) exited `0`.
 - **Next Safe Step:**
   - User executes local `git commit`/`git push` commands and Oracle Cloud VM `git pull` + Docker rebuild (`backend` and `frontend`).
+
+
+### Session Entry 160
+- **Timestamp:** 2026-12-15 23:01 IST
+- **User Prompt Summary:** Asked whether Google Sign-In automatically checks age 18+ or if a minor could sign up via Google without age verification (`/goal`).
+- **Flaw Found & Fixed:**
+  - Google's OAuth ID token (`tokeninfo`) does NOT contain Date of Birth, and `/api/auth/google` previously auto-provisioned new users immediately without checking age.
+  - Updated [auth.py](file:///d:/Stock%20Prediction%20System/backend/api/auth.py) (`/api/auth/google`) so brand-new Google users must supply `date_of_birth` (`>= 18`), returning `age_verification_required: true` if missing and `HTTP 400` if `< 18`.
+  - Updated [LoginPage.tsx](file:///d:/Stock%20Prediction%20System/frontend/src/pages/LoginPage.tsx) and [api.ts](file:///d:/Stock%20Prediction%20System/frontend/src/services/api.ts) to pass `date_of_birth`, re-initialize the Google button when `isAdult` becomes true, and redirect new Google sign-ins to the 18+ DOB step if `age_verification_required` is returned.
+- **Verification (Post-Final-Edit):** `test_auth_age_gate.py` (`3 passed in 4.69s`); `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), `vite build` (`2005` modules in `12.34s`) all exited `0`.
+- **Next Safe Step:**
+  - User executes local `git commit`/`git push` commands and Oracle Cloud VM `git pull` + Docker rebuild (`backend` and `frontend`).

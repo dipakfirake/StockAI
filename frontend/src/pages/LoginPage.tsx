@@ -47,8 +47,24 @@ export default function LoginPage() {
   const [googleClientId, setGoogleClientId] = useState<string | null>(null)
   
   const googleBtnRef = useRef<HTMLDivElement>(null)
+  const dateOfBirthRef = useRef('')
+  dateOfBirthRef.current = dateOfBirth
   const navigate = useNavigate()
   const { login } = useAuth()
+
+  const todayIso = new Date().toISOString().split('T')[0]
+  const computedAge = (() => {
+    if (!dateOfBirth) return null
+    const parts = dateOfBirth.split('-').map(Number)
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null
+    const [y, m, d] = parts
+    const now = new Date()
+    let age = now.getFullYear() - y
+    const monthDiff = now.getMonth() + 1 - m
+    if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < d)) age -= 1
+    return age
+  })()
+  const isAdult = computedAge !== null && computedAge >= 18
 
   useEffect(() => {
     try {
@@ -116,7 +132,7 @@ export default function LoginPage() {
         }
       }
     }
-  }, [googleClientId, isLogin, regStep])
+  }, [googleClientId, isLogin, regStep, isAdult])
 
   // Handle Google OAuth Token Response
   const handleGoogleCredentialResponse = async (response: any) => {
@@ -126,7 +142,16 @@ export default function LoginPage() {
     setLoading(true)
 
     try {
-      const res = await authApi.googleAuth(response.credential)
+      const res = await authApi.googleAuth(response.credential, dateOfBirthRef.current || undefined)
+      if (res.data?.age_verification_required) {
+        setIsLogin(false)
+        setRegStep('FORM')
+        if (res.data?.email && !email) setEmail(res.data.email)
+        if (res.data?.name && !name) setName(res.data.name)
+        setError('')
+        setSuccessMsg(res.data.message || 'New Google account detected. Please enter your Date of Birth (18+ required under Indian regulations) to complete registration.')
+        return
+      }
       if (res.data?.mfa_required && res.data?.mfa_challenge_token) {
         setMfaChallengeToken(res.data.mfa_challenge_token)
         setMfaEmailHint(res.data.email || '')
@@ -167,19 +192,6 @@ export default function LoginPage() {
   const emailVal = validateEmail(email)
   const nameVal = sanitizeDisplayName(name)
   const pwdCriteria = evaluatePasswordStrength(password)
-  const todayIso = new Date().toISOString().split('T')[0]
-  const computedAge = (() => {
-    if (!dateOfBirth) return null
-    const parts = dateOfBirth.split('-').map(Number)
-    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null
-    const [y, m, d] = parts
-    const now = new Date()
-    let age = now.getFullYear() - y
-    const monthDiff = now.getMonth() + 1 - m
-    if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < d)) age -= 1
-    return age
-  })()
-  const isAdult = computedAge !== null && computedAge >= 18
 
   // Form Submit handler
   const handleSubmit = async (e: React.FormEvent) => {

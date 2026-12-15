@@ -432,8 +432,8 @@ export const authApi = {
     api.post('/auth/send-registration-otp', data),
   verifyRegistrationOtp: (data: { email: string; otp: string }) =>
     api.post('/auth/verify-registration-otp', data),
-  googleAuth: (credential: string) =>
-    api.post('/auth/google', { credential }),
+  googleAuth: (credential: string, date_of_birth?: string) =>
+    api.post('/auth/google', { credential, ...(date_of_birth ? { date_of_birth } : {}) }),
   verifyMfaLogin: (data: { challenge_token: string; code: string }) =>
     api.post('/auth/mfa/verify-login', data),
   logout: () => api.post('/auth/logout'),
