@@ -6941,3 +6941,16 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - **Post-Final-Edit Verification:** `py_compile` + `pytest backend/tests/test_chartist_engine_and_options_swing.py backend/tests/test_phase4_evals.py -q` -> **`6 passed, 2 warnings in 30.62s` (`66 / 66` evals passed)**.
 - **Next Safe Step:**
   - User commits & pushes the `chartist_engine.py` `buy_zone` refinement + audit update and runs the Oracle Cloud VM deployment commands.
+
+
+### Session Entry 158
+- **Timestamp:** 2026-12-15 11:18 IST
+- **User Prompt Summary:** Pasted live `/alerts` feed showing `PCJEWELLER.NS` 1-share `₹-20.05 (-150.75%)` auto-sell losses, `ASIANPAINT.NS` `+0.82%` early trailing stop, `SAREGAMA.NS` `+0.69%` `Target 3 Achieved`, and 4x duplicate `TITAN.NS` / 2x `TCS.NS` alerts; asked why and to fix (`/goal`).
+- **Root Causes Found & Fixed:**
+  1. **Flat `₹20.00` Brokerage on 1-Share Penny Orders (`paper_trading.py`):** Scaled equity commission proportionally (`notional * 0.0005` Delivery / `0.001` Intraday capped at `DEFAULT_COMMISSION`).
+  2. **1-Share Fallback (`auto_trader.py`):** Enforced `notional >= ₹2,500` and `T1 spread >= 0.75%` instead of `quantity = 1`.
+  3. **Tight `DELIVERY` Stage-1/Stage-3 Ratchet (`paper_trading.py`):** Changed Stage-1 lock from `1.01` to `1.003` and Stage-3 trail floor to `2.5%` so swings can breathe for `T2`/`T3`.
+  4. **Duplicate `PriceAlert` Rows Firing Together (`alert_tasks.py`):** Added `(user_id, canonical_symbol, condition_type)` deduplication across all rows in `check_alerts`.
+- **Verification (Post-Final-Edit):** `py_compile` + `pytest backend/tests/test_paper_trading_charges_and_alerts.py backend/tests/test_phase2_evals.py backend/tests/test_phase4_evals.py -q` -> **`10 passed, 8 warnings in 104.92s` (`66 / 66` evals passed)**.
+- **Next Safe Step:**
+  - User runs local `git push` and Oracle Cloud VM `git pull` + Docker rebuild + cache clear commands.

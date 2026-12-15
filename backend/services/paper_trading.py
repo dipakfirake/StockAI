@@ -273,7 +273,11 @@ class PaperTradingService:
         else:
             eff_target_price = target_price
 
-        eff_commission = float(settings.DEFAULT_COMMISSION)
+        notional_val = float(entry_price or raw_price or 0.0) * max(1, int(quantity))
+        if product_type == "DELIVERY":
+            eff_commission = round(min(float(settings.DEFAULT_COMMISSION), max(0.05, notional_val * 0.0005)), 2)
+        else:
+            eff_commission = round(min(float(settings.DEFAULT_COMMISSION), max(0.10, notional_val * 0.001)), 2)
         if is_fno:
             from backend.services.options_engine import OptionsChainGenerator
             ch = OptionsChainGenerator.calculate_fno_statutory_charges(
@@ -1106,8 +1110,8 @@ class PaperTradingService:
                     else max(t1_val - 0.8 * (t1_val - t2_val), min(half_t2, entry_p - 2.0 * init_risk))
                 )
             else:
-                # Classic wider DELIVERY swing: lock Entry +/- 1% cleanly once T1 is crossed
-                be_lock = entry_p * (1.01 if is_buy else 0.99)
+                # Classic wider DELIVERY swing: lock Entry +/- 0.3% (breakeven + charges) once T1 is crossed
+                be_lock = entry_p * (1.003 if is_buy else 0.997)
                 sl_bound = advance_guard(sl_bound, be_lock)
                 if new_stage == "INITIAL":
                     new_stage = "BREAKEVEN_LOCKED"
@@ -1118,19 +1122,13 @@ class PaperTradingService:
                 if new_stage in ("INITIAL", "RISK_REDUCED", "BREAKEVEN_LOCKED"):
                     new_stage = "T2_RATCHET_ACTIVE"
 
-        # Stage 3: T2 crossed while hunting T3 runner -> lock near/at T2 + trail peak
+        # Stage 3: T2 crossed while hunting T3 runner -> lock T1/trail peak with breathing room
         if has_t3 and reached(t2_val):
-            t2_anchor = max(t1_val, t2_val * 0.992) if is_buy else min(t1_val, t2_val * 1.008)
-            progress_t3 = (
-                best_p >= t2_val + 0.35 * (t3_val - t2_val)
-                if is_buy
-                else best_p <= t2_val - 0.35 * (t2_val - t3_val)
-            )
-            if progress_t3:
-                t2_anchor = max(t2_anchor, t2_val) if is_buy else min(t2_anchor, t2_val)
+            trail_pct = max(atr_trail_pct, 0.025 if product_type == "DELIVERY" else 0.012)
+            t2_anchor = max(t1_val, best_p * (1.0 - trail_pct)) if is_buy else min(t1_val, best_p * (1.0 + trail_pct))
             sl_bound = advance_guard(sl_bound, t2_anchor)
 
-            peak_trail = round(best_p * (1.0 - atr_trail_pct if is_buy else 1.0 + atr_trail_pct), 2)
+            peak_trail = round(best_p * (1.0 - trail_pct if is_buy else 1.0 + trail_pct), 2)
             if (is_buy and peak_trail > sl_bound and peak_trail < current_price) or (
                 (not is_buy) and peak_trail < sl_bound and peak_trail > current_price
             ):

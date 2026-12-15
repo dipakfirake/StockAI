@@ -623,8 +623,13 @@ async def execute_smc_trade_if_confirmed(*args, **kwargs):
             risk_based_qty = int(max_risk_rupees / risk_per_share)
             capital_capped_qty = int(MAX_CAPITAL_PER_TRADE / current_price) if current_price > 0 else 0
             quantity = min(risk_based_qty, capital_capped_qty) if risk_based_qty > 0 else capital_capped_qty
-            if quantity <= 0:
-                quantity = 1
+            notional_val = quantity * current_price
+            t1_spread_pct = abs(t1 - current_price) / max(1e-6, current_price)
+            if quantity <= 0 or notional_val < 2500.0 or t1_spread_pct < 0.0075:
+                logger.info(
+                    f"[AutoTrader] Skipping {symbol}: notional ₹{notional_val:.0f} (< ₹2500) or T1 spread {t1_spread_pct*100:.2f}% (< 0.75%) too small for charges."
+                )
+                return None
 
             logger.info(f"🤖 [AutoTrader] Setup confirmed for {symbol}: {action} ({setup['reason']})")
             trade = await PaperTradingService.place_order(

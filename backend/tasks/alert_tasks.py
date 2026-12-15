@@ -182,6 +182,14 @@ async def _evaluate_alerts_async():
             except Exception:
                 ind_candles_map = {}
 
+        recently_fired_keys: set[tuple[str, str, str]] = set()
+        now_utc_dedup = datetime.now(timezone.utc)
+        for _a in alerts:
+            if _a.triggered_at:
+                _ts = now_utc_dedup - _a.triggered_at.replace(tzinfo=timezone.utc)
+                if _ts.total_seconds() < DEDUP_HOURS * 3600:
+                    recently_fired_keys.add((str(_a.user_id), _canonical_symbol(_a.symbol), str(_a.condition_type)))
+
         for alert in alerts:
             if not alert.is_active:
                 continue
@@ -194,10 +202,14 @@ async def _evaluate_alerts_async():
                     await db.flush()
                     continue
 
-            # Deduplication check
+            # Deduplication check (across duplicate rows for the same user+symbol+condition)
+            dedup_key = (str(alert.user_id), _canonical_symbol(alert.symbol), str(alert.condition_type))
+            if dedup_key in recently_fired_keys:
+                continue
             if alert.triggered_at:
                 time_since = datetime.now(timezone.utc) - alert.triggered_at.replace(tzinfo=timezone.utc)
                 if time_since.total_seconds() < DEDUP_HOURS * 3600:
+                    recently_fired_keys.add(dedup_key)
                     continue
 
             try:
@@ -428,6 +440,7 @@ async def _evaluate_alerts_async():
                                     extra_msg = "Bullish Order Block detected on daily chart"
 
                 if triggered:
+                    recently_fired_keys.add(dedup_key)
                     alert.triggered_at = datetime.now(timezone.utc)
                     # Deactivate one-shot milestone/breach alerts + sibling proximity alerts so they don't repeat every 4h
                     if alert.condition_type in ("TARGET_HIT", "STOP_LOSS_HIT"):
