@@ -167,6 +167,7 @@ export default function ChartPage() {
 
   // Chart Instances
   const chartRef = useRef<IChartApi | null>(null)
+  const isChartDisposedRef = useRef<boolean>(false)
   const rsiChartRef = useRef<IChartApi | null>(null)
   const macdChartRef = useRef<IChartApi | null>(null)
 
@@ -559,14 +560,17 @@ export default function ChartPage() {
     macdSignalSeriesRef.current = macdSignalSeries
 
     // Synchronize Time Scales
+    isChartDisposedRef.current = false
     const syncTimeScale = (sourceChart: IChartApi, targetCharts: IChartApi[]) => {
       sourceChart.timeScale().subscribeVisibleTimeRangeChange((timeRange) => {
+        if (isChartDisposedRef.current) return
         if (timeRange) {
           targetCharts.forEach(target => {
+            if (isChartDisposedRef.current) return
             try {
               target.timeScale().setVisibleRange(timeRange as any)
             } catch (e) {
-              // Target chart might be empty
+              // Target chart might be empty or disposed
             }
           })
         }
@@ -645,10 +649,13 @@ export default function ChartPage() {
 
     // Handle Resize
     const handleResize = () => {
+      if (isChartDisposedRef.current) return
       if (chartContainerRef.current && rsiContainerRef.current && macdContainerRef.current) {
-        chart.applyOptions({ width: chartContainerRef.current.clientWidth })
-        rsiChart.applyOptions({ width: rsiContainerRef.current.clientWidth })
-        macdChart.applyOptions({ width: macdContainerRef.current.clientWidth })
+        try {
+          chart.applyOptions({ width: chartContainerRef.current.clientWidth })
+          rsiChart.applyOptions({ width: rsiContainerRef.current.clientWidth })
+          macdChart.applyOptions({ width: macdContainerRef.current.clientWidth })
+        } catch {}
       }
     }
 
@@ -666,10 +673,18 @@ export default function ChartPage() {
     window.addEventListener('resize', handleResize)
 
     return () => {
+      isChartDisposedRef.current = true
+      if (timeoutId) clearTimeout(timeoutId)
       window.removeEventListener('resize', handleResize)
-      chart.remove()
-      rsiChart.remove()
-      macdChart.remove()
+      try { chart.remove() } catch {}
+      try { rsiChart.remove() } catch {}
+      try { macdChart.remove() } catch {}
+      chartRef.current = null
+      candleSeriesRef.current = null
+      volumeSeriesRef.current = null
+      rsiChartRef.current = null
+      macdChartRef.current = null
+      compareSeriesRef.current = null
     }
   }, [])
 
@@ -1071,32 +1086,39 @@ export default function ChartPage() {
     volumeSeriesRef.current?.applyOptions({ visible: showIndicators && (indicatorToggles.volume ?? false) })
 
     const timer = setTimeout(() => {
-      if (chartContainerRef.current && chartRef.current) {
-        chartRef.current.applyOptions({ width: chartContainerRef.current.clientWidth })
-      }
-      if (rsiContainerRef.current && rsiChartRef.current) {
-        rsiChartRef.current.applyOptions({ width: rsiContainerRef.current.clientWidth })
-      }
-      if (macdContainerRef.current && macdChartRef.current) {
-        macdChartRef.current.applyOptions({ width: macdContainerRef.current.clientWidth })
-      }
+      if (isChartDisposedRef.current) return
+      try {
+        if (chartContainerRef.current && chartRef.current) {
+          chartRef.current.applyOptions({ width: chartContainerRef.current.clientWidth })
+        }
+        if (rsiContainerRef.current && rsiChartRef.current) {
+          rsiChartRef.current.applyOptions({ width: rsiContainerRef.current.clientWidth })
+        }
+        if (macdContainerRef.current && macdChartRef.current) {
+          macdChartRef.current.applyOptions({ width: macdContainerRef.current.clientWidth })
+        }
+      } catch {}
     }, 50)
     return () => clearTimeout(timer)
   }, [showIndicators, indicatorToggles])
 
   // Fix Lightweight Charts 0-width issue when container changes from display: none to display: block
   useEffect(() => {
-    setTimeout(() => {
-      if (chartContainerRef.current && chartRef.current) {
-        chartRef.current.applyOptions({ width: chartContainerRef.current.clientWidth });
-      }
-      if (rsiContainerRef.current && rsiChartRef.current) {
-        rsiChartRef.current.applyOptions({ width: rsiContainerRef.current.clientWidth });
-      }
-      if (macdContainerRef.current && macdChartRef.current) {
-        macdChartRef.current.applyOptions({ width: macdContainerRef.current.clientWidth });
-      }
+    const timer = setTimeout(() => {
+      if (isChartDisposedRef.current) return
+      try {
+        if (chartContainerRef.current && chartRef.current) {
+          chartRef.current.applyOptions({ width: chartContainerRef.current.clientWidth });
+        }
+        if (rsiContainerRef.current && rsiChartRef.current) {
+          rsiChartRef.current.applyOptions({ width: rsiContainerRef.current.clientWidth });
+        }
+        if (macdContainerRef.current && macdChartRef.current) {
+          macdChartRef.current.applyOptions({ width: macdContainerRef.current.clientWidth });
+        }
+      } catch {}
     }, 50); // allow DOM to update
+    return () => clearTimeout(timer);
   }, [showIndicators, showVolumeProfile]);
 
   // Apply Theme to Lightweight Charts Dynamically

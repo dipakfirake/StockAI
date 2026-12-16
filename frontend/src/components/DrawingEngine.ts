@@ -146,7 +146,9 @@ export class TrendlinePrimitive implements ISeriesPrimitive {
 
   requestUpdate() {
     if (this.chart) {
-      this.chart.timeScale().applyOptions({}); // forces a redraw
+      try {
+        this.chart.timeScale().applyOptions({}); // forces a redraw
+      } catch {}
     }
   }
 }

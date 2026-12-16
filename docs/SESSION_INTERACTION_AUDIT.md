@@ -6981,6 +6981,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`backend`, `celery_worker`, `celery_beat`).
 
 
+### Session Entry 162
+- **Timestamp:** 2026-12-16 11:35 IST
+- **User Prompt Summary:** Reported browser console error `Uncaught Error: Object is disposed` in `vendor-charts` (`lightweight-charts`) and repeated `GET /api/stocks/TCS.NS/depth?simulate=false` XHRs (`/goal`).
+- **Root Cause & Fix:**
+  - `ChartPage.tsx` called `chart.remove()` without setting a disposed flag, nulling chart/series refs, or cancelling pending `setTimeout` resize timers and `syncTimeScale` callbacks.
+  - Added `isChartDisposedRef` guards, `clearTimeout` cleanup on all timers, ref nulling on unmount, and `try/catch` in `DrawingEngine.ts` `requestUpdate()`. Confirmed `depth?simulate=false` XHRs are normal `MarketDepthWidget` live polling (HTTP 200).
+- **Verification (Post-Final-Edit):** `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), and `vite build` (`2005` modules in `17.96s`) all exited `0`.
+- **Next Safe Step:**
+  - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`frontend`).
+
+
 ### Session Entry 160
 - **Timestamp:** 2026-12-15 23:01 IST
 - **User Prompt Summary:** Asked whether Google Sign-In automatically checks age 18+ or if a minor could sign up via Google without age verification (`/goal`).
@@ -7002,3 +7013,14 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
 - **Verification (Post-Final-Edit):** `py_compile` + `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_phase4_evals.py -q` -> **`15 passed, 2 warnings in 62.39s` (`66 / 66` evals passed)**.
 - **Next Safe Step:**
   - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`backend`, `celery_worker`, `celery_beat`).
+
+
+### Session Entry 162
+- **Timestamp:** 2026-12-16 11:35 IST
+- **User Prompt Summary:** Reported browser console error `Uncaught Error: Object is disposed` in `vendor-charts` (`lightweight-charts`) and repeated `GET /api/stocks/TCS.NS/depth?simulate=false` XHRs (`/goal`).
+- **Root Cause & Fix:**
+  - `ChartPage.tsx` called `chart.remove()` without setting a disposed flag, nulling chart/series refs, or cancelling pending `setTimeout` resize timers and `syncTimeScale` callbacks.
+  - Added `isChartDisposedRef` guards, `clearTimeout` cleanup on all timers, ref nulling on unmount, and `try/catch` in `DrawingEngine.ts` `requestUpdate()`. Confirmed `depth?simulate=false` XHRs are normal `MarketDepthWidget` live polling (HTTP 200).
+- **Verification (Post-Final-Edit):** `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), and `vite build` (`2005` modules in `17.96s`) all exited `0`.
+- **Next Safe Step:**
+  - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`frontend`).

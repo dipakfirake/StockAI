@@ -14,6 +14,11 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 
 ## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13 / 2026-12-14 / 2026-12-15 / 2026-12-16)
 
+- **CHART `lightweight-charts` `Object is disposed` FIX (COMPLETE & VERIFIED LOCALLY - 2026-12-16):**
+  - **Root Cause (`ChartPage.tsx`, `DrawingEngine.ts`):** `chart.remove()` / `rsiChart.remove()` / `macdChart.remove()` ran on unmount without setting a disposed flag, clearing series/chart refs, or cancelling pending `setTimeout` resize/width timers and `syncTimeScale` callbacks.
+  - **Fix:** Added `isChartDisposedRef` guards across `syncTimeScale`, `handleResize`, and both 50ms resize timers (with `clearTimeout` cleanup), nulled all chart/series refs on `chart.remove()`, and wrapped `DrawingEngine.ts` `requestUpdate()` in `try/catch`. *(Note: repeated `GET /api/stocks/{sym}/depth?simulate=false` XHRs are the normal live polling interval in `MarketDepthWidget.tsx`.)*
+  - **Verification (Post-Final-Edit):** `tsc --noEmit`, `eslint`, `vitest run` (`8` files, `43` passed), and `vite build` (`2005` modules in `17.96s`) exited `0`.
+
 - **SWING AUDIT ROLLOVER `MissingGreenlet` FIX (COMPLETE & VERIFIED LOCALLY - 2026-12-16):**
   - **Root Cause (`swing_audit_service.py`):** In `rollover_to_next_cycle()`, `await db.commit()` expired all ORM instances in `carry_forward_queue` (`orig_a`, `orig_dps`, `cycle`) before cloning carried-forward rows into the next cycle, triggering `greenlet_spawn has not been called` on `dp.day_number`.
   - **Fix:** Snapshotted carried-forward `SwingTradeAudit` + `SwingTradeAuditPrice` + `cycle` scalar attributes into plain Python dicts before `await db.commit()`.
