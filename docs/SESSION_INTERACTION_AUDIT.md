@@ -6970,6 +6970,17 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
   - User executes local `git commit`/`git push` commands and Oracle Cloud VM `git pull` + Docker rebuild (`backend` and `frontend`).
 
 
+### Session Entry 161
+- **Timestamp:** 2026-12-16 11:21 IST
+- **User Prompt Summary:** Reported production error `Failed to rollover audit cycle: greenlet_spawn has not been called; can't call await_() here` at `swing_audit_service.py:2046` (`day_number=dp.day_number`) (`/goal`).
+- **Root Cause & Fix:**
+  - `await db.commit()` in `rollover_to_next_cycle()` expired ORM objects (`orig_a`, `orig_dps`, `cycle`) before cloning carried-forward trades into the next cycle.
+  - Snapshotted all carried-forward trade, daily price, and completed cycle scalar fields into plain Python dicts prior to `await db.commit()` in [swing_audit_service.py](file:///d:/Stock%20Prediction%20System/backend/services/swing_audit_service.py).
+- **Verification (Post-Final-Edit):** `py_compile` + `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_phase4_evals.py -q` -> **`15 passed, 2 warnings in 62.39s` (`66 / 66` evals passed)**.
+- **Next Safe Step:**
+  - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`backend`, `celery_worker`, `celery_beat`).
+
+
 ### Session Entry 160
 - **Timestamp:** 2026-12-15 23:01 IST
 - **User Prompt Summary:** Asked whether Google Sign-In automatically checks age 18+ or if a minor could sign up via Google without age verification (`/goal`).
@@ -6980,3 +6991,14 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
 - **Verification (Post-Final-Edit):** `test_auth_age_gate.py` (`3 passed in 4.69s`); `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), `vite build` (`2005` modules in `12.34s`) all exited `0`.
 - **Next Safe Step:**
   - User executes local `git commit`/`git push` commands and Oracle Cloud VM `git pull` + Docker rebuild (`backend` and `frontend`).
+
+
+### Session Entry 161
+- **Timestamp:** 2026-12-16 11:21 IST
+- **User Prompt Summary:** Reported production error `Failed to rollover audit cycle: greenlet_spawn has not been called; can't call await_() here` at `swing_audit_service.py:2046` (`day_number=dp.day_number`) (`/goal`).
+- **Root Cause & Fix:**
+  - `await db.commit()` in `rollover_to_next_cycle()` expired ORM objects (`orig_a`, `orig_dps`, `cycle`) before cloning carried-forward trades into the next cycle.
+  - Snapshotted all carried-forward trade, daily price, and completed cycle scalar fields into plain Python dicts prior to `await db.commit()` in [swing_audit_service.py](file:///d:/Stock%20Prediction%20System/backend/services/swing_audit_service.py).
+- **Verification (Post-Final-Edit):** `py_compile` + `pytest backend/tests/test_swing_audit_forensic_integrity.py backend/tests/test_swing_audit_coupled_ratchet.py backend/tests/test_phase4_evals.py -q` -> **`15 passed, 2 warnings in 62.39s` (`66 / 66` evals passed)**.
+- **Next Safe Step:**
+  - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`backend`, `celery_worker`, `celery_beat`).

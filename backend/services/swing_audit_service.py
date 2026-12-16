@@ -1890,7 +1890,50 @@ class SwingAuditService:
                 has_matured_11d = (days_completed >= 11) or (is_mock and days_completed == 0)
                 if not has_matured_11d:
                     orig_ratchet_stage = a.ratchet_stage or "INITIAL"
-                    carry_forward_queue.append((a, dps, orig_ratchet_stage))
+                    # Snapshot scalar attributes into plain dicts before db.commit() expires ORM instances
+                    a_snap = {
+                        "symbol": a.symbol,
+                        "company_name": a.company_name,
+                        "sector": getattr(a, "sector", None),
+                        "macro_regime": getattr(a, "macro_regime", None),
+                        "recommendation_date": a.recommendation_date,
+                        "buy_price": a.buy_price,
+                        "user_bought": bool(a.user_bought),
+                        "user_buy_price": a.user_buy_price,
+                        "user_buy_time": a.user_buy_time,
+                        "fill_confirmed": bool(getattr(a, "fill_confirmed", True)),
+                        "target_price": a.target_price,
+                        "stop_loss": a.stop_loss,
+                        "target_1": a.target_1,
+                        "target_2": a.target_2,
+                        "target_3": a.target_3,
+                        "dynamic_stop_loss": a.dynamic_stop_loss,
+                        "highest_price_recorded": a.highest_price_recorded,
+                        "tranche_2_active": bool(a.tranche_2_active),
+                        "tranche_2_buy_price": a.tranche_2_buy_price,
+                        "tranche_2_stop_loss": a.tranche_2_stop_loss,
+                        "reward_to_risk": a.reward_to_risk,
+                        "total_score": a.total_score,
+                        "allocated_capital": a.allocated_capital,
+                    }
+                    dps_snap = [
+                        {
+                            "day_number": dp.day_number,
+                            "trade_date": dp.trade_date,
+                            "open_price": dp.open_price,
+                            "high_price": dp.high_price,
+                            "low_price": dp.low_price,
+                            "close_price": dp.close_price,
+                            "change_pct_from_buy": dp.change_pct_from_buy,
+                            "target_hit": dp.target_hit,
+                            "stoploss_hit": dp.stoploss_hit,
+                            "dynamic_sl_day": dp.dynamic_sl_day,
+                            "atr_value": dp.atr_value,
+                            "ratchet_event": dp.ratchet_event,
+                        }
+                        for dp in dps
+                    ]
+                    carry_forward_queue.append((a_snap, dps_snap, orig_ratchet_stage))
                     a.status = "CARRIED_FORWARD"
                     a.ratchet_stage = "CARRIED_FORWARD"
                     a.exit_date = candle_date
@@ -1975,7 +2018,9 @@ class SwingAuditService:
         logger.info(f"Finalized and archived Audit Cycle #{cycle.cycle_number}: {win_trades} Wins / {loss_trades} Losses ({win_rate}%), PnL: ₹{total_pnl:,.2f}")
 
         # 5. Initialize Next Cycle cleanly
-        new_cycle_number = cycle.cycle_number + 1
+        completed_cycle_id = str(cycle.id)
+        completed_cycle_number = int(cycle.cycle_number)
+        new_cycle_number = completed_cycle_number + 1
         if not is_mock:
             start_anchor = (today_val + timedelta(days=1)) if now_ist.time() >= CLOSING_WINDOW_START_IST else today_val
             new_from_date = normalize_to_trading_day(start_anchor, forward=True)
@@ -2008,34 +2053,34 @@ class SwingAuditService:
             cloned_a = SwingTradeAudit(
                 id=uuid.uuid4(),
                 cycle_id=new_cycle.id,
-                symbol=orig_a.symbol,
-                company_name=orig_a.company_name,
-                sector=getattr(orig_a, "sector", None),
-                macro_regime=getattr(orig_a, "macro_regime", None),
-                recommendation_date=orig_a.recommendation_date,
-                buy_price=orig_a.buy_price,
-                user_bought=bool(orig_a.user_bought),
-                user_buy_price=orig_a.user_buy_price,
-                user_buy_time=orig_a.user_buy_time,
-                fill_confirmed=bool(getattr(orig_a, "fill_confirmed", True)),
-                target_price=orig_a.target_price,
-                stop_loss=orig_a.stop_loss,
-                target_1=orig_a.target_1,
-                target_2=orig_a.target_2,
-                target_3=orig_a.target_3,
-                dynamic_stop_loss=orig_a.dynamic_stop_loss,
-                highest_price_recorded=orig_a.highest_price_recorded,
-                tranche_2_active=bool(orig_a.tranche_2_active),
-                tranche_2_buy_price=orig_a.tranche_2_buy_price,
-                tranche_2_stop_loss=orig_a.tranche_2_stop_loss,
+                symbol=orig_a["symbol"],
+                company_name=orig_a["company_name"],
+                sector=orig_a["sector"],
+                macro_regime=orig_a["macro_regime"],
+                recommendation_date=orig_a["recommendation_date"],
+                buy_price=orig_a["buy_price"],
+                user_bought=bool(orig_a["user_bought"]),
+                user_buy_price=orig_a["user_buy_price"],
+                user_buy_time=orig_a["user_buy_time"],
+                fill_confirmed=bool(orig_a["fill_confirmed"]),
+                target_price=orig_a["target_price"],
+                stop_loss=orig_a["stop_loss"],
+                target_1=orig_a["target_1"],
+                target_2=orig_a["target_2"],
+                target_3=orig_a["target_3"],
+                dynamic_stop_loss=orig_a["dynamic_stop_loss"],
+                highest_price_recorded=orig_a["highest_price_recorded"],
+                tranche_2_active=bool(orig_a["tranche_2_active"]),
+                tranche_2_buy_price=orig_a["tranche_2_buy_price"],
+                tranche_2_stop_loss=orig_a["tranche_2_stop_loss"],
                 ratchet_stage=orig_ratchet_stage,
-                reward_to_risk=orig_a.reward_to_risk,
-                total_score=orig_a.total_score,
-                allocated_capital=orig_a.allocated_capital,
+                reward_to_risk=orig_a["reward_to_risk"],
+                total_score=orig_a["total_score"],
+                allocated_capital=orig_a["allocated_capital"],
                 status="IN_PROGRESS",
                 profit_loss_pct=Decimal("0.00"),
                 realized_pnl_rupees=Decimal("0.00"),
-                notes=f"Carried forward from Cycle #{cycle.cycle_number} ({len(orig_dps)}/11 days completed).",
+                notes=f"Carried forward from Cycle #{completed_cycle_number} ({len(orig_dps)}/11 days completed).",
             )
             db.add(cloned_a)
             if hasattr(db, "flush"):
@@ -2043,18 +2088,18 @@ class SwingAuditService:
             for dp in orig_dps:
                 db.add(SwingTradeAuditPrice(
                     audit_id=cloned_a.id,
-                    day_number=dp.day_number,
-                    trade_date=dp.trade_date,
-                    open_price=dp.open_price,
-                    high_price=dp.high_price,
-                    low_price=dp.low_price,
-                    close_price=dp.close_price,
-                    change_pct_from_buy=dp.change_pct_from_buy,
-                    target_hit=dp.target_hit,
-                    stoploss_hit=dp.stoploss_hit,
-                    dynamic_sl_day=dp.dynamic_sl_day,
-                    atr_value=dp.atr_value,
-                    ratchet_event=dp.ratchet_event,
+                    day_number=dp["day_number"],
+                    trade_date=dp["trade_date"],
+                    open_price=dp["open_price"],
+                    high_price=dp["high_price"],
+                    low_price=dp["low_price"],
+                    close_price=dp["close_price"],
+                    change_pct_from_buy=dp["change_pct_from_buy"],
+                    target_hit=dp["target_hit"],
+                    stoploss_hit=dp["stoploss_hit"],
+                    dynamic_sl_day=dp["dynamic_sl_day"],
+                    atr_value=dp["atr_value"],
+                    ratchet_event=dp["ratchet_event"],
                 ))
 
         await db.commit()
@@ -2068,15 +2113,15 @@ class SwingAuditService:
                 from backend.services.notification_service import broadcast_system_notice_to_users
                 await broadcast_system_notice_to_users(
                     db,
-                    title=f"🔄 Cycle #{cycle.cycle_number} Completed -> Cycle #{new_cycle_number} Active",
+                    title=f"🔄 Cycle #{completed_cycle_number} Completed -> Cycle #{new_cycle_number} Active",
                     message=(
-                        f"11-Day Swing Audit Cycle #{cycle.cycle_number} finalized ({win_trades}W / {loss_trades}L, "
+                        f"11-Day Swing Audit Cycle #{completed_cycle_number} finalized ({win_trades}W / {loss_trades}L, "
                         f"{win_rate}% Win Rate, Net ₹{total_pnl:,.2f}). New Cycle #{new_cycle_number} active for "
                         f"{new_from_date.isoformat()} to {new_to_date.isoformat()}."
                     ),
                     priority="INFO",
                     category="SYSTEM_NOTICE",
-                    metadata={"link": "/settings", "completed_cycle": cycle.cycle_number, "new_cycle": new_cycle_number},
+                    metadata={"link": "/settings", "completed_cycle": completed_cycle_number, "new_cycle": new_cycle_number},
                 )
             except Exception:
                 pass
@@ -2084,10 +2129,10 @@ class SwingAuditService:
 
         return {
             "status": "success",
-            "message": f"Cycle #{cycle.cycle_number} finalized and archived. Cycle #{new_cycle_number} is now ACTIVE.",
+            "message": f"Cycle #{completed_cycle_number} finalized and archived. Cycle #{new_cycle_number} is now ACTIVE.",
             "completed_cycle": {
-                "id": str(cycle.id),
-                "cycle_number": cycle.cycle_number,
+                "id": completed_cycle_id,
+                "cycle_number": completed_cycle_number,
                 "from_date": cycle.from_date.isoformat(),
                 "to_date": cycle.to_date.isoformat(),
                 "status": "COMPLETED",

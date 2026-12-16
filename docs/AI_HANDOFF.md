@@ -12,7 +12,12 @@ Every agent must read `AGENTS.md`, this file, and the current `git status --shor
 - API docs: `http://localhost:8000/docs`
 - Demo admin: `admin@stockai.com` / `admin` (local development only)
 
-## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13 / 2026-12-14 / 2026-12-15)
+## Latest verified checks (2026-11-18 / 2026-11-19 / 2026-11-20 / 2026-11-22 / 2026-11-25 / 2026-11-26 / 2026-11-27 / 2026-11-28 / 2026-12-01 / 2026-12-02 / 2026-12-06 / 2026-12-07 / 2026-12-08 / 2026-12-13 / 2026-12-14 / 2026-12-15 / 2026-12-16)
+
+- **SWING AUDIT ROLLOVER `MissingGreenlet` FIX (COMPLETE & VERIFIED LOCALLY - 2026-12-16):**
+  - **Root Cause (`swing_audit_service.py`):** In `rollover_to_next_cycle()`, `await db.commit()` expired all ORM instances in `carry_forward_queue` (`orig_a`, `orig_dps`, `cycle`) before cloning carried-forward rows into the next cycle, triggering `greenlet_spawn has not been called` on `dp.day_number`.
+  - **Fix:** Snapshotted carried-forward `SwingTradeAudit` + `SwingTradeAuditPrice` + `cycle` scalar attributes into plain Python dicts before `await db.commit()`.
+  - **Verification (`py_compile` + `pytest`):** `test_swing_audit_forensic_integrity.py`, `test_swing_audit_coupled_ratchet.py`, `test_phase4_evals.py` -> **`15 passed, 2 warnings in 62.39s` (`66 / 66` evals passed)**.
 
 - **SIGNUP 18+ INDIAN REGULATORY AGE GATE & LOGIN UI CLEANUP (COMPLETE & VERIFIED LOCALLY - 2026-12-15):**
   - **Removed Anti-Bot Banner (`LoginPage.tsx`):** Removed `"Real-time Anti-Bot & Email Authenticity Protected"` text from the Login & Registration footer while preserving Privacy Policy & Terms links.
