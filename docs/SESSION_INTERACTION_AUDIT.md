@@ -7024,3 +7024,22 @@ PermissionError: [Errno 13] Permission denied: '/etc/nginx/conf.d/stockai.conf'"
 - **Verification (Post-Final-Edit):** `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), and `vite build` (`2005` modules in `17.96s`) all exited `0`.
 - **Next Safe Step:**
   - User runs local `git commit`/`git push` and Oracle Cloud VM `git pull` + Docker rebuild (`frontend`).
+
+
+### Session Entry 163
+- **Timestamp:** 2026-12-21 10:25 IST
+- **User Prompt Summary:** Asked why only the 3 All-India categories shortlist BUYs while the other 10 categories only scan 7–10 stocks and show mostly HOLD/SELL; requested full-sector scanning funnelled down to the best 3–5 profitable setups per category to fix low win rate / Cycle #3 losses (`/goal`).
+- **Root Causes & Fixes:**
+  - Added `SECTOR_DB_FILTERS` + optional `sector_filter`, `seed_symbols`, `meta_out` kwargs on `BhavcopyService.run_local_vectorized_funnel()` (`0` extra external API calls, backward-compatible 2-tuple return) so all 10 sectors scan 100% of active DB sector matches in NumPy.
+  - Fixed `SCREENER_TO_SECTOR_INDEX` mismatch in `regime_engine.py` (`"Automotive & Ancillaries": "^CNXAUTO"`, `"Energy & Utilities": "^CNXENERGY"`).
+  - Expanded `SECTOR_UNIVERSES` (keeping exactly 11 keys) from 7–10 to 20–30 liquid NSE tickers per sector (incl. `ENGINERSIN.NS`, no `TATAMOTORS`/`LTIM`), routed all 10 sector/cap categories through the local Bhavcopy funnel (`limit=30`, `<= 1` Fyers bulk quote call), fixed self-vetoing R:R geometry (`2.0x` vs `>= 2.2x`, `max_11d_gain` aligned without inflating unreachable targets, calm Large-Cap standard upside floors `6.0%`/`4.5%`), enforced **`MAX_BUY_SHORTLIST = 5`** across all 14 categories ranked by profit quality, added `veto_breakdown` + `sector_universe_total` + `stage2_shortlisted` + `raw_buy_candidates` + top-level `macro_regime`/`quant_regime`, and gated `auto_catalog` against `SEVERE_CRASH` / `BEAR_DISTRIBUTION` and weak `CHOP_RANGE` trades.
+  - Updated `SwingScreenerPage.tsx` dropdown labels (`All → Top 5`), fixed Macro Gate banner binding, and rendered Funnel Pipeline + Veto Breakdown badges.
+  - Added `backend/tests/test_sector_funnel_and_top5_shortlist.py` (4 tests incl. SQLite DB filter test) and updated `test_bhavcopy_funnel_and_privacy.py` (`ALL_LIQUID_INDIA` cap `5`, `raw_buy_candidates == 12`).
+- **11-Trading-Day Zero-Lookahead Walk-Forward Validation (`115/115` real Yahoo daily series, latest `2026-12-21`):**
+  - Window 1 (`2026-12-04 -> 2026-12-21`, `CHOP_RANGE`, VIX `15.06`): `OLD` `46` (`63.0%` WR, `+0.66%` avg, `PF 1.53x`) vs `NEW` `0` (cash preserved).
+  - Window 2 (`2026-11-27 -> 2026-12-14`, `CHOP_RANGE`, VIX `16.55`): `OLD` `46` (`73.9%` WR, `+1.44%` avg, `PF 2.67x`) vs `NEW` `0` (cash preserved).
+  - Window 3 (`2026-11-19 -> 2026-12-07`, `BULL_TREND`, VIX `16.11`): `OLD` `45` (`62.2%` WR, `+0.33%` avg, `PF 1.23x`) vs `NEW` **`5` (`80.0%` WR, `+4.32%` avg, `PF 6.15x`)**.
+  - Aggregate: `OLD` `137` (`66.4%` WR, `+0.81%`, `PF 1.69x`) vs `NEW` **`5` (`80.0%` WR, `+4.32%` avg, `PF 6.15x`)**.
+- **Verification (Post-Final-Edit):** Backend `py_compile` exit `0`, targeted pytest suites + uncontended 1,500-stock funnel benchmark + `test_phase4_evals.py` (`2 passed`) green (`1` pre-existing hardcoded-date drift in `test_high_profit_funnel_and_corp_actions.py:501`: `2026-11-27` >11D ago -> `DAY_11_EXIT`). Frontend `tsc --noEmit`, `eslint`, `vitest run` (`43 passed`), `vite build` (`2005` modules in `34.71s`) all exited `0`.
+- **Next Safe Step:**
+  - User runs local `git add` / `git commit` / `git push origin main` and Oracle Cloud VM `git pull` + Docker rebuild (`backend`, `celery_worker`, `celery_beat`, `frontend`) + volatile Redis cache clear + eval verification.
