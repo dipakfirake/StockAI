@@ -378,7 +378,9 @@ async def test_all_liquid_india_screener_uses_single_bulk_quote_and_zero_candle_
     assert all(s in ("^NSEI", "^INDIAVIX") for s in fetch_candles_calls)
     assert groq_mock.await_count == 0
     assert res["total_scanned"] == 12
-    assert len(res["buy_stocks"]) == 12
+    assert res["summary"]["raw_buy_candidates"] == 12
+    assert res["summary"]["buy_shortlist_cap"] == 5
+    assert len(res["buy_stocks"]) == 5
     assert res["buy_stocks"][0]["delivery_pct"] == 52.0
 
 

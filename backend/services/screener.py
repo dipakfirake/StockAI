@@ -28,7 +28,8 @@ from backend.services.ai_engine import ai_engine_service
 
 logger = get_logger(__name__)
 
-# Sector Universes for targeted market screening
+# Sector Universes for targeted market screening (exactly 11 canonical keys; Stage 1-2 Bhavcopy funnel
+# scans 100% of matching active stocks in PostgreSQL and falls back to these expanded liquid rosters)
 SECTOR_UNIVERSES: dict[str, list[str]] = {
     "NIFTY_50": [
         "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
@@ -44,45 +45,79 @@ SECTOR_UNIVERSES: dict[str, list[str]] = {
     ],
     "BANKING": [
         "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "KOTAKBANK.NS", "AXISBANK.NS",
-        "INDUSINDBK.NS", "AUBANK.NS", "BANDHANBNK.NS", "BANKBARODA.NS", "PNB.NS"
+        "INDUSINDBK.NS", "AUBANK.NS", "BANDHANBNK.NS", "BANKBARODA.NS", "PNB.NS",
+        "CANBK.NS", "UNIONBANK.NS", "INDIANB.NS", "BANKINDIA.NS", "FEDERALBNK.NS",
+        "IDFCFIRSTB.NS", "RBLBANK.NS", "KARURVYSYA.NS", "BAJFINANCE.NS", "BAJAJFINSV.NS",
+        "JIOFIN.NS", "SHRIRAMFIN.NS", "CHOLAFIN.NS", "MUTHOOTFIN.NS", "RECLTD.NS",
+        "PFC.NS", "HDFCLIFE.NS", "SBILIFE.NS", "ICICIPRULI.NS", "ICICIGI.NS",
     ],
     "IT": [
         "TCS.NS", "INFY.NS", "HCLTECH.NS", "WIPRO.NS", "TECHM.NS",
-        "LTM.NS", "COFORGE.NS", "PERSISTENT.NS"
+        "LTM.NS", "COFORGE.NS", "PERSISTENT.NS", "MPHASIS.NS", "LTTS.NS",
+        "OFSS.NS", "TATAELXSI.NS", "KPITTECH.NS", "BSOFT.NS", "CYIENT.NS",
+        "ZENSARTECH.NS", "SONATSOFTW.NS", "HAPPSTMNDS.NS", "INTELLECT.NS", "NEWGEN.NS",
+        "MASTEK.NS", "TANLA.NS",
     ],
     "AUTO": [
-        "TMPV.NS", "TMCV.NS", "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS",
-        "HEROMOTOCO.NS", "TVSMOTOR.NS", "ASHOKLEY.NS"
+        "TMPV.NS", "TMCV.NS", "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS",
+        "EICHERMOT.NS", "HEROMOTOCO.NS", "TVSMOTOR.NS", "ASHOKLEY.NS", "ESCORTS.NS",
+        "MOTHERSON.NS", "BOSCHLTD.NS", "BHARATFORG.NS", "BALKRISIND.NS", "MRF.NS",
+        "APOLLOTYRE.NS", "CEATLTD.NS", "EXIDEIND.NS", "ARE&M.NS", "ENDURANCE.NS",
+        "UNOMINDA.NS", "SONACOMS.NS", "TIINDIA.NS", "SUNDRMFAST.NS",
     ],
     "PHARMA": [
         "SUNPHARMA.NS", "DRREDDY.NS", "CIPLA.NS", "DIVISLAB.NS", "APOLLOHOSP.NS",
-        "LUPIN.NS", "AUROPHARMA.NS"
+        "LUPIN.NS", "AUROPHARMA.NS", "TORNTPHARM.NS", "ALKEM.NS", "BIOCON.NS",
+        "GLENMARK.NS", "ZYDUSLIFE.NS", "LAURUSLABS.NS", "SYNGENE.NS", "IPCALAB.NS",
+        "MAXHEALTH.NS", "FORTIS.NS", "LALPATHLAB.NS", "METROPOLIS.NS", "ABBOTINDIA.NS",
+        "AJANTPHARM.NS", "NATCOPHARM.NS", "GRANULES.NS", "JUBLPHARMA.NS",
     ],
     "ENERGY": [
         "RELIANCE.NS", "NTPC.NS", "POWERGRID.NS", "ONGC.NS", "BPCL.NS",
-        "COALINDIA.NS", "IOC.NS", "GAIL.NS"
+        "COALINDIA.NS", "IOC.NS", "GAIL.NS", "HINDPETRO.NS", "TATAPOWER.NS",
+        "ADANIPOWER.NS", "ADANIGREEN.NS", "JSWENERGY.NS", "NHPC.NS", "SJVN.NS",
+        "TORNTPOWER.NS", "CESC.NS", "IEX.NS", "PETRONET.NS", "IGL.NS",
+        "MGL.NS", "GUJGASLTD.NS", "OIL.NS", "ENGINERSIN.NS",
     ],
     "FMCG": [
         "ITC.NS", "HINDUNILVR.NS", "NESTLEIND.NS", "BRITANNIA.NS", "TATACONSUM.NS",
-        "DABUR.NS", "MARICO.NS", "GODREJCP.NS"
+        "DABUR.NS", "MARICO.NS", "GODREJCP.NS", "COLPAL.NS", "PIDILITIND.NS",
+        "VBL.NS", "UNITDSPR.NS", "UBL.NS", "EMAMILTD.NS", "BIKAJI.NS",
+        "PGHH.NS", "RADICO.NS", "JYOTHYLAB.NS", "JUBLFOOD.NS", "TRENT.NS",
+        "TITAN.NS", "ASIANPAINT.NS", "BERGEPAINT.NS", "DMART.NS",
     ],
     "METAL": [
-        "TATASTEEL.NS", "JSWSTEEL.NS", "HINDALCO.NS", "VEDL.NS",
-        "JINDALSTEL.NS", "NMDC.NS", "NATIONALUM.NS"
+        "TATASTEEL.NS", "JSWSTEEL.NS", "HINDALCO.NS", "VEDL.NS", "JINDALSTEL.NS",
+        "NMDC.NS", "NATIONALUM.NS", "SAIL.NS", "HINDZINC.NS", "APLAPOLLO.NS",
+        "RATNAMANI.NS", "WELCORP.NS", "JINDALSAW.NS", "MOIL.NS", "JSL.NS",
+        "GRAVITA.NS", "SHYAMMETL.NS", "MAHSEAMLES.NS", "HINDCOPPER.NS", "COALINDIA.NS",
     ],
     "MID_CAP": [
         "POLYCAB.NS", "DIXON.NS", "PERSISTENT.NS", "COFORGE.NS", "CAMS.NS",
-        "FEDERALBNK.NS", "BEL.NS", "CUMMINSIND.NS", "GODREJPROP.NS", "PIIND.NS"
+        "FEDERALBNK.NS", "BEL.NS", "CUMMINSIND.NS", "GODREJPROP.NS", "PIIND.NS",
+        "ASTRAL.NS", "SUPREMEIND.NS", "VOLTAS.NS", "BLUESTARCO.NS", "SRF.NS",
+        "DEEPAKNTR.NS", "NAVINFLUOR.NS", "AARTIIND.NS", "LTTS.NS", "MPHASIS.NS",
+        "CONCOR.NS", "BHEL.NS", "HAL.NS", "MAZDOCK.NS", "COCHINSHIP.NS",
+        "SOLARINDS.NS", "PRESTIGE.NS", "OBEROIRLTY.NS",
     ],
     "SMALL_CAP": [
-        "SUZLON.NS", "CDSL.NS", "BSE.NS", "ANGELONE.NS", "MAZDOCK.NS",
-        "KAYNES.NS", "KALYANKJIL.NS", "RBLBANK.NS", "BSOFT.NS", "ZENTEC.NS"
+        "SUZLON.NS", "CDSL.NS", "BSE.NS", "ANGELONE.NS", "KAYNES.NS",
+        "KALYANKJIL.NS", "RBLBANK.NS", "BSOFT.NS", "ZENTEC.NS", "CYIENT.NS",
+        "KEI.NS", "RRKABEL.NS", "DATAPATTNS.NS", "TEJASNET.NS", "CREDITACC.NS",
+        "KARURVYSYA.NS", "CHAMBLFERT.NS", "DEEPAKFERT.NS", "GNFC.NS", "NBCC.NS",
+        "RVNL.NS", "IRFC.NS", "HUDCO.NS", "KPIL.NS", "KEC.NS", "INOXWIND.NS",
     ],
     "MICRO_CAP": [
         "HFCL.NS", "RAILTEL.NS", "RITES.NS", "SOUTHBANK.NS", "UJJIVANSFB.NS",
         "MMTC.NS", "IFCI.NS", "JKTYRE.NS", "GPPL.NS", "GABRIEL.NS",
-    ]
+        "NCC.NS", "IRCON.NS", "IOB.NS", "UCOBANK.NS", "CENTRALBK.NS",
+        "MAHABANK.NS", "J&KBANK.NS", "EQUITASBNK.NS", "FIVESTAR.NS", "PRAJIND.NS",
+        "TRITURBINE.NS", "GESHIP.NS",
+    ],
 }
+
+# Strict cap on shortlisted BUY setups per scan category (0..5 highest-conviction setups only)
+MAX_BUY_SHORTLIST = 5
 
 # Default highly liquid Nifty universe
 NIFTY_UNIVERSE = SECTOR_UNIVERSES["NIFTY_50"]
@@ -644,8 +679,9 @@ class ScreenerService:
         rate limits & event loop never choke.
         """
         norm_sector = sector.upper().replace(" ", "_") if sector else "DEFAULT"
+        user_passed_symbols = bool(symbols)
         is_high_profit_sector = norm_sector in ("ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER")
-        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER") and not symbols
+        is_full_market_funnel = norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER") and not user_passed_symbols
         if not symbols:
             if norm_sector in ("ALL_LIQUID_INDIA", "ALL_INDIA_HIGH_PROFIT", "ALL_INDIA_STRICT_PRETRIGGER"):
                 # Keep initial placeholder estimate compact while Stage 1-2 funnel shortlists top candidates
@@ -702,7 +738,9 @@ class ScreenerService:
 
             prefetched_candles_map: dict[str, list[dict]] = {}
             delivery_meta_map: dict[str, dict] = {}
+            funnel_meta_out: dict[str, Any] = {}
             target_symbols = list(symbols)
+            is_sector_funnel = (not user_passed_symbols) and (norm_sector in SECTOR_UNIVERSES) and (norm_sector != "NIFTY_50")
 
             if is_full_market_funnel:
                 funnel_cap = 50 if is_high_profit_sector else 45
@@ -720,7 +758,11 @@ class ScreenerService:
                     from backend.data.ingestion.bhavcopy_service import bhavcopy_service
                     funnel_mode = "HIGH_PROFIT_NEAR_BEST_BUY" if is_high_profit_sector else "LIQUID_MOMENTUM"
                     shortlisted, prefetched_candles_map = await asyncio.wait_for(
-                        bhavcopy_service.run_local_vectorized_funnel(limit=funnel_cap, mode=funnel_mode),
+                        bhavcopy_service.run_local_vectorized_funnel(
+                            limit=funnel_cap,
+                            mode=funnel_mode,
+                            meta_out=funnel_meta_out,
+                        ),
                         timeout=10.0,
                     )
                     if len(shortlisted) >= 10:
@@ -731,6 +773,35 @@ class ScreenerService:
                 except Exception as funnel_err:
                     logger.debug(f"Bhavcopy local funnel unavailable ({funnel_err}); falling back to multi-sector universe.")
                     target_symbols = ScreenerService.get_all_sector_symbols()[:funnel_cap]
+            elif is_sector_funnel:
+                sector_cap = 30
+                await _notify_progress(0, sector_cap, stage=f"Running full-sector Bhavcopy funnel ({norm_sector})", pct=8)
+                try:
+                    from backend.data.ingestion.bhavcopy_service import bhavcopy_service
+                    shortlisted, prefetched_candles_map = await asyncio.wait_for(
+                        bhavcopy_service.run_local_vectorized_funnel(
+                            limit=sector_cap,
+                            min_price=20.0,
+                            min_turnover_cr=1.0 if norm_sector == "MICRO_CAP" else 2.0,
+                            mode="HIGH_PROFIT_NEAR_BEST_BUY",
+                            sector_filter=norm_sector,
+                            seed_symbols=list(symbols),
+                            meta_out=funnel_meta_out,
+                        ),
+                        timeout=8.0,
+                    )
+                    if len(shortlisted) >= 5:
+                        target_symbols = [item["symbol"] for item in shortlisted]
+                        delivery_meta_map = {item["symbol"]: item for item in shortlisted}
+                    else:
+                        target_symbols = list(symbols)[:sector_cap]
+                        prefetched_candles_map = await asyncio.wait_for(
+                            bhavcopy_service.prefetch_local_daily_candles(target_symbols, min_bars=120, max_stale_days=5),
+                            timeout=3.0,
+                        )
+                except Exception as sec_funnel_err:
+                    logger.debug(f"Sector Bhavcopy funnel unavailable for {norm_sector} ({sec_funnel_err}); using expanded canonical roster.")
+                    target_symbols = list(symbols)[:sector_cap]
             elif target_symbols:
                 try:
                     from backend.data.ingestion.bhavcopy_service import bhavcopy_service
@@ -948,6 +1019,67 @@ class ScreenerService:
             hold_stocks = [r for r in all_results if r.get("action") == "HOLD"]
             tracker.record("raw_buy_signals", len(buy_stocks))
 
+            def _classify_veto_bucket(item: dict) -> str:
+                tp = item.get("trade_plan") or {}
+                reason_txt = str(
+                    item.get("buy_veto_reason")
+                    or tp.get("best_buy_eligibility_reason")
+                    or tp.get("entry_advice")
+                    or ""
+                ).lower()
+                if not reason_txt or "range-bound" in reason_txt or "consolidation" in reason_txt:
+                    return "LOW_CONVICTION"
+                if any(k in reason_txt for k in ("crash", "chop_range", "bear_distribution", "macro")):
+                    return "CHOP_MACRO"
+                if "sector index gate" in reason_txt or "rrg" in reason_txt or "lagging" in reason_txt:
+                    return "SECTOR_RRG"
+                if "chartist" in reason_txt or "bearish pattern" in reason_txt or "resistance ceiling" in reason_txt:
+                    return "CHARTIST"
+                if any(k in reason_txt for k in ("over-extended", "exhaustion", "rsi ", "falling-knife", "intraday selloff")):
+                    return "OVERBOUGHT_EXTENDED"
+                if any(k in reason_txt for k in ("no-chase", "already ran", "payoff", "trigger", "low_payoff")):
+                    return "NO_CHASE"
+                if any(k in reason_txt for k in ("expectancy", "win prob", "r:r", "risk-reward", "physics")):
+                    return "EV_WINPROB_RR"
+                if any(k in reason_txt for k in ("200-ema", "50-ema", "ema cross", "downtrend", "adx", "ml ensemble")):
+                    return "TREND_EMA"
+                if "earnings" in reason_txt or "blackout" in reason_txt:
+                    return "EARNINGS_BLACKOUT"
+                if any(k in reason_txt for k in ("advisory", "ca/security", "forensic", "surveillance", "t2t")):
+                    return "FUNDAMENTAL_ADVISORY"
+                if any(k in reason_txt for k in ("data integrity", "spike", "liquidity", "circuit-lock")):
+                    return "DATA_HYGIENE"
+                return "LOW_CONVICTION"
+
+            def _buy_profit_quality_key(item: dict) -> tuple:
+                tp = item.get("trade_plan") or {}
+                ev_p = float(tp.get("expected_value_pct") or item.get("expected_value_pct") or 0.0)
+                win_p = float(tp.get("calibrated_win_prob") or item.get("calibrated_win_prob") or 0.0)
+                rr_p = float(tp.get("reward_to_risk") or 0.0)
+                hp_score = float(item.get("high_profit_rank_score") or item.get("total_score") or 0.0)
+                ch_delta = float((item.get("chartist") or {}).get("chartist_score_delta") or 0.0)
+                tot_sc = float(item.get("total_score") or 0.0)
+                composite = (
+                    (ev_p * 4.0)
+                    + (win_p * 30.0)
+                    + (hp_score * 0.35)
+                    + (ch_delta * 1.5)
+                    + (rr_p * 2.5)
+                    + (tot_sc * 0.25)
+                )
+                return (
+                    bool(item.get("is_below_best_buy")) if is_high_profit_sector else False,
+                    bool(tp.get("best_buy_eligible")) if is_high_profit_sector else False,
+                    (str(tp.get("best_buy_eligibility_mode") or "") == "BREAKOUT_TRIGGER") if is_high_profit_sector else False,
+                    composite,
+                )
+
+            veto_breakdown: dict[str, int] = {}
+            for h_item in hold_stocks:
+                bucket = _classify_veto_bucket(h_item)
+                veto_breakdown[bucket] = veto_breakdown.get(bucket, 0) + 1
+
+            raw_buy_candidates = 0
             if is_high_profit_sector:
                 strict_pretrigger_mode = (norm_sector == "ALL_INDIA_STRICT_PRETRIGGER")
 
@@ -982,6 +1114,7 @@ class ScreenerService:
 
                 if macro_info.get("crash_lock_active"):
                     buy_stocks = []
+                    veto_breakdown["CHOP_MACRO"] = veto_breakdown.get("CHOP_MACRO", 0) + len(all_results)
                     tracker.zero_stock_reason = macro_info.get("zero_stock_reason")
                 else:
                     buy_stocks = [r for r in buy_stocks if _is_healthy_best_buy_setup(r)]
@@ -990,17 +1123,11 @@ class ScreenerService:
                             "Zero BUY picks qualified strict Pre-Trigger Best Buy & Risk-Reward constraints today; cash preserved."
                         )
 
-                tracker.record("strict_pretrigger_final", len(buy_stocks))
-                buy_stocks.sort(
-                    key=lambda x: (
-                        bool(x.get("is_below_best_buy")),
-                        bool((x.get("trade_plan") or {}).get("best_buy_eligible")),
-                        str((x.get("trade_plan") or {}).get("best_buy_eligibility_mode") or "") == "BREAKOUT_TRIGGER",
-                        float(x.get("high_profit_rank_score") or x.get("total_score") or 0.0),
-                    ),
-                    reverse=True,
-                )
-                buy_stocks = buy_stocks[:50]
+                raw_buy_candidates = len(buy_stocks)
+                tracker.record("strict_pretrigger_final", raw_buy_candidates)
+                buy_stocks.sort(key=_buy_profit_quality_key, reverse=True)
+                buy_stocks = buy_stocks[:MAX_BUY_SHORTLIST]
+                tracker.record("top5_buy_shortlist", len(buy_stocks))
                 hold_stocks.sort(key=lambda x: float(x.get("high_profit_rank_score") or x.get("total_score") or 0.0), reverse=True)
                 sell_stocks.sort(key=lambda x: x.get("total_score", 0))
                 all_results = sorted(
@@ -1012,31 +1139,40 @@ class ScreenerService:
                     ),
                     reverse=True,
                 )[:50]
-                top_setups = [r for r in all_results if float(r.get("total_score", 0) or 0) >= 65][:50]
+                top_setups = [r for r in buy_stocks if float(r.get("total_score", 0) or 0) >= 65] or [r for r in all_results if float(r.get("total_score", 0) or 0) >= 65][:MAX_BUY_SHORTLIST]
             else:
                 if macro_info.get("crash_lock_active"):
                     buy_stocks = []
+                    veto_breakdown["CHOP_MACRO"] = veto_breakdown.get("CHOP_MACRO", 0) + len(all_results)
                     tracker.zero_stock_reason = macro_info.get("zero_stock_reason")
                 else:
-                    buy_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
+                    buy_stocks.sort(key=_buy_profit_quality_key, reverse=True)
                     if not buy_stocks:
                         tracker.zero_stock_reason = (
                             "Zero BUY picks qualified strict Profit-First (Win Prob >= 54%, EV >= +2.5%, R:R >= 2.2, No-Chase) constraints today; capital preserved."
                         )
-                tracker.record("strict_pretrigger_final", len(buy_stocks))
+                raw_buy_candidates = len(buy_stocks)
+                tracker.record("strict_pretrigger_final", raw_buy_candidates)
+                buy_stocks = buy_stocks[:MAX_BUY_SHORTLIST]
+                tracker.record("top5_buy_shortlist", len(buy_stocks))
                 sell_stocks.sort(key=lambda x: x.get("total_score", 0))
                 hold_stocks.sort(key=lambda x: x.get("total_score", 0), reverse=True)
-                all_results.sort(key=lambda x: x.get("total_score", 0), reverse=True)
-                top_setups = [r for r in all_results if r.get("total_score", 0) >= 65]
+                all_results.sort(key=lambda x: (x.get("action") == "BUY", float(x.get("total_score", 0) or 0)), reverse=True)
+                top_setups = [r for r in buy_stocks if float(r.get("total_score", 0) or 0) >= 65]
 
             buy_gains = [r["trade_plan"]["expected_gain_pct"] for r in buy_stocks if r.get("trade_plan") and r["trade_plan"].get("expected_gain_pct")]
             buy_rrs = [r["trade_plan"]["reward_to_risk"] for r in buy_stocks if r.get("trade_plan") and r["trade_plan"].get("reward_to_risk")]
             sell_drops = [r["trade_plan"]["expected_gain_pct"] for r in sell_stocks if r.get("trade_plan") and r["trade_plan"].get("expected_gain_pct")]
             below_best_buy_count = sum(1 for r in all_results if r.get("is_below_best_buy"))
             funnel_meta = tracker.to_summary()
+            sector_universe_total = int(funnel_meta_out.get("sector_universe_total") or max(len(symbols or []), len(target_symbols)))
 
             summary = {
                 "total_scanned": len(target_symbols),
+                "sector_universe_total": sector_universe_total,
+                "stage2_shortlisted": len(target_symbols),
+                "raw_buy_candidates": raw_buy_candidates,
+                "buy_shortlist_cap": MAX_BUY_SHORTLIST,
                 "valid_results": len(all_results),
                 "buy_count": len(buy_stocks),
                 "sell_count": len(sell_stocks),
@@ -1058,11 +1194,14 @@ class ScreenerService:
                 "zero_stock_reason": funnel_meta["zero_stock_reason"],
                 "funnel_stages": funnel_meta["stages"],
                 "cap_breakdown": funnel_meta["cap_breakdown"],
+                "veto_breakdown": dict(sorted(veto_breakdown.items(), key=lambda kv: kv[1], reverse=True)),
             }
 
             output = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "sector": norm_sector,
+                "macro_regime": funnel_meta["macro_regime"],
+                "quant_regime": macro_info.get("quant_regime", "BULL_TREND"),
                 "total_scanned": len(target_symbols),
                 "stocks_scanned": len(target_symbols),
                 "setups_found": len(top_setups),
@@ -1074,9 +1213,20 @@ class ScreenerService:
                 "all_results": all_results,
             }
 
-            if buy_stocks and force_refresh:
-                elite_buys = [s for s in buy_stocks if float(s.get("total_score", 0.0) or 0.0) >= 78.0]
-                elite_buys.sort(key=lambda s: float(s.get("total_score", 0.0) or 0.0), reverse=True)
+            q_reg_upper = str(macro_info.get("quant_regime") or "").upper()
+            m_reg_upper = str(funnel_meta["macro_regime"] or "").upper()
+            allow_catalog = m_reg_upper not in ("SEVERE_CRASH",) and q_reg_upper not in ("BEAR_DISTRIBUTION",)
+            if buy_stocks and force_refresh and allow_catalog:
+                if q_reg_upper == "CHOP_RANGE":
+                    elite_buys = [
+                        s for s in buy_stocks
+                        if float(s.get("total_score", 0.0) or 0.0) >= 82.0
+                        and float(s.get("calibrated_win_prob", 0.0) or 0.0) >= 0.60
+                        and float(s.get("expected_value_pct", 0.0) or 0.0) >= 3.2
+                    ]
+                else:
+                    elite_buys = [s for s in buy_stocks if float(s.get("total_score", 0.0) or 0.0) >= 78.0]
+                elite_buys.sort(key=_buy_profit_quality_key, reverse=True)
                 capped_elite_buys = elite_buys[:3]
                 if capped_elite_buys:
                     async def _auto_catalog_screener_buys(stocks_to_catalog):
@@ -1823,7 +1973,8 @@ class ScreenerService:
                 r2_candidates = [fib_1272, optimal_entry_price + (2.0 * atr_safe)]
                 if optimal_entry_price < bb_upper <= optimal_entry_price * 1.45:
                     r2_candidates.append(bb_upper)
-                r2 = min(optimal_entry_price + (2.3 * risk_amount), max(r2_candidates))
+                rr_target_mult = max(2.2, float((regime_ctx or {}).get("min_rr_floor") or 0.0))
+                r2 = min(optimal_entry_price + (max(2.6, rr_target_mult + 0.15) * risk_amount), max(r2_candidates))
 
                 fib_1618 = swing_high_safe + (0.618 * swing_range)
                 r3 = max(fib_1618, r2 + (1.5 * atr_safe))
@@ -1838,11 +1989,12 @@ class ScreenerService:
                     raw_target = r2
 
                 # 4. Realistic 11-Day Holding Horizon Feasibility Constraint
-                min_rr_target = optimal_entry_price + (2.0 * risk_amount)
-                raw_target = max(raw_target, min_rr_target)
-
-                max_11d_gain = max(optimal_entry_price * 0.040, min(optimal_entry_price * 0.14, 3.6 * atr_safe))
+                # Align target builder with runtime R:R floor (`>= 2.2:1` / regime floor), never inflating past realistic 11-day ATR ceiling.
+                max_11d_gain = max(optimal_entry_price * 0.040, min(optimal_entry_price * 0.15, 3.8 * atr_safe))
                 min_11d_gain = max(optimal_entry_price * 0.025, 1.8 * atr_safe)
+                min_rr_dist = rr_target_mult * risk_amount
+                if min_rr_dist <= max_11d_gain:
+                    raw_target = max(raw_target, optimal_entry_price + min_rr_dist)
 
                 target_gain_dist = raw_target - optimal_entry_price
                 if target_gain_dist > max_11d_gain:
@@ -1852,9 +2004,9 @@ class ScreenerService:
                 else:
                     target = round(raw_target, 2)
 
-                # Maintain asymmetric risk:reward threshold >= 2.0:1 (always <= 22% given clamped risk)
-                if (target - optimal_entry_price) < (2.0 * risk_amount):
-                    target = round(optimal_entry_price + (2.0 * risk_amount), 2)
+                # Only lift to `rr_target_mult` when feasible within the 11-day ATR ceiling (otherwise let R:R gate honestly veto to HOLD).
+                if min_rr_dist <= max_11d_gain and (target - optimal_entry_price) < min_rr_dist:
+                    target = round(optimal_entry_price + min_rr_dist, 2)
 
                 t2 = target
                 t1 = round(optimal_entry_price + t1_fraction * (t2 - optimal_entry_price), 2)
@@ -2110,8 +2262,8 @@ class ScreenerService:
                     stop_loss=stop_loss,
                     entry_type=entry_type,
                     expected_value_pct=float(risk_final["expected_value_pct"]),
-                    min_breakout_upside_pct=7.5 if cap_segment == "LARGE_CAP" else 9.0,
-                    min_discount_upside_pct=5.5 if cap_segment == "LARGE_CAP" else 7.5,
+                    min_breakout_upside_pct=6.0 if cap_segment == "LARGE_CAP" else 7.5,
+                    min_discount_upside_pct=4.5 if cap_segment == "LARGE_CAP" else 6.0,
                     strict_no_chase=True,
                 )
                 trade_plan_payload["best_buy_eligibility_mode"] = bb_eval.mode
@@ -2167,6 +2319,7 @@ class ScreenerService:
                 "name": info.get("name", symbol),
                 "sector": resolved_sec,
                 "action": action,
+                "buy_veto_reason": buy_veto_reason,
                 "total_score": round(total_score, 1),
                 "is_below_best_buy": is_below_best_buy,
                 "best_buy_gap_pct": best_buy_gap_pct,

@@ -95,10 +95,15 @@ interface ScreenerResponse {
   timestamp: string
   sector: string
   macro_regime?: string
+  quant_regime?: string
   stocks_scanned: number
   setups_found: number
   summary: {
     total_scanned: number
+    sector_universe_total?: number
+    stage2_shortlisted?: number
+    raw_buy_candidates?: number
+    buy_shortlist_cap?: number
     valid_results: number
     buy_count: number
     sell_count: number
@@ -108,6 +113,11 @@ interface ScreenerResponse {
     avg_sell_drop_pct: number
     top_buy_pick: string | null
     top_sell_pick: string | null
+    macro_regime?: string
+    quant_regime?: string
+    crash_lock_active?: boolean
+    zero_stock_reason?: string | null
+    veto_breakdown?: Record<string, number>
   }
   buy_stocks: SwingStock[]
   sell_stocks: SwingStock[]
@@ -116,21 +126,35 @@ interface ScreenerResponse {
   all_results: SwingStock[]
 }
 
+const VETO_BUCKET_LABELS: Record<string, string> = {
+  CHOP_MACRO: 'Macro / Chop',
+  SECTOR_RRG: 'Sector RRG',
+  CHARTIST: 'Chartist',
+  OVERBOUGHT_EXTENDED: 'Overbought',
+  EV_WINPROB_RR: 'EV / Win% / R:R',
+  NO_CHASE: 'No-Chase',
+  TREND_EMA: 'EMA Trend',
+  FUNDAMENTAL_ADVISORY: 'Advisory / Surv.',
+  EARNINGS_BLACKOUT: 'Earnings',
+  DATA_HYGIENE: 'Data / Liquidity',
+  LOW_CONVICTION: 'Low Conviction',
+}
+
 const SECTOR_OPTIONS = [
-  { id: 'ALL_INDIA_STRICT_PRETRIGGER', label: 'Pre-Trigger Best Buy Strict (All India)' },
-  { id: 'ALL_INDIA_HIGH_PROFIT', label: 'Best Entry & High Profit (All India)' },
-  { id: 'ALL_LIQUID_INDIA', label: 'All NSE & BSE Liquid (Funnel)' },
-  { id: 'NIFTY_50', label: 'Nifty 50 (Benchmark 50)' },
-  { id: 'BANKING', label: 'Banking & Financials (10)' },
-  { id: 'IT', label: 'IT & Technology (8)' },
-  { id: 'AUTO', label: 'Automotive & Ancillaries (9)' },
-  { id: 'PHARMA', label: 'Pharma & Healthcare (7)' },
-  { id: 'ENERGY', label: 'Energy & Utilities (8)' },
-  { id: 'FMCG', label: 'FMCG & Consumer (8)' },
-  { id: 'METAL', label: 'Metals & Mining (7)' },
-  { id: 'MID_CAP', label: 'Midcap Growth (10)' },
-  { id: 'SMALL_CAP', label: 'Smallcap Momentum (10)' },
-  { id: 'MICRO_CAP', label: 'Microcap Selective (>= ₹1 Cr)' },
+  { id: 'ALL_INDIA_STRICT_PRETRIGGER', label: 'Pre-Trigger Best Buy Strict (All India → Top 5)' },
+  { id: 'ALL_INDIA_HIGH_PROFIT', label: 'Best Entry & High Profit (All India → Top 5)' },
+  { id: 'ALL_LIQUID_INDIA', label: 'All NSE & BSE Liquid (Funnel → Top 5)' },
+  { id: 'NIFTY_50', label: 'Nifty 50 (50 → Top 5)' },
+  { id: 'BANKING', label: 'Banking & Financials (All → Top 5)' },
+  { id: 'IT', label: 'IT & Technology (All → Top 5)' },
+  { id: 'AUTO', label: 'Automotive & Ancillaries (All → Top 5)' },
+  { id: 'PHARMA', label: 'Pharma & Healthcare (All → Top 5)' },
+  { id: 'ENERGY', label: 'Energy & Utilities (All → Top 5)' },
+  { id: 'FMCG', label: 'FMCG & Consumer (All → Top 5)' },
+  { id: 'METAL', label: 'Metals & Mining (All → Top 5)' },
+  { id: 'MID_CAP', label: 'Midcap Growth (All → Top 5)' },
+  { id: 'SMALL_CAP', label: 'Smallcap Momentum (All → Top 5)' },
+  { id: 'MICRO_CAP', label: 'Microcap Selective (>= ₹1 Cr → Top 5)' },
 ]
 
 export default function SwingScreenerPage() {
@@ -727,32 +751,61 @@ export default function SwingScreenerPage() {
       {activeCategory === 'EQUITY' && (
       <>
 
-      {data?.macro_regime && (
-        <div
-          className="card"
-          style={{
-            marginBottom: 12,
-            padding: '9px 14px',
-            borderLeft: `3px solid ${String(data.macro_regime).includes('BEAR') ? 'var(--color-bearish)' : String(data.macro_regime).includes('BULL') ? 'var(--color-bullish)' : 'var(--color-neutral)'}`,
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 8,
-            fontSize: 12,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontWeight: 700, color: 'var(--color-text-primary)' }}>Macro Gate:</span>
-            <span className="mono" style={{ fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
-              {data.macro_regime}
-            </span>
+      {(data?.macro_regime || data?.summary?.macro_regime) && (() => {
+        const activeMacro = data?.quant_regime || data?.summary?.quant_regime || data?.macro_regime || data?.summary?.macro_regime || ''
+        const universeTotal = data?.summary?.sector_universe_total ?? data?.summary?.total_scanned ?? 0
+        const stage2Cnt = data?.summary?.stage2_shortlisted ?? data?.summary?.total_scanned ?? 0
+        const rawBuys = data?.summary?.raw_buy_candidates ?? data?.summary?.buy_count ?? 0
+        const finalCap = data?.summary?.buy_shortlist_cap ?? 5
+        const vetoEntries = Object.entries(data?.summary?.veto_breakdown || {}).filter(([, c]) => c > 0).slice(0, 5)
+        return (
+          <div
+            className="card"
+            style={{
+              marginBottom: 12,
+              padding: '9px 14px',
+              borderLeft: `3px solid ${String(activeMacro).includes('BEAR') || String(activeMacro).includes('CRASH') ? 'var(--color-bearish)' : String(activeMacro).includes('BULL') ? 'var(--color-bullish)' : 'var(--color-neutral)'}`,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 700, color: 'var(--color-text-primary)' }}>Macro Gate:</span>
+              <span className="mono" style={{ fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)' }}>
+                {activeMacro}
+              </span>
+              <span style={{ color: 'var(--color-text-muted)' }}>
+                Funnel: <strong className="mono" style={{ color: 'var(--color-text-primary)' }}>{universeTotal}</strong> → Stage-2 <strong className="mono" style={{ color: 'var(--color-text-primary)' }}>{stage2Cnt}</strong> → Qualified <strong className="mono" style={{ color: 'var(--color-text-primary)' }}>{rawBuys}</strong> → Top <strong className="mono" style={{ color: 'var(--color-bullish)' }}>{data?.summary?.buy_count ?? 0}/{finalCap}</strong>
+              </span>
+            </div>
+            {vetoEntries.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ color: 'var(--color-text-muted)', fontSize: 11 }}>Vetoed:</span>
+                {vetoEntries.map(([k, cnt]) => (
+                  <span
+                    key={k}
+                    className="mono"
+                    style={{
+                      fontSize: 11,
+                      padding: '1px 6px',
+                      borderRadius: 5,
+                      background: 'var(--color-bg-secondary)',
+                      border: '1px solid var(--color-border)',
+                      color: 'var(--color-text-secondary)',
+                    }}
+                  >
+                    {VETO_BUCKET_LABELS[k] || k}: {cnt}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
-          <span style={{ color: 'var(--color-text-muted)' }}>
-            Volatility-normalized 1% portfolio risk sizing enabled alongside ₹1L model
-          </span>
-        </div>
-      )}
+        )
+      })()}
 
       {/* Live Scan Progress Strip (shows real-time worker stage, stock counter & elapsed timer) */}
       {scanProgress !== null && (

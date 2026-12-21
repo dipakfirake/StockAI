@@ -28,7 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import httpx
 import numpy as np
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -654,6 +654,69 @@ def compute_split_adjustment_factor(db_prev_close: float, exchange_prev_close: f
 def _chunked(items: List[dict], size: int) -> Iterable[List[dict]]:
     for i in range(0, len(items), size):
         yield items[i : i + size]
+
+
+SECTOR_DB_FILTERS: Dict[str, Dict[str, Any]] = {
+    "BANKING": {
+        "keywords": ("bank", "financ", "nbfc", "insurance", "housing", "asset manage", "brok", "fintech", "lending", "credit", "capital market"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "IT": {
+        "keywords": ("information tech", "software", "it ", "computer", "digital", "saas", "bpo", "tech service", "consulting"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "AUTO": {
+        "keywords": ("auto", "vehicle", "motor", "tyre", "tire", "ancillar", "tractor", "battery", "two wheeler"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "PHARMA": {
+        "keywords": ("pharma", "health", "hospital", "diagnostic", "biotech", "drug", "medical", "life science"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "ENERGY": {
+        "keywords": ("energy", "power", "oil", "gas", "petroleum", "refin", "solar", "wind", "renewable", "utility", "coal", "electric"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "FMCG": {
+        "keywords": ("fmcg", "consumer", "food", "beverage", "personal care", "household", "tobacco", "retail", "apparel", "dairy", "paint"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "METAL": {
+        "keywords": ("metal", "steel", "iron", "alumin", "copper", "zinc", "mining", "mineral", "alloy", "pipe"),
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "MID_CAP": {
+        "market_cap_min": 50_000_000_000,   # ₹5,000 Cr
+        "market_cap_max": 250_000_000_000,  # ₹25,000 Cr
+        "turnover_min": 12.0,
+        "turnover_max": 180.0,
+        "min_price": 25.0,
+        "min_turnover_cr": 2.0,
+    },
+    "SMALL_CAP": {
+        "market_cap_min": 5_000_000_000,    # ₹500 Cr
+        "market_cap_max": 50_000_000_000,   # ₹5,000 Cr
+        "turnover_min": 3.0,
+        "turnover_max": 35.0,
+        "min_price": 20.0,
+        "min_turnover_cr": 2.0,
+    },
+    "MICRO_CAP": {
+        "market_cap_min": 0,
+        "market_cap_max": 5_000_000_000,    # < ₹500 Cr
+        "turnover_min": 1.0,
+        "turnover_max": 15.0,
+        "min_price": 20.0,
+        "min_turnover_cr": 1.0,
+    },
+}
 
 
 class BhavcopyService:
@@ -1431,15 +1494,73 @@ class BhavcopyService:
         min_turnover_cr: float = 2.0,
         min_bars: int = 60,
         mode: str = "LIQUID_MOMENTUM",
+        sector_filter: Optional[str] = None,
+        seed_symbols: Optional[List[str]] = None,
+        meta_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[dict], Dict[str, List[dict]]]:
         """
-        Stages 1 & 2 of the Full-Market NSE + BSE Funnel (ZERO external API calls):
-        - Stage 1: Narrow SQL liquidity filter on `stocks` (`last_close >= min_price`, `avg_turnover_cr >= min_turnover_cr`).
+        Stages 1 & 2 of the Full-Market or Full-Sector NSE + BSE Funnel (ZERO external API calls):
+        - Stage 1: Narrow SQL liquidity (+ optional sector/cap) filter on `stocks`.
         - Stage 2: Single batched query loading daily bars for filtered symbols, followed by
           vectorized NumPy scoring (`LIQUID_MOMENTUM` or `HIGH_PROFIT_NEAR_BEST_BUY`) to shortlist
           Top `limit` setups along with pre-hydrated candle slices for Stage 3.
+        Populates `meta_out` when supplied while preserving the `(shortlisted, candles_by_sym)` return contract.
         """
+        norm_sec = str(sector_filter or "").upper().strip()
+        seed_clean = [s.strip().upper() for s in (seed_symbols or []) if s and s.strip()]
+        sec_cfg = SECTOR_DB_FILTERS.get(norm_sec) if norm_sec else None
+        eff_min_price = float(sec_cfg["min_price"]) if (sec_cfg and min_price == 20.0) else float(min_price)
+        eff_min_to = float(sec_cfg["min_turnover_cr"]) if (sec_cfg and min_turnover_cr == 2.0) else float(min_turnover_cr)
+
+        sector_clause = None
+        if norm_sec:
+            match_terms = []
+            if seed_clean:
+                match_terms.append(Stock.symbol.in_(seed_clean))
+            if sec_cfg:
+                kws = sec_cfg.get("keywords") or ()
+                for kw in kws:
+                    match_terms.append(Stock.sector.ilike(f"%{kw}%"))
+                    match_terms.append(Stock.industry.ilike(f"%{kw}%"))
+                if "market_cap_min" in sec_cfg and "market_cap_max" in sec_cfg:
+                    m_min = int(sec_cfg["market_cap_min"])
+                    m_max = int(sec_cfg["market_cap_max"])
+                    if m_min > 0:
+                        match_terms.append(and_(Stock.market_cap.is_not(None), Stock.market_cap >= m_min, Stock.market_cap < m_max))
+                    else:
+                        match_terms.append(and_(Stock.market_cap.is_not(None), Stock.market_cap > 0, Stock.market_cap < m_max))
+                if "turnover_min" in sec_cfg and "turnover_max" in sec_cfg:
+                    match_terms.append(
+                        and_(
+                            Stock.market_cap.is_(None),
+                            Stock.avg_turnover_cr >= float(sec_cfg["turnover_min"]),
+                            Stock.avg_turnover_cr <= float(sec_cfg["turnover_max"]),
+                        )
+                    )
+            if match_terms:
+                sector_clause = or_(*match_terms)
+
         async with AsyncSessionLocal() as db:
+            total_universe_count = 0
+            if meta_out is not None:
+                count_stmt = select(func.count(Stock.symbol)).where(Stock.is_active.is_(True))
+                if sector_clause is not None:
+                    count_stmt = count_stmt.where(sector_clause)
+                total_universe_count = int((await db.execute(count_stmt)).scalar() or 0)
+
+            where_clauses = [
+                Stock.is_active.is_(True),
+                Stock.last_close >= eff_min_price,
+            ]
+            if norm_sec and seed_clean:
+                where_clauses.append(
+                    or_(Stock.avg_turnover_cr >= eff_min_to, Stock.symbol.in_(seed_clean))
+                )
+            else:
+                where_clauses.append(Stock.avg_turnover_cr >= eff_min_to)
+            if sector_clause is not None:
+                where_clauses.append(sector_clause)
+
             stock_rows = (
                 await db.execute(
                     select(
@@ -1449,15 +1570,19 @@ class BhavcopyService:
                         Stock.delivery_pct,
                         Stock.avg_turnover_cr,
                         Stock.last_close,
-                    ).where(
-                        Stock.is_active.is_(True),
-                        Stock.last_close >= min_price,
-                        Stock.avg_turnover_cr >= min_turnover_cr,
-                    )
+                    ).where(*where_clauses)
                 )
             ).all()
 
             if not stock_rows:
+                if meta_out is not None:
+                    meta_out.update({
+                        "sector_universe_total": max(total_universe_count, len(seed_clean)),
+                        "passed_liquidity": 0,
+                        "scored_count": 0,
+                        "shortlisted_count": 0,
+                        "source": "bhavcopy_local_db",
+                    })
                 return [], {}
 
             meta_by_sym = {
@@ -1637,6 +1762,14 @@ class BhavcopyService:
         ranked = await run_in_ml_executor(_score_universe_sync)
         shortlisted = ranked[:limit]
         candles_by_sym = {item["symbol"]: grouped[item["symbol"]][-250:] for item in shortlisted}
+        if meta_out is not None:
+            meta_out.update({
+                "sector_universe_total": max(total_universe_count, len(stock_rows), len(seed_clean)),
+                "passed_liquidity": len(stock_rows),
+                "scored_count": len(ranked),
+                "shortlisted_count": len(shortlisted),
+                "source": "bhavcopy_local_db",
+            })
         return shortlisted, candles_by_sym
 
     @staticmethod
